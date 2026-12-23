@@ -312,8 +312,11 @@ pub fn check_private_file(path: &Path) -> Result<()> {
 /// The optional scheduled desktop daemon must remain in the same ordinary
 /// account as the interactive desktop, even if Task Scheduler ignores LUA.
 #[cfg(windows)]
-pub fn verify_desktop_background_user(root: &Path) -> Result<()> {
-    win_privacy::verify_background_token()?;
+pub fn verify_desktop_background_token() -> Result<()> {
+    win_privacy::verify_background_token()
+}
+#[cfg(windows)]
+pub fn verify_desktop_background_owner(root: &Path) -> Result<()> {
     private_dir(root)?;
     win_privacy::check_current_owner(root, true)
 }
@@ -519,8 +522,14 @@ mod win_privacy {
                 || IsWellKnownSid(current.sid(), WinLocalServiceSid) != 0
                 || IsWellKnownSid(current.sid(), WinNetworkServiceSid) != 0
                 || IsWellKnownSid(current.sid(), WinAccountAdministratorSid) != 0
-        } || (sid_string.starts_with("S-1-5-21-") && sid_string.ends_with("-500"))
-        {
+        } || !sid_string.strip_prefix("S-1-5-21-").is_some_and(|tail| {
+            let components: Vec<_> = tail.split('-').collect();
+            components.len() == 4
+                && components
+                    .iter()
+                    .all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                && components[3] != "500"
+        }) {
             bail!("background desktop requires the ordinary interactive user's account");
         }
         let mut raw = null_mut();

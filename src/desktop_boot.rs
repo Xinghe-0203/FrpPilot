@@ -20,6 +20,85 @@ const MAX_DESCRIPTOR_BYTES: u64 = 1024;
 const MAX_PENDING: usize = 64;
 const CHALLENGE_TTL: Duration = Duration::from_secs(30);
 
+/// Private, fixed-shape diagnostic for independent boot startup. No arbitrary
+/// errors, credentials, user paths, command line or profile names are written.
+/// Created only after token/owner gates and the exclusive instance lock.
+pub struct StartupStatus {
+    root: std::path::PathBuf,
+    phase: &'static str,
+    finished: bool,
+}
+#[derive(Serialize)]
+struct StartupRecord {
+    schema: u8,
+    phase: &'static str,
+    state: &'static str,
+    updated_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    os_code: Option<i32>,
+}
+impl StartupStatus {
+    pub fn new(root: &Path) -> Self {
+        let status = Self {
+            root: root.to_owned(),
+            phase: "auth",
+            finished: false,
+        };
+        status.write("starting", None, None);
+        status
+    }
+    fn write(&self, state: &'static str, reason: Option<&'static str>, os_code: Option<i32>) {
+        let record = StartupRecord {
+            schema: 1,
+            phase: self.phase,
+            state,
+            updated_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(u64::MAX as u128) as u64,
+            reason,
+            os_code,
+        };
+        let path = self.root.join("desktop-startup-status.json");
+        if let Ok(bytes) = serde_json::to_vec(&record) {
+            if store::write_private_atomic(&path, &bytes).is_err() {
+                tracing::warn!("Background desktop startup diagnostic could not be persisted");
+            }
+        }
+    }
+    pub fn phase(&mut self, phase: &'static str) {
+        self.phase = phase;
+        self.write("starting", None, None);
+    }
+    pub fn ready(&mut self) {
+        self.phase = "ready";
+        self.write("ready", None, None);
+    }
+    pub fn finish(&mut self, success: bool, reason: Option<&'static str>) {
+        self.finished = true;
+        self.write(if success { "stopped" } else { "failed" }, reason, None);
+    }
+    pub fn finish_error(&mut self, reason: &'static str, error: &anyhow::Error) {
+        self.finished = true;
+        let code = error.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error)
+        });
+        self.write("failed", Some(reason), code);
+    }
+}
+impl Drop for StartupStatus {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.write("failed", Some("phase-failed"), None);
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Descriptor {
@@ -247,6 +326,48 @@ impl DesktopBoot {
 mod tests {
     use super::*;
 
+    #[test]
+    fn startup_status_records_only_safe_fixed_phase_and_result() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("private");
+        store::private_dir(&root)?;
+        let path = root.join("desktop-startup-status.json");
+        let read =
+            || -> Result<serde_json::Value> { Ok(serde_json::from_slice(&fs::read(&path)?)?) };
+        {
+            let mut status = StartupStatus::new(&root);
+            store::check_private_file(&path)?;
+            assert_eq!(read()?["phase"], "auth");
+            status.phase("profile-store");
+            assert_eq!(read()?["state"], "starting");
+        }
+        let failed = read()?;
+        assert_eq!(failed["phase"], "profile-store");
+        assert_eq!(failed["state"], "failed");
+        assert_eq!(failed["reason"], "phase-failed");
+        assert!(!failed.to_string().contains(root.to_string_lossy().as_ref()));
+        {
+            let mut status = StartupStatus::new(&root);
+            status.phase("publish");
+            use anyhow::Context;
+            let error = Err::<(), _>(std::io::Error::from_raw_os_error(5))
+                .context("private path or credential MUST NOT appear")
+                .unwrap_err();
+            status.finish_error("descriptor-publication-failed", &error);
+        }
+        let failed = read()?;
+        assert_eq!(failed["os_code"], 5);
+        assert!(!failed.to_string().contains("MUST NOT appear"));
+        {
+            let mut status = StartupStatus::new(&root);
+            status.ready();
+            assert_eq!(read()?["state"], "ready");
+            status.phase("shutdown");
+            status.finish(true, None);
+        }
+        assert_eq!(read()?["state"], "stopped");
+        Ok(())
+    }
     #[test]
     fn descriptor_private_and_removed_only_by_owner() -> Result<()> {
         let d = tempfile::tempdir()?;

@@ -137,6 +137,115 @@ def elevated_scheduler(script, op, pilot, service, sid, test_id):
     powershell(wrapper,phase="scheduler-elevated")
 
 
+def print_task_snapshot(phase, snapshot):
+    assert phase in ("register", "start", "waiting", "failed")
+    state=snapshot["state"]
+    assert state in ("missing","disabled","ready","queued","running")
+    enabled=snapshot["enabled"]
+    instances=snapshot["instances"]
+    result=snapshot["result"]
+    assert type(enabled) is bool and type(instances) is int and type(result) is int
+    assert 0<=instances<=100
+    print(f"BOOT_TASK_STATUS phase={phase} state={state} enabled={str(enabled).lower()} instances={instances} result=0x{result & 0xffffffff:08X}",flush=True)
+
+def startup_status(service,started_ms=None):
+    path=service/"desktop-startup-status.json"
+    try:
+        if path.is_symlink() or not path.is_file():return
+        with path.open("rb") as f: data=f.read(4097)
+        if len(data)>4096:return
+        value=json.loads(data)
+        if value.get("schema")!=1:return
+        updated=value.get("updated_at")
+        if type(updated) is not int or (started_ms is not None and updated < started_ms-2000):
+            print("BOOT_STARTUP_STATUS stale",flush=True)
+            return
+        phase=value.get("phase")
+        state=value.get("state")
+        reason=value.get("reason","none")
+        code=value.get("os_code",0)
+        if phase not in ("token","auth","authentication","metrics","listener","profile-store","telemetry","version-store","update-store","publish","ready","shutdown","root","lock"):return
+        if state not in ("starting","ready","failed","stopped"):return
+        if not isinstance(reason,str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,47}",reason):return
+        if type(code) is not int or not -(2**31)<=code<2**32:return
+        print(f"BOOT_STARTUP_STATUS phase={phase} state={state} reason={reason} os_code={code}",flush=True)
+    except (OSError,ValueError,TypeError,AttributeError):
+        print("BOOT_STARTUP_STATUS unavailable",flush=True)
+
+def task_failure_diagnostics(scheduler, task, pilot, service,started_ms=None):
+    # Print only fixed state, numerical result, and exact fixture process/event
+    # facts. Never print command lines, Event XML, SID, pathname or descriptor.
+    try:print_task_snapshot("failed",scheduler("Status"))
+    except (RuntimeError,ValueError,KeyError,AssertionError):
+        print("BOOT_TASK_STATUS unavailable",flush=True)
+    startup_status(service,started_ms)
+    env=dict(os.environ,BOOT_DIAG_TASK="\\"+task,BOOT_DIAG_EXE=str(pilot),BOOT_DIAG_SERVICE=str(service))
+    try:
+        output=powershell(r"""
+try{
+ $expectedSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+ $all=@(Get-CimInstance Win32_Process -Filter "Name='frp-pilot.exe'" -ErrorAction Stop)
+ $owned=@($all|Where-Object {$_.ExecutablePath -ieq $env:BOOT_DIAG_EXE -and $_.CommandLine -and $_.CommandLine.Contains('--desktop-background') -and $_.CommandLine.Contains($env:BOOT_DIAG_SERVICE)})
+ $sidMatches=0;$sidUnknown=0;$sessionZero=0
+ foreach($p in $owned){
+   if($p.SessionId -eq 0){$sessionZero++}
+   try{$owner=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction Stop;if($owner.ReturnValue -eq 0){if($owner.Sid -ceq $expectedSid){$sidMatches++}}else{$sidUnknown++}}catch{$sidUnknown++}
+ }
+ Write-Output ("BOOT_DAEMON_PROCESS matches={0} session0={1} sid_match={2} sid_unknown={3}" -f $owned.Count,$sessionZero,$sidMatches,$sidUnknown)
+}catch{Write-Output 'BOOT_DAEMON_PROCESS unavailable'}
+try{
+ $channel=Get-WinEvent -ListLog 'Microsoft-Windows-TaskScheduler/Operational' -ErrorAction Stop
+ if(-not $channel.IsEnabled){Write-Output 'BOOT_TASK_EVENTS disabled';return}
+ $events=@(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-TaskScheduler/Operational';StartTime=(Get-Date).AddMinutes(-5);Id=@(100,101,102,103,107,110,111,129,140,141,200,201,202,203,204,205,311,322)} -MaxEvents 256 -ErrorAction Stop)
+ $count=0
+ foreach($event in $events){
+   $xml=[xml]$event.ToXml()
+   $name=$xml.SelectSingleNode("//*[local-name()='Data' and @Name='TaskName']")
+   if($null -eq $name -or $name.InnerText -ine $env:BOOT_DIAG_TASK){continue}
+   $count++
+   if($count -gt 16){break}
+   $code='none'
+   foreach($field in @('ResultCode','ErrorValue','ErrorCode','ExitCode','Result')){
+      $node=$xml.SelectSingleNode("//*[local-name()='Data' and @Name='$field']")
+      if($null -ne $node -and $node.InnerText -match '^(0x[0-9a-fA-F]{1,8}|-?[0-9]{1,10})$'){$code=$node.InnerText;break}
+   }
+   Write-Output ("BOOT_TASK_EVENT id={0} result={1}" -f $event.Id,$code)
+ }
+ if($count -eq 0){Write-Output 'BOOT_TASK_EVENTS none'}
+}catch{Write-Output 'BOOT_TASK_EVENTS unavailable'}
+""",env,phase="task-diagnostics")
+        for line in output.splitlines()[:20]:
+            if re.fullmatch(r"BOOT_DAEMON_PROCESS (unavailable|matches=[0-9]+ session0=[0-9]+ sid_match=[0-9]+ sid_unknown=[0-9]+)",line) or re.fullmatch(r"BOOT_TASK_EVENT id=[0-9]+ result=(none|0x[0-9a-fA-F]{1,8}|-?[0-9]{1,10})",line) or line in ("BOOT_TASK_EVENTS unavailable","BOOT_TASK_EVENTS none","BOOT_TASK_EVENTS disabled"):
+                print(line,flush=True)
+    except RuntimeError:
+        print("BOOT_TASK_EVENTS unavailable",flush=True)
+
+def wait_scheduled_descriptor(service, scheduler, started_ms, seconds=60):
+    start=time.monotonic()
+    next_status=0
+    last=None
+    while time.monotonic()-start < seconds:
+        if d:=descriptor(service/"desktop-endpoint.json"):
+            return d
+        elapsed=time.monotonic()-start
+        if elapsed >= next_status:
+            status=scheduler("Status")
+            snapshot=(status["state"],status["enabled"],status["instances"],status["result"])
+            if snapshot!=last or elapsed >= seconds-4:
+                print_task_snapshot("waiting",status)
+                startup_status(service,started_ms)
+                last=snapshot
+            next_status=elapsed+3
+            active=status["instances"]>0 or status["state"] in ("queued","running")
+            result=status["result"] & 0xffffffff
+            # Run() merely queues work; a terminal error is NOT readiness.
+            # 0x41303 means task has not yet run, allow bounded queueing.
+            if not active and elapsed>=5 and result not in (0x41301,0x41303):
+                raise RuntimeError(f"Scheduled boot task exited before readiness (result=0x{result:08X})")
+        time.sleep(0.25)
+    raise AssertionError("Scheduled boot task did not publish endpoint within 60s")
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--pilot",type=Path,required=True);p.add_argument("--archive",type=Path)
@@ -187,7 +296,7 @@ def main():
         assert len({server_port,remote_port,api_port,echo.server_address[1]})==4
         config=root/"frps.toml"
         config.write_text(f'bindAddr="127.0.0.1"\nproxyBindAddr="127.0.0.1"\nbindPort={server_port}\nauth.token="{token}"\ntransport.tls.force=true\n',encoding="utf-8")
-        server=seed=direct=None;created=False;d=None;task_pid=None;profile_id=None
+        server=seed=direct=None;created=False;d=None;task_pid=None;profile_id=None;attempt_started_ms=None
         env=daemon_env(FRP_PILOT_PASSWORD=password);env.pop("FRP_PILOT_DESKTOP_TOKEN",None)
         origin=f"http://127.0.0.1:{api_port}";opener=connection()
         def seed_api(method,path,payload=None,csrf=None):
@@ -227,10 +336,12 @@ def main():
                 terminate(server);server=None
                 if windows:
                     created=True
-                    scheduler("Register",elevated=True);scheduler("Start")
+                    print_task_snapshot("register",scheduler("Register",elevated=True))
+                    attempt_started_ms=int(time.time()*1000)
+                    print_task_snapshot("start",scheduler("Start"))
                 else:
                     direct=subprocess.Popen([str(pilot),"--desktop-background","--bind","127.0.0.1:0","--data-dir",str(service)],env=env,stdin=subprocess.DEVNULL,stdout=dl,stderr=subprocess.STDOUT)
-                d=eventually(lambda:descriptor(service/"desktop-endpoint.json"),timeout=60)
+                d=wait_scheduled_descriptor(service,scheduler,attempt_started_ms) if windows else eventually(lambda:descriptor(service/"desktop-endpoint.json"),timeout=60)
                 time.sleep(2)
                 server=subprocess.Popen([str(frps),"-c",str(config)],cwd=root,stdout=fl,stderr=subprocess.STDOUT)
                 eventually(lambda:listening(server_port))
@@ -287,8 +398,10 @@ def main():
                         probe=dict(os.environ,BOOT_DAEMON_PID=str(task_pid))
                         assert powershell('''if (Get-Process -Id ([int]$env:BOOT_DAEMON_PID) -ErrorAction SilentlyContinue) { 'alive' } else { 'gone' }''',probe)=="gone", "Original task daemon still running"
                     assert not scheduler("Status")["enabled"]
-                    scheduler("Enable",elevated=True);scheduler("Start")
-                    next_d=eventually(lambda:descriptor(service/"desktop-endpoint.json"),timeout=60)
+                    scheduler("Enable",elevated=True)
+                    attempt_started_ms=int(time.time()*1000)
+                    print_task_snapshot("start",scheduler("Start"))
+                    next_d=wait_scheduled_descriptor(service,scheduler,attempt_started_ms)
                     assert next_d["key"]!=d["key"],"Stale descriptor key reused"
                     d=next_d;eventually(forward,timeout=60)
                     scheduler("Disable",elevated=True);action(d,"stop");eventually(task_stopped,timeout=40)
@@ -298,6 +411,10 @@ def main():
                     assert scheduler("Status")["state"]=="missing"
                 print("PASS authenticated desktop attach and independently owned graceful shutdown",flush=True)
                 if windows:print("PASS registered S4U BootTrigger on-demand in noninteractive Session 0, verified SID, actual native desktop attach, active-task overwrite/remove rejection, disable/stop/re-enable/start/remove (not cold reboot)",flush=True)
+            except BaseException:
+                if windows and created:
+                    task_failure_diagnostics(scheduler,task,pilot,service,attempt_started_ms)
+                raise
             finally:
                 if d and (service/"desktop-endpoint.json").exists():
                     try:action(d,"stop")

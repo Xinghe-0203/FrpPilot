@@ -1482,6 +1482,15 @@ fn data_path(p: Option<PathBuf>) -> Result<PathBuf> {
     let canon = fs::canonicalize(&p)?;
     Ok(canon)
 }
+/// A detached Windows process may have no console and signal registration
+/// can fail. That is not a shutdown request; the authenticated watch channel
+/// remains available even without Ctrl+C support.
+async fn successful_ctrl_c(signal: impl std::future::Future<Output = std::io::Result<()>>) {
+    if signal.await.is_err() {
+        tracing::warn!("Console shutdown signal unavailable; waiting for another shutdown request");
+        std::future::pending::<()>().await;
+    }
+}
 async fn signal(desktop: bool) {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     if desktop {
@@ -1500,11 +1509,11 @@ async fn signal(desktop: bool) {
     {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("install TERM handler");
-        tokio::select! {_=tokio::signal::ctrl_c()=>{},_=term.recv()=>{},_=rx,if desktop=>{}}
+        tokio::select! {_=successful_ctrl_c(tokio::signal::ctrl_c())=>{},_=term.recv()=>{},_=rx,if desktop=>{}}
     }
     #[cfg(not(unix))]
     {
-        tokio::select! {_=tokio::signal::ctrl_c()=>{},_=rx,if desktop=>{}}
+        tokio::select! {_=successful_ctrl_c(tokio::signal::ctrl_c())=>{},_=rx,if desktop=>{}}
     }
 }
 async fn wait_shutdown(mut rx: watch::Receiver<bool>) {
@@ -1527,6 +1536,34 @@ where
     }}
     Ok(())
 }
+fn boot_preflight_exit(code: i32, reason: &'static str) -> ! {
+    // Task Scheduler LastTaskResult is authoritative before the private root
+    // and singleton are known. Never log the underlying OS path/token.
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "FRP_PILOT_BOOT_FAILED {reason}");
+    std::process::exit(code);
+}
+fn acquire_instance_lock(root: &std::path::Path) -> Result<fs::File> {
+    let lockpath = root.join("instance.lock");
+    match fs::symlink_metadata(&lockpath) {
+        Ok(_) => check_private_file(&lockpath)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut lockopts = fs::OpenOptions::new();
+    lockopts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lockopts
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let lock = lockopts.open(&lockpath)?;
+    check_private_file(&lockpath)?;
+    fs2::FileExt::try_lock_exclusive(&lock).context("another manager owns this data directory")?;
+    Ok(lock)
+}
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -1548,31 +1585,43 @@ async fn main() -> Result<()> {
             || args.secure_cookie
             || args.cookie_path != "/")
     {
-        bail!("background desktop requires ephemeral 127.0.0.1 TCP and default local cookies");
+        boot_preflight_exit(40, "invalid-background-mode");
     }
-    let root = data_path(args.data_dir)?;
+    // Reject unsupported/elevated Windows tokens before any access or write
+    // to user-controlled storage, including data_path directory creation.
     #[cfg(windows)]
     if args.desktop_background {
-        store::verify_desktop_background_user(&root)?;
+        if let Err(e) = store::verify_desktop_background_token() {
+            let (code, reason) = match e.to_string().as_str() {
+                "background desktop requires the ordinary interactive user's account" => {
+                    (41, "unsupported-account")
+                }
+                "background desktop refuses an elevated Windows token" => (42, "elevated-token"),
+                "background desktop refuses Windows integrity above medium" => {
+                    (43, "above-medium-integrity")
+                }
+                _ => (44, "token-query-failed"),
+            };
+            boot_preflight_exit(code, reason);
+        }
     }
-    let lockpath = root.join("instance.lock");
-    match fs::symlink_metadata(&lockpath) {
-        Ok(_) => check_private_file(&lockpath)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+    let root = match data_path(args.data_dir) {
+        Ok(root) => root,
+        Err(_) if args.desktop_background => boot_preflight_exit(45, "private-root-unavailable"),
+        Err(e) => return Err(e),
+    };
+    #[cfg(windows)]
+    if args.desktop_background && store::verify_desktop_background_owner(&root).is_err() {
+        boot_preflight_exit(46, "root-owner-unavailable-or-mismatch");
     }
-    let mut lockopts = fs::OpenOptions::new();
-    lockopts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        lockopts
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    let lock = lockopts.open(&lockpath)?;
-    check_private_file(&lockpath)?;
-    fs2::FileExt::try_lock_exclusive(&lock).context("another manager owns this data directory")?;
+    let lock = match acquire_instance_lock(&root) {
+        Ok(lock) => lock,
+        Err(_) if args.desktop_background => boot_preflight_exit(47, "instance-lock-unavailable"),
+        Err(e) => return Err(e),
+    };
+    let mut boot_status = args
+        .desktop_background
+        .then(|| desktop_boot::StartupStatus::new(&root));
     let secret = std::env::var("FRP_PILOT_PASSWORD").ok();
     let bootstrap_token = if args.desktop {
         std::env::var("FRP_PILOT_DESKTOP_TOKEN").ok()
@@ -1586,6 +1635,9 @@ async fn main() -> Result<()> {
         args.cookie_path,
         args.secure_cookie,
     )?;
+    if let Some(status) = boot_status.as_mut() {
+        status.phase("metrics");
+    }
     let metrics = match fs::symlink_metadata(root.join("metrics.json")) {
         Ok(_) => {
             check_private_file(&root.join("metrics.json"))?;
@@ -1596,6 +1648,9 @@ async fn main() -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
+    if let Some(status) = boot_status.as_mut() {
+        status.phase("listener");
+    }
     let boot_listener = if args.desktop_background {
         Some(tokio::net::TcpListener::bind(args.bind).await?)
     } else {
@@ -1606,15 +1661,31 @@ async fn main() -> Result<()> {
         .map(|l| desktop_boot::DesktopBoot::new(l.local_addr()?))
         .transpose()?;
     let (shutdown, _) = watch::channel(false);
+    if let Some(status) = boot_status.as_mut() {
+        status.phase("profile-store");
+    }
+    let profile_store = Store::open(root.join("profiles"))?;
+    if let Some(status) = boot_status.as_mut() {
+        status.phase("telemetry");
+    }
+    let telemetry = telemetry::TelemetryManager::new(root.join("telemetry.json"))?;
+    if let Some(status) = boot_status.as_mut() {
+        status.phase("version-store");
+    }
+    let versions = VersionManager::new(root.join("versions"))?;
+    if let Some(status) = boot_status.as_mut() {
+        status.phase("update-store");
+    }
+    let updates = app_updates::UpdateDownloads::new(root.join("updates"))?;
     let a = App {
         auth,
         desktop_boot,
         shutdown,
-        store: Store::open(root.join("profiles"))?,
+        store: profile_store,
         supervisor: Supervisor::new(root.join("runtime")),
-        telemetry: telemetry::TelemetryManager::new(root.join("telemetry.json"))?,
-        versions: VersionManager::new(root.join("versions"))?,
-        updates: app_updates::UpdateDownloads::new(root.join("updates"))?,
+        telemetry,
+        versions,
+        updates,
         exports: exports::ExportDownloads::new(),
         root: root.clone(),
         update_mode: if args.desktop || args.desktop_background {
@@ -1681,9 +1752,34 @@ async fn main() -> Result<()> {
             None => tokio::net::TcpListener::bind(args.bind).await?,
         };
         if let Some(control) = &a.desktop_boot {
-            control.publish(&root)?;
+            if let Some(status) = boot_status.as_mut() {
+                status.phase("publish");
+            }
+            if let Err(error) = control.publish(&root) {
+                let reason = if error.to_string().contains("storage owner differs") {
+                    "descriptor-owner-mismatch"
+                } else {
+                    "descriptor-publication-failed"
+                };
+                if let Some(status) = boot_status.as_mut() {
+                    status.finish_error(reason, &error);
+                }
+                return Err(error);
+            }
+            if let Some(status) = boot_status.as_mut() {
+                status.ready();
+            }
+            // Task Scheduler is allowed to start an independent process with
+            // no usable console stdout. Publication is the readiness contract.
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stdout(),
+                "FRP_PILOT_READY http://{}/",
+                listener.local_addr()?
+            );
+        } else {
+            println!("FRP_PILOT_READY http://{}/", listener.local_addr()?);
         }
-        println!("FRP_PILOT_READY http://{}/", listener.local_addr()?);
         if root.join("initial-admin-password.txt").exists() {
             tracing::info!("initial credential file exists in private application directory")
         }
@@ -1695,6 +1791,9 @@ async fn main() -> Result<()> {
             args.desktop,
         )
         .await;
+    }
+    if let Some(status) = boot_status.as_mut() {
+        status.phase("shutdown");
     }
     background.abort();
     let _ = background.await;
@@ -1717,20 +1816,44 @@ async fn main() -> Result<()> {
             // Keep endpoint publication and singleton lock together until
             // all owned clients have stopped and durable writes drained.
             if let Some(control) = &a.desktop_boot {
-                control.remove_owned(&root)?;
+                if let Err(error) = control.remove_owned(&root) {
+                    if let Some(status) = boot_status.as_mut() {
+                        status.finish_error("descriptor-cleanup-failed", &error);
+                    }
+                    return Err(error);
+                }
+            }
+            if let Some(status) = boot_status.as_mut() {
+                status.finish(
+                    server_result.is_ok(),
+                    if server_result.is_err() {
+                        Some("server-exit-error")
+                    } else {
+                        None
+                    },
+                );
             }
             drop(lock);
             server_result
         }
         (Err(_), _) => {
+            if let Some(status) = boot_status.as_mut() {
+                status.finish(false, Some("mutation-drain-timeout"));
+            }
             std::mem::forget(lock);
             bail!("mutation drain deadline exceeded; process cleanup attempted")
         }
         (Ok(_), Ok(Err(e))) => {
+            if let Some(status) = boot_status.as_mut() {
+                status.finish(false, Some("process-stop-unconfirmed"));
+            }
             std::mem::forget(lock);
             Err(e)
         }
         (Ok(_), Err(_)) => {
+            if let Some(status) = boot_status.as_mut() {
+                status.finish(false, Some("process-cleanup-timeout"));
+            }
             std::mem::forget(lock);
             bail!("process cleanup deadline exceeded")
         }
@@ -1740,6 +1863,24 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod structural_lifecycle_tests {
     use super::*;
+    #[tokio::test]
+    async fn failed_console_signal_is_not_an_independent_shutdown() {
+        let (shutdown, _) = watch::channel(false);
+        let signal = successful_ctrl_c(async { Err(std::io::Error::other("fixture no console")) });
+        tokio::pin!(signal);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut signal)
+                .await
+                .is_err()
+        );
+        shutdown.send_replace(true);
+        tokio::select! {
+            _ = &mut signal => panic!("failed console registration must not stop the manager"),
+            _ = wait_shutdown(shutdown.subscribe()) => {}
+        }
+        successful_ctrl_c(async { Ok(()) }).await;
+    }
+
     #[tokio::test]
     async fn dropped_structural_waiter_retains_exclusive_gate_until_durable_commit() {
         let gate = Arc::new(RwLock::new(()));

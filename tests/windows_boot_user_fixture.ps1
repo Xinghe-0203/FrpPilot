@@ -105,6 +105,28 @@ $password.MakeReadOnly(); [Array]::Clear($random,0,$random.Length)
 $stage=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) ("frp-pilot-ci-"+$id)
 $user=$null; $userSid=''; $created=$false; $process=$null; $canCleanup=$true; $phase='account'
 function Check-NativeExit([string]$phase) { if($LASTEXITCODE -ne 0){throw "$phase failed (exit=$LASTEXITCODE)"} }
+function Write-TaskAdminEvents([string]$taskName) {
+    try {
+        $channel=Get-WinEvent -ListLog 'Microsoft-Windows-TaskScheduler/Operational' -ErrorAction Stop
+        if(-not $channel.IsEnabled){Write-Output 'BOOT_TASK_ADMIN_EVENTS disabled';return}
+        $events=@(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-TaskScheduler/Operational';StartTime=(Get-Date).AddMinutes(-5);Id=@(100,101,102,103,107,110,111,129,140,141,200,201,202,203,204,205,311,322)} -MaxEvents 256 -ErrorAction Stop)
+        $count=0
+        foreach($event in $events){
+            $xml=[xml]$event.ToXml()
+            $node=$xml.SelectSingleNode("//*[local-name()='Data' and @Name='TaskName']")
+            if($null -eq $node -or $node.InnerText -ine ("\"+$taskName)){continue}
+            $count++
+            if($count -gt 16){break}
+            $code='none'
+            foreach($field in @('ResultCode','ErrorValue','ErrorCode','ExitCode','Result')){
+                $fieldNode=$xml.SelectSingleNode("//*[local-name()='Data' and @Name='$field']")
+                if($null -ne $fieldNode -and $fieldNode.InnerText -match '^(0x[0-9a-fA-F]{1,8}|-?[0-9]{1,10})$'){$code=$fieldNode.InnerText;break}
+            }
+            Write-Output ("BOOT_TASK_ADMIN_EVENT id={0} result={1}" -f $event.Id,$code)
+        }
+        if($count -eq 0){Write-Output 'BOOT_TASK_ADMIN_EVENTS none'}
+    } catch { Write-Output 'BOOT_TASK_ADMIN_EVENTS unavailable' }
+}
 function Copy-Verified([string]$src,[string]$dest) {
     Copy-Item -LiteralPath $src -Destination $dest
     if((Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash){throw 'Staged file hash mismatch.'}
@@ -176,10 +198,12 @@ try {
     foreach($line in $lines | Select-Object -Last 80){
         if($line -match '^(PASS (same-user ordinary split-token UAC registration context|actual medium-user seed private root owner|official FRP boot-owned TLS/encrypted/compressed TCP relay with no desktop attached|authenticated desktop attach and independently owned graceful shutdown|registered S4U BootTrigger on-demand in noninteractive Session 0, verified SID, actual native desktop attach, active-task overwrite/remove rejection, disable/stop/re-enable/start/remove \(not cold reboot\))|BOOT_WORKER_(IDENTITY: ordinary=(True|False) rid500=(True|False) admin_token=(True|False) medium=(True|False) high=(True|False)|SAME_SID=(True|False)|PROFILE_MATCH=(True|False)|UAC_PROBE_FAILED)|FRP_TASK_ERROR (preflight|identity|paths|scheduler|lookup|ownership|mutation|snapshot) -?[0-9]+|FRP_TASK_IDENTITY match=(true|false) ordinary=(true|false) rid500=(true|false)|FRP_FIXTURE_ERROR [a-z-]{1,40} [A-Za-z0-9_.]{1,80} -?[0-9]+|WARNING disposable task cleanup requires runner teardown)$'){
             Write-Output $line
+        } elseif($line -match '^(BOOT_TASK_STATUS (unavailable|phase=(register|start|waiting|failed) state=(missing|disabled|ready|queued|running) enabled=(true|false) instances=[0-9]{1,3} result=0x[0-9A-F]{8})|BOOT_STARTUP_STATUS (unavailable|stale|phase=[a-z-]{1,32} state=(starting|ready|failed|stopped) reason=[a-z][a-z0-9-]{0,47} os_code=-?[0-9]{1,11})|BOOT_DAEMON_PROCESS (unavailable|matches=[0-9]{1,5} session0=[0-9]{1,5} sid_match=[0-9]{1,5} sid_unknown=[0-9]{1,5})|BOOT_TASK_EVENT id=[0-9]{1,5} result=(none|0x[0-9a-fA-F]{1,8}|-?[0-9]{1,10})|BOOT_TASK_EVENTS (unavailable|none|disabled))$'){
+            Write-Output $line
         } elseif($line -match '^(RuntimeError|AssertionError):'){
             # No arbitrary exception message (could contain URLs or paths).
             $kind=$Matches[1]
-            if($line -match '(PowerShell fixture [a-z-]{1,40} failed \(exit=[0-9]+\)|Production scheduler (Status|Register|Start|Disable|Enable|Remove) failed \(exit=[0-9]+\)|Condition not satisfied after [0-9]+s|Native GUI boot attach qualification failed|Boot task is not running in noninteractive Session 0|Unexpected boot worker SID|Seed root owner differs from ordinary test account|Expected same-user medium worker|Worker known-folder mismatch|Original task daemon still running|Stale descriptor key reused|Unexpected status [0-9]+|Unexpected success for (Register|Remove) on active owned task)'){
+            if($line -match '(PowerShell fixture [a-z-]{1,40} failed \(exit=[0-9]+\)|Production scheduler (Status|Register|Start|Disable|Enable|Remove) failed \(exit=[0-9]+\)|Condition not satisfied after [0-9]+s|Scheduled boot task exited before readiness \(result=0x[0-9A-F]{8}\)|Scheduled boot task did not publish endpoint within [0-9]+s|Native GUI boot attach qualification failed|Boot task is not running in noninteractive Session 0|Unexpected boot worker SID|Seed root owner differs from ordinary test account|Expected same-user medium worker|Worker known-folder mismatch|Original task daemon still running|Stale descriptor key reused|Unexpected status [0-9]+|Unexpected success for (Register|Remove) on active owned task)'){
                 Write-Output "Boot worker $kind : $($Matches[1])"
             } else { Write-Output "Boot worker $kind (see fixture trace line)" }
         } elseif($line -match '^\s*File "[^"]+", line ([0-9]+), in ([A-Za-z0-9_<>]+)'){
@@ -193,6 +217,9 @@ try {
     $e=$_.Exception
     while($null -ne $e.InnerException){$e=$e.InnerException}
     Write-Output "BOOT_WRAPPER_ERROR phase=$phase type=$($e.GetType().Name) HRESULT=$($e.HResult)"
+    if($created -and -not $DiagnosticOnly -and $phase -eq 'worker-result') {
+        Write-TaskAdminEvents "FRP-Pilot-Boot-$userSid-test-$id"
+    }
     throw 'Ordinary-user Windows boot qualification failed; see sanitized phase diagnostic above.'
 } finally {
     # Only remove our exact isolated task/account. Never force-stop a task;
