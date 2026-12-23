@@ -4,7 +4,7 @@
 
 下载与你的系统/处理器匹配的正式安装包及 SHA-256 校验清单。Windows 使用系统 WebView2，Linux 桌面需要对应版本的 WebKitGTK。正式发行附件只在成功构建和测试后提供；源码构建产物或候选版不等同于生产发行。
 
-打开客户端后先完成初次登录/初始化，等待官方内核下载或在版本页指定版本，再新建连接。关闭桌面程序及退出后检查连接是否符合所选运行方式；不要将单纯的配置自动启动解释成系统开机运行。在真正的 Windows、Linux 环境测试登录自启、重启及卸载后进程清理。
+打开客户端后先完成初次登录/初始化，等待官方内核下载或在版本页指定版本，再新建连接。关闭桌面程序及退出后检查连接是否符合所选运行方式；不要将单纯的配置自动启动解释成系统开机运行。CI 分开验证登录项注册与管理器重启恢复真实转发，两者不等同于实际系统注销、再次登录或冷启动。请在目标设备上另外验收真实登录自启及卸载后进程清理。
 
 Windows 校验文件用 PowerShell：
 
@@ -28,7 +28,7 @@ sha256sum 下载文件名
 ./frp-pilot --bind 127.0.0.1:8787 --data-dir /absolute/private/frp-pilot
 ```
 
-浏览器访问本机 `http://127.0.0.1:8787`。未设置初始密码时，首次创建的随机管理员密码保存在数据目录的 `initial-admin-password.txt`，登录后应通过设置修改密码，成功后该临时明文文件被移除。自动化首次部署也可用私密的 `FRP_PILOT_PASSWORD` 环境变量初始化密码（至少 12 字节；已有密码不会被此变量覆盖），避免把密码写入公开脚本。若通过 HTTPS 反代访问，启用 `--secure-cookie` 并保留浏览器请求的 Host，不要自行添加任意跨域授权。远程管理优先通过 SSH 隧道访问本机端口，或者配置受保护的 HTTPS 反向代理。绑定非回环地址必须显式授权（`--allow-remote`），不建议直接公网开放明文管理端口。发行包提供 Linux 用户级 systemd 服务。解压后以普通账号执行 `./install-web.sh`，再执行 `systemctl --user enable --now frp-pilot.service`；随包服务默认端口为 8765。通过 `systemctl --user status frp-pilot.service` 检查状态，使用 `journalctl --user -u frp-pilot.service` 查看日志。用户服务通常随用户登录启动，退出后可能停止；需要开机即运行的场景由管理员明确配置 lingering，而非默认提升权限。详细见[服务打包说明](../packaging/linux/README.md)。
+上面命令显式选择 8787 端口，因此浏览器访问本机 `http://127.0.0.1:8787`；省略 `--bind` 时原生服务默认 8877，发行包中的 systemd 用户服务显式使用 8765。桌面则使用随机本机端口，不需要手动设置。未设置初始密码时，首次创建的随机管理员密码保存在数据目录的 `initial-admin-password.txt`，登录后应通过设置修改密码，成功后该临时明文文件被移除。自动化首次部署也可用私密的 `FRP_PILOT_PASSWORD` 环境变量初始化密码（至少 12 字节；已有密码不会被此变量覆盖），避免把密码写入公开脚本。若通过 HTTPS 反代访问，启用 `--secure-cookie` 并保留浏览器请求的 Host，不要自行添加任意跨域授权。远程管理优先通过 SSH 隧道访问本机端口，或者配置受保护的 HTTPS 反向代理。绑定非回环地址必须显式授权（`--allow-remote`），不建议直接公网开放明文管理端口。发行包提供 Linux 用户级 systemd 服务。解压后以普通账号执行 `./install-web.sh`，再执行 `systemctl --user enable --now frp-pilot.service`；随包服务默认端口为 8765。通过 `systemctl --user status frp-pilot.service` 检查状态，使用 `journalctl --user -u frp-pilot.service` 查看日志。用户服务通常随用户登录启动，退出后可能停止；需要开机即运行的场景由管理员明确配置 lingering，而非默认提升权限。详细见[服务打包说明](../packaging/linux/README.md)。
 
 ## fnOS
 

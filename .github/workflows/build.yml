@@ -5,13 +5,35 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish verified native release and create exact immutable tag
+        type: boolean
+        default: false
+      expected_sha:
+        description: Full current main commit SHA (required for publishing)
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
-  group: native-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+  group: native-${{ (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release)) && 'release' || github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' && !(github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
 jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate explicit manual release scope
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$EXPECTED_SHA" = "$GITHUB_SHA"
   native:
+    needs: preflight
     strategy:
       fail-fast: false
       matrix:
@@ -185,11 +207,12 @@ jobs:
           path: out/*
           if-no-files-found: error
   release:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     needs: native
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # official v4
         with:
@@ -203,15 +226,40 @@ jobs:
       - name: Verify immutable release inputs and package manifest
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          git merge-base --is-ancestor HEAD origin/main
-          test "$(git rev-parse "$tag^{commit}")" = "$(git rev-parse HEAD)"
+          sha="$(git rev-parse HEAD)"
+          [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+          test "$sha" = "$GITHUB_SHA"
+          tag="$(python - <<'PY'
+          import json, re, tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
+          assert re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
+          assert tomllib.loads(Path("desktop/Cargo.toml").read_text())["package"]["version"] == version
+          for path in ("desktop/tauri.conf.json", "desktop/package.json", "desktop/package-lock.json"):
+              assert json.loads(Path(path).read_text())["version"] == version
+          print("v" + version)
+          PY
+          )"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+            [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
+            test "$sha" = "$EXPECTED_SHA"
+            test "$sha" = "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              echo 'Tag already exists; never overwrite it.' >&2; exit 1
+            fi
+          else
+            test "$tag" = "$GITHUB_REF_NAME"
+            git merge-base --is-ancestor HEAD origin/main
+            test "$(git rev-parse "$tag^{commit}")" = "$sha"
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             echo 'Release already exists; never replace published bytes.' >&2; exit 1
           fi
+          printf 'RELEASE_TAG=%s\nRELEASE_SHA=%s\n' "$tag" "$sha" >> "$GITHUB_ENV"
           cd release-assets
           python - <<'PY'
           import pathlib
@@ -223,15 +271,47 @@ jobs:
           PY
           sha256sum * > SHA256SUMS
           sha256sum -c SHA256SUMS
+      - name: Require same-commit independent security audit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Require the push-to-main workflow, not this tag's own audit or an
+          # unrelated commit/manual run. Fail closed on missing/failed audit.
+          for attempt in $(seq 1 20); do
+            audit="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/security-audit.yml/runs" \
+              -f head_sha="$RELEASE_SHA" -f branch=main -f event=push -f per_page=100 |
+              jq -c --arg sha "$RELEASE_SHA" '[.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main" and .event == "push")] | sort_by(.created_at) | last // {}')"
+            if [[ "$(jq -r '.status // ""' <<<"$audit")" == completed ]]; then
+              test "$(jq -r '.conclusion' <<<"$audit")" = success
+              echo "Confirmed independent security audit run $(jq -r '.id' <<<"$audit") for $RELEASE_SHA"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo 'No successful exact-commit push-to-main security audit.' >&2
+          exit 1
+      - name: Create exact release tag only after qualification
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RELEASE_SHA" = "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then exit 1; fi
+          # Atomic ref creation fails if the tag already exists; never force-update.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$RELEASE_TAG" -f sha="$RELEASE_SHA" >/dev/null
+          test "$RELEASE_SHA" = "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')"
       - name: Publish exact verified assets (no FPK until separate NAS qualification)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_TAG"
           python - <<'PY'
           import os, pathlib
-          tag=os.environ["GITHUB_REF_NAME"]
+          tag=os.environ["RELEASE_TAG"]
           base=f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}"
           lines=["## Downloads / 下载", "", "| Platform | x64 | ARM64 |", "| --- | --- | --- |"]
           for platform, stem, suffix in (("Windows", "windows", ".exe"), ("Linux Desktop (DEB)", "linux", ".deb"), ("Linux Web", "web-linux", ".tar.gz")):
@@ -249,4 +329,7 @@ jobs:
           gh release download "$tag" --dir /tmp/release-verification
           cmp release-assets/SHA256SUMS /tmp/release-verification/SHA256SUMS
           (cd /tmp/release-verification; sha256sum -c SHA256SUMS)
+          # Ensure tag still refers to the exact verified commit immediately before publication.
+          actual="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq '.sha')"
+          test "$actual" = "$RELEASE_SHA"
           gh release edit "$tag" --draft=false
