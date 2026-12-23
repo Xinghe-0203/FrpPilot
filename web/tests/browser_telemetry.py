@@ -14,11 +14,10 @@ import sys
 import tempfile
 import threading
 
-from playwright.sync_api import expect, sync_playwright
-
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
-from loopback_e2e import Echo, eventually, get_fixture, terminate, unused_port
+from loopback_e2e import Echo, eventually, get_fixture, terminate, unused_port, daemon_env
+from playwright.sync_api import expect, sync_playwright
 
 OUT = pathlib.Path(os.environ.get("SCREENSHOT_DIR", "/tmp/frp-pilot-telemetry-screenshots"))
 OUT.mkdir(parents=True, exist_ok=True)
@@ -73,7 +72,7 @@ def main():
             with (base / "pilot.log").open("wb") as log:
                 processes.append(subprocess.Popen(
                     [os.environ.get("PILOT_BINARY", str(ROOT / "target/debug/frp-pilot")), "--bind", f"127.0.0.1:{api_port}", "--data-dir", str(base / "data"), "--no-auto-download"],
-                    env=dict(os.environ, FRP_PILOT_PASSWORD=admin_password), stdout=log, stderr=subprocess.STDOUT,
+                    env=daemon_env(FRP_PILOT_PASSWORD=admin_password), stdout=log, stderr=subprocess.STDOUT,
                 ))
 
             def ready():
@@ -91,7 +90,7 @@ def main():
                 expect(page.get_by_role("heading", name="连接总览")).to_be_visible()
 
                 def call(path, method="GET", data=None):
-                    return page.evaluate("""async ([path,method,data])=>{const s=await (await fetch('/api/v1/session')).json();const headers={'Content-Type':'application/json','X-CSRF-Token':s.csrf_token};const r=await fetch('/api/v1'+path,{method,headers,...(data===null?{}:{body:JSON.stringify(data)})});const v=await r.json();if(!r.ok)throw Error(v.error);return v}""", [path, method, data])
+                    return page.evaluate("""async ([path,method,data])=>{const s=await (await fetch('/api/v1/session')).json();const headers={'Content-Type':'application/json','X-CSRF-Token':s.csrf_token};if(method==='DELETE'&&/^\/profiles\/[^/]+$/.test(path)){const v=await (await fetch('/api/v1'+path)).json();headers['If-Match']='"'+v.revision+'"';}const r=await fetch('/api/v1'+path,{method,headers,...(data===null?{}:{body:JSON.stringify(data)})});const v=await r.json();if(!r.ok)throw Error(v.error);return v}""", [path, method, data])
                 api = call
                 api("/versions/install","POST",{"version":"0.72.1"})
                 page.get_by_role("button", name="设置 / 关于").click()
@@ -143,6 +142,7 @@ def main():
                 for spec in server_specs:
                     eventually(lambda: forward(spec["remote"],1024))
                 expect(page.locator(".profile-card").get_by_text("已登录 FRPS",exact=True)).to_be_visible(timeout=30000)
+                expect(page.locator(".profile-table").get_by_text("已登录 FRPS",exact=True)).to_have_count(2,timeout=30000)
                 page.evaluate("window.scrollTo(0,0)");page.screenshot(path=str(OUT/"multi-profiles.png"),full_page=True)
                 binding=api("/telemetry/settings")
                 assert len(binding["bindings"])==2 and len(set(binding["bindings"].values()))==2

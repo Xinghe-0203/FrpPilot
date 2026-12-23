@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { Activity, Network, Info, Check, AlertCircle } from "lucide-react";
-import { api, enc } from "./api";
+import { api, enc, ApiError } from "./api";
 import { Button, Badge } from "./components";
 import { redactDiagnostic } from "./operations";
 export type InspectorTab = "overview" | "proxies" | "telemetry";
@@ -132,8 +132,10 @@ type SavedProxy = {
   local_ip: string | null;
   local_port: number | null;
   remote_port: number | null;
+  remote_domains?: string[];
+  subdomain?: string|null;
 };
-type ProxyList = { proxies: SavedProxy[] };
+type ProxyList = { proxies: SavedProxy[]; revision?:string };
 type ProxyChangeResult = {
   ok: boolean;
   saved: boolean;
@@ -148,12 +150,15 @@ export function ProfileProxyManager({
   globalBusy,
   onBusy,
   onRefresh,
+  onEdit,onDelete,
 }: {
   id: string;
   runtime?: import("./api").Runtime;
   globalBusy: boolean;
   onBusy: (value: boolean) => void;
   onRefresh: () => Promise<void>;
+  onEdit?: (name:string)=>void;
+  onDelete?: (name:string,revision?:string)=>void;
 }) {
   const [proxies, setProxies] = useState<SavedProxy[] | null>(null),
     [selected, setSelected] = useState<string[]>([]),
@@ -162,9 +167,27 @@ export function ProfileProxyManager({
     [result, setResult] = useState<ProxyChangeResult | null>(null),
     [probes, setProbes] = useState<Record<string, ProbeResult>>({}),
     [probeBusy, setProbeBusy] = useState<string | null>(null);
+  const [revision,setRevision]=useState<string|undefined>();
+  const [reload,setReload]=useState(0);
+  const [checkingAll,setCheckingAll]=useState(false);
+  const [probeProgress,setProbeProgress]=useState({done:0,total:0});
+  const allProbeController=React.useRef<AbortController|null>(null);
+  useEffect(()=>()=>allProbeController.current?.abort(),[id]);
+  const [registry,setRegistry]=useState<Record<string,string>>({});
+  useEffect(()=>{
+    setRegistry({});
+    if(!onEdit||!(runtime?.admin_ready??runtime?.process_ready))return;
+    const ctrl=new AbortController();let timer:ReturnType<typeof setTimeout>;
+    const poll=async()=>{
+      try{const v=await api<{proxies:{name:string,status:string}[]}>("/profiles/"+enc(id)+"/client-status","GET",undefined,ctrl.signal);
+        if(!ctrl.signal.aborted)setRegistry(Object.fromEntries(v.proxies.map(x=>[x.name,x.status])));
+      }catch{if(!ctrl.signal.aborted)setRegistry({})}
+      if(!ctrl.signal.aborted)timer=setTimeout(poll,7000)
+    };void poll();return()=>{ctrl.abort();clearTimeout(timer)}
+  },[id,!!onEdit,runtime?.admin_ready,runtime?.process_ready]);
   useEffect(() => {
     const ctrl = new AbortController();
-    setProxies(null);
+    setProxies(null);setRevision(undefined);
     setSelected([]);
     setErr("");
     setResult(null);
@@ -176,13 +199,13 @@ export function ProfileProxyManager({
       ctrl.signal,
     )
       .then((v) => {
-        if (!ctrl.signal.aborted) setProxies(v.proxies);
+        if (!ctrl.signal.aborted) {setProxies(v.proxies);setRevision(v.revision)};
       })
       .catch((e) => {
         if (!ctrl.signal.aborted) setErr(redactDiagnostic(String(e)));
       });
     return () => ctrl.abort();
-  }, [id]);
+  }, [id,reload]);
   const all = proxies ?? [],
     selection = new Set(selected),
     every = all.length > 0 && all.every((p) => selection.has(p.name)),
@@ -196,8 +219,9 @@ export function ProfileProxyManager({
     runtime?.state ?? "",
   );
   const running = runtime?.state === "running";
-  async function change(enabled: boolean) {
-    if (!selected.length || busy || globalBusy || transition) return;
+  async function change(enabled: boolean,names=selected) {
+    if (!names.length || busy || globalBusy || transition || checkingAll) return;
+    if(!revision){setErr("配置版本未知，请刷新后操作。");return}
     if (
       running &&
       !window.confirm(
@@ -213,32 +237,36 @@ export function ProfileProxyManager({
       const v = await api<ProxyChangeResult>(
         "/profiles/" + enc(id) + "/proxies/batch",
         "POST",
-        { names: selected, enabled, restart: running },
+        { names, enabled, restart: running },
+        undefined,revision,
       );
       setResult(v);
       if (Array.isArray(v.proxies)) setProxies(v.proxies);
+      const next=await api<ProxyList>("/profiles/"+enc(id)+"/proxies");setProxies(next.proxies);setRevision(next.revision);
       setProbes({});
       if (v.saved) setSelected([]);
       await onRefresh();
     } catch (e) {
-      setErr(redactDiagnostic(String(e)));
+      setErr(e instanceof ApiError&&e.status===409?"代理配置已被其他窗口修改。未保存任何修改，请刷新代理列表并重新选择。":redactDiagnostic(String(e)));
       await onRefresh().catch(() => {});
     } finally {
       setBusy(false);
       onBusy(false);
     }
   }
-  async function check(p: SavedProxy) {
-    setProbeBusy(p.name);
+  const canProbe=(p:SavedProxy)=>["tcp","http","https"].includes(p.type.toLowerCase())&&(p.type.toLowerCase()!=="tcp"||!!p.remote_port);
+  async function check(p: SavedProxy,signal?:AbortSignal) {
+    if(!signal)setProbeBusy(p.name);
     try {
       const v = await api<ProbeResult>(
         "/profiles/" + enc(id) + "/probe",
         "POST",
         { proxy_name: p.name },
+        signal,
       );
-      setProbes((old) => ({ ...old, [p.name]: v }));
+      if(!signal?.aborted)setProbes((old) => ({ ...old, [p.name]: v }));
     } catch (e) {
-      setProbes((old) => ({
+      if(!signal?.aborted)setProbes((old) => ({
         ...old,
         [p.name]: {
           ok: false,
@@ -247,8 +275,14 @@ export function ProfileProxyManager({
         },
       }));
     } finally {
-      setProbeBusy(null);
+      if(!signal)setProbeBusy(null);
     }
+  }
+  async function checkAll(){
+    const items=all.filter(canProbe).slice(0,max);const ctrl=new AbortController();allProbeController.current=ctrl;
+    setCheckingAll(true);setProbeProgress({done:0,total:items.length});let index=0;
+    try{await Promise.all(Array.from({length:Math.min(3,items.length)},async()=>{while(index<items.length&&!ctrl.signal.aborted){const p=items[index++];await check(p,ctrl.signal);if(!ctrl.signal.aborted)setProbeProgress(x=>({...x,done:x.done+1}))}}))}
+    finally{if(allProbeController.current===ctrl){setCheckingAll(false);allProbeController.current=null}}
   }
   return (
     <section aria-label="代理配置管理" className="proxy-manager">
@@ -259,7 +293,7 @@ export function ProfileProxyManager({
             配置启用状态与实际注册状态分别显示。修改运行中的代理需要确认重启客户端。
           </p>
         </div>
-        <Badge>{all.length} 个配置代理</Badge>
+        <div className="actions"><Badge>{all.length} 个配置代理</Badge><Button disabled={busy||globalBusy||checkingAll} onClick={()=>setReload(x=>x+1)}>刷新代理列表</Button></div>
       </div>
       {err && (
         <div className="banner error" role="alert">
@@ -318,6 +352,8 @@ export function ProfileProxyManager({
               >
                 批量禁用代理
               </Button>
+              {onEdit&&<Button disabled={busy||globalBusy||!!probeBusy||checkingAll||!all.some(canProbe)} onClick={()=>void checkAll()}>{checkingAll?"检测 "+probeProgress.done+"/"+probeProgress.total:"全部 TCP 检测"}</Button>}
+              {checkingAll&&<Button kind="ghost" onClick={()=>allProbeController.current?.abort()}>取消检测</Button>}
               <Button
                 kind="ghost"
                 disabled={busy || !selected.length}
@@ -349,9 +385,11 @@ export function ProfileProxyManager({
                   </th>
                   <th>代理名称</th>
                   <th>类型 / 本地端口</th>
-                  <th>远端端口</th>
+                  <th>远端端口 / 域名</th>
                   <th>配置状态</th>
+                  {onEdit&&<th>客户端注册</th>}
                   <th>连通检测</th>
+                  {onEdit&&<th>操作</th>}
                 </tr>
               </thead>
               <tbody>
@@ -391,19 +429,20 @@ export function ProfileProxyManager({
                         </small>
                       </div>
                     </td>
-                    <td>{p.remote_port ?? "—"}</td>
+                    <td>{p.remote_port ?? (p.remote_domains?.join(", ")||p.subdomain||"—")}</td>
                     <td>
                       <Badge kind={p.enabled ? "good" : "neutral"}>
                         {p.enabled ? "配置已启用" : "配置已禁用"}
                       </Badge>
                     </td>
+                    {onEdit&&<td><Badge kind={["running","online"].includes((registry[p.name]??"").toLowerCase())?"good":"neutral"}>{registry[p.name]??"未核实"}</Badge></td>}
                     <td>
                       <div className="profile-cell-stack">
                         <Button
                           disabled={
                             busy ||
                             globalBusy ||
-                            !!probeBusy ||
+                            !!probeBusy || checkingAll ||
                             !["tcp", "http", "https"].includes(
                               p.type.toLowerCase(),
                             ) ||
@@ -426,14 +465,18 @@ export function ProfileProxyManager({
                         )}
                       </div>
                     </td>
+                    {onEdit&&<td><div className="actions proxy-row-actions">
+                      <Button disabled={busy||globalBusy||transition||checkingAll} onClick={()=>void change(!p.enabled,[p.name])}>{p.enabled?"禁用":"启用"}</Button>
+                      <Button disabled={busy||globalBusy||transition||checkingAll} onClick={()=>onEdit(p.name)}>编辑</Button>
+                      <Button kind="danger" disabled={busy||globalBusy||transition||checkingAll} onClick={()=>onDelete?.(p.name,revision)}>删除</Button>
+                    </div></td>}
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
           <p className="small muted" style={{ marginTop: 8 }}>
-            仅支持已保存固定远端端口的 TCP
-            代理握手检测；不代表应用层可用、认证或业务数据成功。
+            仅支持已保存固定远端端口的 TCP 代理或具体 HTTP(S) 域名握手检测；不代表应用层可用、认证或业务数据成功。
           </p>
         </>
       )}

@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Plus, Trash2, Check } from "lucide-react";
-import { type Input, type Version } from "./api";
+import { ApiError,type Input, type Version } from "./api";
 import {
   readConfig,
   writeConfig,
@@ -15,11 +15,13 @@ import { Modal, Button, Field } from "./components";
 import { AdvancedTransport, AdvancedProxy, AdvancedVisitor, OidcFields, ListField } from "./advanced-config-editor";
 export function ProfileEditor({
   initial,
+  focusProxy,
   versions,
   onSave,
   onClose,
 }: {
   initial: Input;
+  focusProxy?:string;
   versions: Version[];
   onSave: (input: Input) => Promise<void>;
   onClose: () => void;
@@ -28,6 +30,7 @@ export function ProfileEditor({
     [raw, setRaw] = useState(false),
     [err, setErr] = useState(""),
     [busy, setBusy] = useState(false);
+  React.useEffect(()=>{if(focusProxy)requestAnimationFrame(()=>document.getElementById("editor-proxy-"+focusProxy)?.scrollIntoView({block:"center"}))},[focusProxy]);
   let config: Obj = {};
   let parseError = "";
   try {
@@ -45,7 +48,7 @@ export function ProfileEditor({
     }
   };
   const updateProxy = (i: number, fn: (p: Proxy) => void) =>
-    update((c) => fn(c.proxies[i]));
+    update((c) => {const oldName=c.proxies[i].name;fn(c.proxies[i]);const newName=c.proxies[i].name;if(oldName!==newName&&Array.isArray(c.start))c.start=c.start.map((name:string)=>name===oldName?newName:name)});
   const updateVisitor = (i: number, fn: (p: Obj) => void) =>
     update((c) => fn(c.visitors[i]));
   async function submit(e: React.FormEvent) {
@@ -57,7 +60,7 @@ export function ProfileEditor({
       await onSave(v);
       onClose();
     } catch (e) {
-      setErr(String(e));
+      setErr(e instanceof ApiError&&e.status===409?"配置已在其他窗口修改。保留当前草稿，请先导出，再关闭编辑器并重新载入最新配置。":String(e));
     } finally {
       setBusy(false);
     }
@@ -315,13 +318,16 @@ export function ProfileEditor({
                   onClick={() =>
                     update((c) => {
                       c.proxies ??= [];
+                      let n=c.proxies.length+1;while(c.proxies.some((p:Proxy)=>p.name==="proxy-"+n))n++;
+                      const name="proxy-"+n;
                       c.proxies.push({
-                        name: "proxy-" + (c.proxies.length + 1),
+                        name,
                         type: "tcp",
                         localIP: "127.0.0.1",
                         localPort: 8080,
                         remotePort: 8080,
                       });
+                      if(Array.isArray(c.start)&&c.start.length)c.start=[...c.start.filter((x:string)=>x!=="__frp_pilot_no_proxy__"),name];
                     })
                   }
                 >
@@ -331,6 +337,7 @@ export function ProfileEditor({
               {proxies(config).map((p, i) => (
                 <div
                   key={i}
+                  id={"editor-proxy-"+p.name}
                   className="card"
                   style={{ marginBottom: 12, boxShadow: "none", padding: 15 }}
                 >
@@ -340,7 +347,7 @@ export function ProfileEditor({
                       className="icon-btn"
                       aria-label="删除隧道"
                       type="button"
-                      onClick={() => update((c) => c.proxies.splice(i, 1))}
+                      onClick={() => update((c) => {const [removed]=c.proxies.splice(i,1);if(Array.isArray(c.start)&&c.start.length){c.start=c.start.filter((x:string)=>x!==removed.name);if(!c.start.length)c.start=["__frp_pilot_no_proxy__"]}})}
                     >
                       <Trash2 size={16} />
                     </button>

@@ -270,6 +270,17 @@ impl Supervisor {
             admin.password.clone(),
         ))
     }
+    /// Clear only this runtime's bounded log ring. The same record mutex
+    /// serializes appending concurrent child output; lifecycle state untouched.
+    pub async fn clear_logs(&self, id: &str) -> usize {
+        let entry = self.entries.lock().await.get(id).cloned();
+        let Some(entry) = entry else { return 0 };
+        let mut r = entry.lock();
+        let count = r.logs.len();
+        r.logs.clear();
+        r.log_bytes = 0;
+        count
+    }
     pub async fn logs(&self, id: &str) -> Vec<LogEntry> {
         let e = self.entries.lock().await.get(id).cloned();
         e.map(|e| e.lock().logs.iter().cloned().collect())
@@ -1330,6 +1341,40 @@ mod tests {
         assert!(e.lock().fatal_connection_error.is_none());
     }
 
+    #[tokio::test]
+    async fn clearing_one_log_ring_preserves_other_profiles_and_future_capture() {
+        use tokio::io::AsyncWriteExt;
+        let d = tempfile::tempdir().unwrap();
+        let s = Supervisor::new(d.path().join("runtime"));
+        let id = Uuid::new_v4().to_string();
+        let other = Uuid::new_v4().to_string();
+        let entry = s.entry(&id).await;
+        s.entry(&other).await.push("info", "unrelated".into());
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let capture_task = tokio::spawn(capture(
+            reader,
+            entry.clone(),
+            Arc::new(vec!["secret-marker".into()]),
+            "info",
+        ));
+        writer.write_all(b"before secret-marker\n").await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            while s.logs(&id).await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(s.clear_logs(&id).await, 1);
+        assert!(s.logs(&id).await.is_empty());
+        assert_eq!(entry.lock().log_bytes, 0);
+        assert_eq!(s.logs(&other).await[0].message, "unrelated");
+        writer.write_all(b"after secret-marker\n").await.unwrap();
+        writer.shutdown().await.unwrap();
+        capture_task.await.unwrap();
+        assert_eq!(s.logs(&id).await[0].message, "after [REDACTED]");
+        assert!(entry.lock().log_bytes > 0);
+    }
     #[tokio::test]
     async fn bounded_redacted_output() {
         let e = Arc::new(Entry::new(&Uuid::new_v4().to_string()));

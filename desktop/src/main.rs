@@ -456,6 +456,7 @@ fn download_destination(
         matches!(
             canonical.as_str(),
             "frpc.toml"
+                | "frpc.redacted.toml"
                 | "frp-pilot-diagnostics.txt"
                 | "frp-pilot-template.json"
                 | "frp-pilot-private-backup.json"
@@ -767,19 +768,6 @@ fn main() {
                             }
                             if test {
                                 let code = match next.path() {
-                                    "/__desktop_smoke_ok" => {
-                                        // Exercise the actual WebView attachment callback with
-                                        // harmless synthetic text, not a real installer or secret.
-                                        let launched = navigation_app.get_webview_window("main").is_some_and(|w| {
-                                            w.eval(r#"(() => {
-                                              const u=URL.createObjectURL(new Blob(['FRP Pilot native save fixture'],{type:'text/plain'}));
-                                              const a=document.createElement('a');a.href=u;a.download='frp-pilot-diagnostics.txt';
-                                              document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),5000);
-                                            })();"#).is_ok()
-                                        });
-                                        if !launched { request_shutdown_with_code(&navigation_app, 8); }
-                                        return false;
-                                    },
                                     "/__desktop_smoke_fail" => Some(6),
                                     _ => None,
                                 };
@@ -799,11 +787,22 @@ fn main() {
                         .on_download(move |webview, event| {
                             match event {
                                 tauri::webview::DownloadEvent::Requested { url, destination } => {
+                                    if test {
+                                        eprintln!("Native smoke download requested: scheme={}, origin_match={}, suggested={:?}",
+                                            url.scheme(), url.origin() == download_origin,
+                                            destination.file_name().and_then(|n| n.to_str()).filter(|s| s.len() <= 80 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b" .-_()".contains(&c))));
+                                    }
                                     if let Some(path) = download_destination(&download_root, &url, &download_origin, destination) {
-                                        if test { *download_test_path.lock().unwrap() = Some(path.clone()); }
+                                        if test {
+                                            eprintln!("Native smoke download destination reserved");
+                                            *download_test_path.lock().unwrap() = Some(path.clone());
+                                        }
                                         *destination = path;
                                         true
                                     } else {
+                                        if test {
+                                            eprintln!("Native smoke download refused by origin/name/private-directory policy");
+                                        }
                                         let _ = webview.window().set_title("FRP Pilot - 下载被拒绝或目录不可用");
                                         false
                                     }
@@ -813,6 +812,10 @@ fn main() {
                                     let _ = webview.window().set_title(title);
                                     if test {
                                         let path = download_test_path.lock().unwrap().take();
+                                        if test {
+                                            eprintln!("Native smoke download finished: success={success}, reserved={}, saved_file={}",
+                                                path.is_some(), path.as_ref().is_some_and(|p| p.is_file()));
+                                        }
                                         let verified = success && path.as_ref().is_some_and(|p| {
                                             p.file_name().and_then(|n| n.to_str()) == Some("frp-pilot-diagnostics.txt")
                                                 && p.parent().and_then(|parent| parent.parent()) == Some(download_root.join("downloads").as_path())
@@ -825,6 +828,7 @@ fn main() {
                                             }
                                             open_startup_window_internal(&download_app, true);
                                         } else {
+                                            eprintln!("Native smoke download did not verify exact saved fixture bytes");
                                             request_shutdown_with_code(&download_app, 8);
                                         }
                                     }
@@ -842,23 +846,36 @@ fn main() {
                             {
                                 // Verify real embedded JS renders the authenticated dashboard,
                                 // and that the browser can call the live session/profile APIs.
-                                // Redirect is test-only and intercepted by the native window.
+                                // Do not navigate the browser before starting the test download.
+                                // A rejected navigation and immediate Rust-side eval can invalidate
+                                // the blob context on WebKit; exercise the same in-page anchor path
+                                // used by the UI's actual exports.
                                 let script = r#"(() => {
-                                  const finish = ok => location.replace(ok ? '/__desktop_smoke_ok' : '/__desktop_smoke_fail');
+                                  if (window.__pilotSmokeStarted) return;
+                                  window.__pilotSmokeStarted = true;
+                                  const fail = () => location.replace('/__desktop_smoke_fail');
                                   const deadline = Date.now() + 25000;
                                   (async () => {
                                     while (!document.querySelector('#root .shell') && Date.now() < deadline) {
                                       await new Promise(resolve => setTimeout(resolve, 200));
                                     }
-                                    if (!document.querySelector('#root .shell')) return finish(false);
+                                    if (!document.querySelector('#root .shell')) return fail();
                                     const [session, profiles] = await Promise.all([
                                       fetch('/api/v1/session', {credentials:'same-origin'}),
                                       fetch('/api/v1/profiles', {credentials:'same-origin'})
                                     ]);
-                                    if (!session.ok || !profiles.ok) return finish(false);
+                                    if (!session.ok || !profiles.ok) return fail();
                                     const data = await session.json();
-                                    finish(data.authenticated === true && typeof data.csrf_token === 'string');
-                                  })().catch(() => finish(false));
+                                    if (data.authenticated !== true || typeof data.csrf_token !== 'string') return fail();
+                                    // Let rendering and the page-load/navigation callbacks settle.
+                                    setTimeout(() => {
+                                      const u=URL.createObjectURL(new Blob(['FRP Pilot native save fixture'],{type:'text/plain'}));
+                                      const a=document.createElement('a');a.href=u;a.download='frp-pilot-diagnostics.txt';
+                                      document.body.append(a);a.click();a.remove();
+                                      // WebKit may not consume blob data immediately. Keep this tiny
+                                      // fixture alive until the verified native save test exits.
+                                    }, 500);
+                                  })().catch(fail);
                                 })();"#;
                                 if w.eval(script).is_err() {
                                     request_shutdown_with_code(w.app_handle(), 6);
@@ -969,6 +986,12 @@ mod tests {
             Path::new("frp-pilot-private-backup.json")
         )
         .is_some());
+        assert!(
+            download_destination(&root, &blob, &origin, Path::new("frpc.redacted.toml")).is_some()
+        );
+        assert!(
+            download_destination(&root, &blob, &origin, Path::new("unapproved.toml")).is_none()
+        );
         assert!(
             download_destination(&root, &ticket, &origin, Path::new("unexpected.bat")).is_none()
         );

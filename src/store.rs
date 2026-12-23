@@ -3,6 +3,7 @@
 use crate::config;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -39,6 +40,9 @@ pub struct ProfileSummary {
     pub proxy_count: usize,
     pub proxy_types: Vec<String>,
     pub auth_method: String,
+    pub revision: String,
+    #[serde(skip_serializing)]
+    config_hash: [u8; 32],
     #[serde(skip_serializing)]
     pub login_fail_exit: bool,
 }
@@ -110,6 +114,8 @@ impl ProfileSummary {
                 },
                 proxy_count: proxies.map_or(0, Vec::len),
                 proxy_types,
+                revision: String::new(),
+                config_hash: Sha256::digest(profile.config_toml.as_bytes()).into(),
                 login_fail_exit: config
                     .get("loginFailExit")
                     .and_then(toml::Value::as_bool)
@@ -121,6 +127,7 @@ impl ProfileSummary {
         meta.enabled = profile.enabled;
         meta.auto_start = profile.auto_start;
         meta.version = profile.version.clone();
+        meta.revision = profile.revision_with_hash(&meta.config_hash);
         Ok(meta)
     }
 }
@@ -136,6 +143,23 @@ pub struct ProfileInput {
 }
 
 impl Profile {
+    /// Content-bound optimistic concurrency token, stable across reloads and
+    /// independent of runtime state. Stored TOML bytes include comments/order.
+    pub fn revision(&self) -> String {
+        let digest: [u8; 32] = Sha256::digest(self.config_toml.as_bytes()).into();
+        self.revision_with_hash(&digest)
+    }
+    fn revision_with_hash(&self, config_hash: &[u8; 32]) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"frp-pilot-profile-revision-v1");
+        for value in [&self.id, &self.name, &self.version] {
+            digest.update((value.len() as u64).to_be_bytes());
+            digest.update(value.as_bytes());
+        }
+        digest.update([u8::from(self.enabled), u8::from(self.auto_start)]);
+        digest.update(config_hash);
+        hex::encode(digest.finalize())
+    }
     fn input(&self) -> ProfileInput {
         ProfileInput {
             name: self.name.clone(),
@@ -927,6 +951,35 @@ mod tests {
                 0o600
             );
         }
+    }
+    #[tokio::test]
+    async fn cached_revision_matches_content_and_persists() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("store");
+        let s = Store::open(root.clone()).unwrap();
+        let mut input = ProfileInput {
+            name: "original".into(),
+            enabled: false,
+            auto_start: false,
+            version: "latest".into(),
+            config_toml: "serverAddr='localhost'".into(),
+        };
+        let p = s.create(input.clone()).await.unwrap();
+        let initial = p.revision();
+        assert_eq!(s.list_summaries().await[0].revision, initial);
+        input.name = "renamed".into();
+        let renamed = s.update(&p.id, input.clone()).await.unwrap();
+        assert_ne!(renamed.revision(), initial);
+        assert_eq!(s.list_summaries().await[0].revision, renamed.revision());
+        input.config_toml.push_str("\n# changed comment");
+        let changed = s.update(&p.id, input).await.unwrap();
+        assert_ne!(changed.revision(), renamed.revision());
+        assert_eq!(s.list_summaries().await[0].revision, changed.revision());
+        let reopened = Store::open(root).unwrap();
+        assert_eq!(
+            reopened.list_summaries().await[0].revision,
+            changed.revision()
+        );
     }
     #[tokio::test]
     async fn summary_never_echoes_malformed_address_credentials() {

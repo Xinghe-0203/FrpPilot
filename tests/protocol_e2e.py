@@ -17,7 +17,7 @@ import threading
 import urllib.error
 import urllib.request
 
-from loopback_e2e import VERSION, Echo, eventually, get_fixture, terminate, unused_port
+from loopback_e2e import VERSION, Echo, eventually, get_fixture, terminate, unused_port, daemon_env, redact_metadata_token
 
 
 class UdpEcho(socketserver.BaseRequestHandler):
@@ -92,6 +92,9 @@ def main():
             headers = {"Origin": f"http://127.0.0.1:{api_port}", "Content-Type": "application/json"}
             if csrf:
                 headers["X-CSRF-Token"] = csrf
+            if method=="DELETE" and endpoint.startswith("/profiles/") and endpoint.count("/")==2:
+                current=api("GET",endpoint)["revision"]
+                headers["If-Match"]=f'"{current}"'
             req = urllib.request.Request(api_url + endpoint,
                  data=json.dumps(payload).encode("utf-8") if payload is not None else None,
                  method=method, headers=headers)
@@ -109,7 +112,7 @@ def main():
                             for secret in (password, token, stcp_key, csrf):
                                 if secret:
                                     message = message.replace(secret, "[REDACTED]")
-                            detail = ": " + "".join(c for c in message if c.isprintable())[:800]
+                            detail = ": " + "".join(c for c in redact_metadata_token(message) if c.isprintable())[:800]
                     except (ValueError, AttributeError):
                         pass
                 raise RuntimeError(f"{method} {endpoint} failed with HTTP {exc.code}{detail}") from exc
@@ -240,7 +243,7 @@ transport.useEncryption = true
                 eventually(lambda: reachable(bind_port))
                 manager = subprocess.Popen([str(pilot), "--bind", f"127.0.0.1:{api_port}",
                                             "--data-dir", str(base/"pilot-data"), "--no-auto-download"],
-                                           env=dict(os.environ, FRP_PILOT_PASSWORD=password),
+                                           env=daemon_env(FRP_PILOT_PASSWORD=password),
                                            stdout=log2, stderr=subprocess.STDOUT)
                 eventually(lambda: api("GET", "/health"))
                 api("POST", "/login", {"password": password})
@@ -280,7 +283,7 @@ transport.useEncryption = true
                     out = (base/name).read_bytes()[-20000:].decode("utf-8", "replace")
                     for credential in (password, token, stcp_key):
                         out = out.replace(credential, "[REDACTED]")
-                    print(f"--- {name} (tail) ---\n{out}", file=sys.stderr)
+                    print(f"--- {name} (tail) ---\n{redact_metadata_token(out)}", file=sys.stderr)
                 raise
             finally:
                 if manager and manager.poll() is None and csrf:

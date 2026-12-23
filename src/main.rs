@@ -204,13 +204,45 @@ async fn list_profiles(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Val
     guard(&a, &h, false)?;
     response(a.store.list_summaries().await)
 }
+fn profile_view(p: &Profile) -> ApiResult<Value> {
+    let mut value = serde_json::to_value(p).map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Unable to serialize profile".into(),
+        )
+    })?;
+    value
+        .as_object_mut()
+        .unwrap()
+        .insert("revision".into(), json!(p.revision()));
+    Ok(value)
+}
+fn expected_revision(headers: &HeaderMap) -> ApiResult<String> {
+    let values = headers.get_all(header::IF_MATCH);
+    let mut it = values.iter();
+    let value = it
+        .next()
+        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.strip_prefix('"'))
+        .and_then(|v| v.strip_suffix('"'));
+    match value{
+        Some(v) if it.next().is_none()&&v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))=>Ok(v.into()),
+        _=>Err(ApiError(StatusCode::PRECONDITION_REQUIRED,"A current profile revision (If-Match) is required; reopen the saved profile before editing".into()))
+    }
+}
+fn check_revision(p: &Profile, expected: &str) -> ApiResult<()> {
+    if p.revision() != expected {
+        return Err(ApiError(StatusCode::CONFLICT,"This profile changed since you opened it. Refresh and review the saved configuration before applying your edits; nothing was stopped or overwritten.".into()));
+    }
+    Ok(())
+}
 async fn get_profile(
     State(a): State<App>,
     h: HeaderMap,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, false)?;
-    response(a.store.get(&id).await?)
+    response(profile_view(&a.store.get(&id).await?)?)
 }
 /// Await a manager-owned transaction without tying its lifetime to the HTTP
 /// waiter. Once accepted, the structural mutation keeps its exclusive gate
@@ -237,7 +269,7 @@ async fn create_profile(
     owned_task(async move {
         let _g = a.mutation.write().await;
         ensure_running(&a)?;
-        response(a.store.create(i).await?)
+        response(profile_view(&a.store.create(i).await?)?)
     })
     .await
 }
@@ -248,11 +280,13 @@ async fn update_profile(
     Json(i): Json<ProfileInput>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
+    let expected = expected_revision(&h)?;
     owned_task(async move {
         let _g = a.mutation.write().await;
         ensure_running(&a)?;
         i.validate()?;
-        let _ = a.store.get(&id).await?;
+        let prior = a.store.get(&id).await?;
+        check_revision(&prior, &expected)?;
         // Never change the on-disk config beneath an active instance. Disable may
         // stop it explicitly; other edits require a deliberate stop before saving.
         let live = a.supervisor.statuses().await.iter().any(|s| {
@@ -273,7 +307,7 @@ async fn update_profile(
                 ));
             }
         }
-        response(a.store.update(&id, i).await?)
+        response(profile_view(&a.store.update(&id, i).await?)?)
     })
     .await
 }
@@ -283,10 +317,12 @@ async fn delete_profile(
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
+    let expected = expected_revision(&h)?;
     owned_task(async move {
         let _g = a.mutation.write().await;
         ensure_running(&a)?;
-        let _ = a.store.get(&id).await?;
+        let prior = a.store.get(&id).await?;
+        check_revision(&prior, &expected)?;
         a.supervisor.stop(&id).await?;
         a.store.delete(&id).await?;
         a.supervisor.forget(&id).await?;
@@ -309,7 +345,7 @@ async fn clone_profile(
     owned_task(async move {
         let _g = a.mutation.write().await;
         ensure_running(&a)?;
-        response(a.store.clone_profile(&id).await?)
+        response(profile_view(&a.store.clone_profile(&id).await?)?)
     })
     .await
 }
@@ -488,7 +524,7 @@ async fn list_proxies(
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, false)?;
     let p = a.store.get(&id).await?;
-    response(json!({"proxies":config::proxy_summaries(&p.config_toml)?}))
+    response(json!({"proxies":config::proxy_summaries(&p.config_toml)?,"revision":p.revision()}))
 }
 async fn probe_profile(
     State(a): State<App>,
@@ -530,10 +566,12 @@ async fn batch_proxy_selection(
     Json(req): Json<ProxyBatchRequest>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
+    let expected = expected_revision(&h)?;
     owned_task(async move{
         let _gate=a.mutation.write().await;
         ensure_running(&a)?;
         let mut p=a.store.get(&id).await?;
+        check_revision(&p,&expected)?;
         let next=config::select_proxies(&p.config_toml,&req.names,req.enabled)?;
         let active=a.supervisor.statuses().await.iter().any(|s|s.profile_id==id&&(s.pid.is_some()||matches!(s.state.as_str(),"running"|"starting"|"stopping"|"restarting")));
         if active&&!req.restart{return Err(ApiError(StatusCode::CONFLICT,"Stop this profile or explicitly confirm restart to apply proxy selection".into()));}
@@ -558,6 +596,61 @@ async fn batch_proxy_selection(
             });
         }
         response(json!({"ok":true,"saved":true,"restarted":false,"proxies":proxies}))
+    }).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigApplyRequest {
+    profile: ProfileInput,
+    restart: bool,
+}
+async fn apply_config(
+    State(a): State<App>,
+    h: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+    Json(req): Json<ConfigApplyRequest>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, true)?;
+    let expected = expected_revision(&h)?;
+    owned_task(async move{
+        let _gate=a.mutation.write().await;
+        ensure_running(&a)?;
+        let old=a.store.get(&id).await?;
+        check_revision(&old,&expected)?;
+        let mut input=req.profile;
+        input.validate()?;
+        let active=a.supervisor.statuses().await.iter().any(|s|s.profile_id==id&&(s.pid.is_some()||matches!(s.state.as_str(),"running"|"starting"|"stopping"|"restarting")));
+        if active&&!req.restart{return Err(ApiError(StatusCode::CONFLICT,"Stop this profile or explicitly confirm restart to apply configuration".into()));}
+        // No-op changes do not disrupt an active connection.
+        if old.name==input.name.trim()&&old.enabled==input.enabled&&old.auto_start==input.auto_start&&old.version==input.version&&old.config_toml==input.config_toml{
+            return response(json!({"ok":true,"saved":true,"restarted":false}));
+        }
+        let exe=if active{
+            if input.version=="latest"{
+                input.version=a.versions.installed().await?.first().context("No installed verified frpc version")?.version.clone();
+            }
+            let exe=a.versions.executable(&input.version).await?;
+            // Validate the proposed bytes before disconnecting any current
+            // owned process; invalid/unsupported settings leave it untouched.
+            a.supervisor.verify_config(&input.config_toml,&exe).await?;
+            a.supervisor.stop(&id).await?;
+            Some(exe)
+        }else{None};
+        let p=match a.store.update(&id,input).await{
+            Ok(p)=>p,
+            Err(e) if active=>return response(json!({"ok":false,"saved":false,"restarted":false,"error":format!("Profile stopped; durable save failed. Previous configuration retained; start it manually: {e}")})),
+            Err(e)=>return Err(e.into()),
+        };
+        if let Some(exe)=exe.filter(|_|p.enabled){
+            if *a.shutdown.borrow(){return response(json!({"ok":false,"saved":true,"restarted":false,"error":"Service is shutting down; configuration saved"}));}
+            return response(match a.supervisor.start(&p,&exe).await{
+                Ok(status)=>json!({"ok":true,"saved":true,"restarted":true,"status":status}),
+                Err(e)=>json!({"ok":false,"saved":true,"restarted":false,"error":e.to_string()})
+            });
+        }
+        // A stopped profile or deliberately disabled active profile stays stopped.
+        response(json!({"ok":true,"saved":true,"restarted":false}))
     }).await
 }
 async fn client_status(
@@ -606,6 +699,33 @@ async fn logs(
     guard(&a, &h, false)?;
     let _ = a.store.get(&id).await?;
     response(a.supervisor.logs(&id).await)
+}
+async fn config_preview(
+    State(a): State<App>,
+    h: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, false)?;
+    let p = a.store.get(&id).await?;
+    let revision = p.revision();
+    let (config_toml, omitted_fields) =
+        tokio::task::spawn_blocking(move || config::masked_preview(&p.config_toml))
+            .await
+            .map_err(|_| anyhow!("Failed to generate masked preview"))??;
+    response(
+        json!({"config_toml":config_toml,"redacted":true,"omitted_fields":omitted_fields,"revision":revision}),
+    )
+}
+async fn clear_logs(
+    State(a): State<App>,
+    h: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, true)?;
+    let _gate = a.mutation.read().await;
+    ensure_running(&a)?;
+    let _ = a.store.get(&id).await?;
+    response(json!({"ok":true,"cleared":a.supervisor.clear_logs(&id).await}))
 }
 async fn installed(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
     guard(&a, &h, false)?;
@@ -991,6 +1111,9 @@ fn router(a: App) -> Router {
         .route("/profiles/{id}/stop", post(stop_profile))
         .route("/profiles/{id}/restart", post(restart_profile))
         .route("/profiles/{id}/logs", get(logs))
+        .route("/profiles/{id}/logs/clear", post(clear_logs))
+        .route("/profiles/{id}/config-preview", get(config_preview))
+        .route("/profiles/{id}/config-apply", post(apply_config))
         .route("/profiles/{id}/client-status", get(client_status))
         .route("/profiles/{id}/proxies", get(list_proxies))
         .route("/profiles/{id}/proxies/batch", post(batch_proxy_selection))

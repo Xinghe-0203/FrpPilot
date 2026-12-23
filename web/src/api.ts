@@ -10,6 +10,7 @@ export type Profile = {
   auto_start: boolean;
   version: string;
   config_toml?: string;
+  revision?: string;
   server_addr?: string | null;
   server_port?: number;
   protocol?: string;
@@ -97,9 +98,11 @@ export async function api<T>(
   method = "GET",
   data?: unknown,
   signal?: AbortSignal,
+  revision?: string,
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (data !== undefined) headers["Content-Type"] = "application/json";
+  if(revision)headers["If-Match"]='"'+revision+'"';
   if (method !== "GET" && method !== "HEAD" && token)
     headers["X-CSRF-Token"] = token;
   const r = await fetch(apiUrl(path), {

@@ -206,6 +206,336 @@ pub fn validate(raw: &str) -> Result<toml::Value> {
     Ok(v)
 }
 
+/// Display-only safe TOML preview. Never return original arbitrary strings,
+/// comments or dynamic keys; unknown fields are omitted rather than gambling
+/// on a credential denylist. Known numeric/boolean/enum settings are retained.
+pub fn masked_preview(raw: &str) -> Result<(String, usize)> {
+    const MASK: &str = "***";
+    fn mask() -> toml::Value {
+        toml::Value::String(MASK.into())
+    }
+    fn child_table(context: &str, key: &str) -> Option<&'static str> {
+        match (context, key) {
+            ("root", "auth") => Some("auth"),
+            ("root", "transport") => Some("client-transport"),
+            ("root", "log") => Some("log"),
+            ("auth", "oidc") => Some("oidc"),
+            ("client-transport", "tls") => Some("tls"),
+            ("proxy", "transport") => Some("proxy-transport"),
+            ("visitor", "transport") => Some("visitor-transport"),
+            ("proxy", "loadBalancer") => Some("load-balancer"),
+            ("proxy", "healthCheck") => Some("health-check"),
+            _ => None,
+        }
+    }
+    // Context-specific allowlist: a familiar key in an arbitrary/incorrect
+    // table does not qualify its value for display.
+    fn allowed(context: &str, key: &str) -> bool {
+        match context {
+            "root" => [
+                "serverAddr",
+                "serverPort",
+                "user",
+                "clientID",
+                "clientId",
+                "loginFailExit",
+                "start",
+                "dnsServer",
+                "natHoleStunServer",
+                "udpPacketSize",
+                "metadatas",
+            ]
+            .contains(&key),
+            "auth" => ["method", "token", "tokenSource"].contains(&key),
+            "oidc" => [
+                "clientID",
+                "clientId",
+                "clientSecret",
+                "tokenEndpointURL",
+                "audience",
+                "scope",
+                "additionalEndpointParams",
+            ]
+            .contains(&key),
+            "client-transport" => [
+                "protocol",
+                "proxyURL",
+                "poolCount",
+                "tcpMux",
+                "tcpMuxKeepaliveInterval",
+                "dialServerTimeout",
+                "dialServerKeepalive",
+                "heartbeatInterval",
+                "heartbeatTimeout",
+                "connectServerLocalIP",
+            ]
+            .contains(&key),
+            "tls" => [
+                "enable",
+                "useSystemCa",
+                "disableCustomTLSFirstByte",
+                "serverName",
+                "trustedCaFile",
+            ]
+            .contains(&key),
+            "log" => ["level", "maxDays", "disablePrintColor"].contains(&key),
+            "proxy" => [
+                "name",
+                "type",
+                "enabled",
+                "localIP",
+                "localPort",
+                "remotePort",
+                "customDomains",
+                "subdomain",
+                "locations",
+                "routeByHTTPUser",
+                "httpUser",
+                "httpPassword",
+                "secretKey",
+                "allowUsers",
+                "metadatas",
+                "annotations",
+                "requestHeaders",
+                "responseHeaders",
+                "multiplexer",
+                "httpConnectUser",
+                "httpConnectPassword",
+            ]
+            .contains(&key),
+            "visitor" => [
+                "name",
+                "type",
+                "enabled",
+                "serverName",
+                "serverUser",
+                "secretKey",
+                "bindAddr",
+                "bindPort",
+                "keepTunnelOpen",
+                "maxRetriesAnHour",
+                "minRetryInterval",
+                "fallbackTo",
+            ]
+            .contains(&key),
+            "proxy-transport" => [
+                "useEncryption",
+                "useCompression",
+                "bandwidthLimit",
+                "bandwidthLimitMode",
+                "proxyProtocolVersion",
+            ]
+            .contains(&key),
+            "visitor-transport" => ["useEncryption", "useCompression", "protocol"].contains(&key),
+            "load-balancer" => ["group", "groupKey"].contains(&key),
+            "health-check" => [
+                "type",
+                "path",
+                "timeoutSeconds",
+                "intervalSeconds",
+                "maxFailed",
+            ]
+            .contains(&key),
+            _ => false,
+        }
+    }
+    fn opaque(key: &str) -> bool {
+        [
+            "token",
+            "secretKey",
+            "groupKey",
+            "password",
+            "httpPassword",
+            "httpUser",
+            "clientSecret",
+            "clientID",
+            "clientId",
+            "tokenEndpointURL",
+            "audience",
+            "scope",
+            "proxyURL",
+            "serverAddr",
+            "localIP",
+            "bindAddr",
+            "serverName",
+            "user",
+            "serverUser",
+            "name",
+            "subdomain",
+            "customDomains",
+            "locations",
+            "routeByHTTPUser",
+            "dnsServer",
+            "natHoleStunServer",
+            "connectServerLocalIP",
+            "bandwidthLimit",
+            "group",
+            "path",
+            "serverName",
+            "additionalEndpointParams",
+            "metadatas",
+            "annotations",
+            "requestHeaders",
+            "responseHeaders",
+            "start",
+            "allowUsers",
+            "fallbackTo",
+            "tokenSource",
+            "trustedCaFile",
+            "serverName",
+            "httpConnectUser",
+            "httpConnectPassword",
+        ]
+        .contains(&key)
+    }
+    fn number(key: &str) -> bool {
+        [
+            "serverPort",
+            "localPort",
+            "remotePort",
+            "bindPort",
+            "logMaxDays",
+            "maxDays",
+            "poolCount",
+            "dialServerTimeout",
+            "dialServerKeepalive",
+            "heartbeatInterval",
+            "heartbeatTimeout",
+            "tcpMuxKeepaliveInterval",
+            "udpPacketSize",
+            "timeoutSeconds",
+            "intervalSeconds",
+            "maxFailed",
+            "maxRetriesAnHour",
+            "minRetryInterval",
+        ]
+        .contains(&key)
+    }
+    fn boolean(key: &str) -> bool {
+        [
+            "enable",
+            "enabled",
+            "loginFailExit",
+            "useEncryption",
+            "useCompression",
+            "useSystemCa",
+            "disableCustomTLSFirstByte",
+            "tcpMux",
+            "disablePrintColor",
+            "force",
+            "keepTunnelOpen",
+            "natholeKeepalive",
+            "tcpMuxPassthrough",
+        ]
+        .contains(&key)
+    }
+    fn allowed_enum(key: &str, value: &str) -> bool {
+        match key {
+            "type" => [
+                "tcp", "udp", "http", "https", "tcpmux", "stcp", "sudp", "xtcp",
+            ]
+            .contains(&value),
+            "protocol" => ["tcp", "kcp", "quic", "websocket", "wss"].contains(&value),
+            "method" => ["token", "oidc"].contains(&value),
+            "level" => ["trace", "debug", "info", "warn", "error"].contains(&value),
+            "bandwidthLimitMode" => ["client", "server"].contains(&value),
+            "proxyProtocolVersion" => ["v1", "v2"].contains(&value),
+            _ => false,
+        }
+    }
+    fn walk(
+        table: &toml::map::Map<String, toml::Value>,
+        omitted: &mut usize,
+        context: &str,
+    ) -> toml::map::Map<String, toml::Value> {
+        let mut clean = toml::map::Map::new();
+        for (key, value) in table {
+            let masked = if context == "root" && ["proxies", "visitors"].contains(&key.as_str()) {
+                if let Some(arr) = value.as_array() {
+                    toml::Value::Array(
+                        arr.iter()
+                            .map(|v| {
+                                v.as_table()
+                                    .map(|t| {
+                                        toml::Value::Table(walk(
+                                            t,
+                                            omitted,
+                                            if key == "proxies" { "proxy" } else { "visitor" },
+                                        ))
+                                    })
+                                    .unwrap_or_else(mask)
+                            })
+                            .collect(),
+                    )
+                } else {
+                    mask()
+                }
+            } else if let Some(child) = child_table(context, key) {
+                value
+                    .as_table()
+                    .map(|t| toml::Value::Table(walk(t, omitted, child)))
+                    .unwrap_or_else(mask)
+            } else if !allowed(context, key) {
+                *omitted += 1;
+                continue;
+            } else if opaque(key) {
+                if let Some(arr) = value.as_array() {
+                    toml::Value::Array(arr.iter().map(|_| mask()).collect())
+                } else {
+                    mask()
+                }
+            } else if number(key) {
+                value
+                    .as_integer()
+                    .map(toml::Value::Integer)
+                    .unwrap_or_else(mask)
+            } else if boolean(key) {
+                value
+                    .as_bool()
+                    .map(toml::Value::Boolean)
+                    .unwrap_or_else(mask)
+            } else if [
+                "type",
+                "protocol",
+                "method",
+                "level",
+                "bandwidthLimitMode",
+                "proxyProtocolVersion",
+            ]
+            .contains(&key.as_str())
+            {
+                value
+                    .as_str()
+                    .filter(|s| allowed_enum(key, s))
+                    .map(|s| toml::Value::String(s.into()))
+                    .unwrap_or_else(mask)
+            } else {
+                *omitted += 1;
+                continue;
+            };
+            clean.insert(key.clone(), masked);
+        }
+        clean
+    }
+    let original = validate(raw)?;
+    let mut omitted = 0;
+    let cleaned = walk(
+        original
+            .as_table()
+            .ok_or_else(|| anyhow!("Invalid configuration"))?,
+        &mut omitted,
+        "root",
+    );
+    let body = toml::to_string_pretty(&cleaned)
+        .map_err(|_| anyhow!("Unable to construct masked preview"))?;
+    Ok((
+        format!(
+            "# Masked read-only preview — not an importable configuration.\n# Unknown fields and all original comments are omitted.\n{body}"
+        ),
+        omitted,
+    ))
+}
+
 pub const NO_PROXY_SENTINEL: &str = "__frp_pilot_no_proxy__";
 #[derive(Serialize)]
 pub struct ProxySummary {
@@ -216,6 +546,8 @@ pub struct ProxySummary {
     pub local_ip: Option<String>,
     pub local_port: Option<u16>,
     pub remote_port: Option<u16>,
+    pub remote_domains: Vec<String>,
+    pub subdomain: Option<String>,
 }
 fn safe_host(value: &str) -> Option<String> {
     if value
@@ -284,6 +616,24 @@ pub fn proxy_summaries(raw: &str) -> Result<Vec<ProxySummary>> {
                 .get("remotePort")
                 .and_then(toml::Value::as_integer)
                 .map(|n| n as u16),
+            remote_domains: p
+                .get("customDomains")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(toml::Value::as_str)
+                .filter_map(|d| {
+                    safe_host(d).or_else(|| {
+                        d.strip_prefix("*.")
+                            .and_then(safe_host)
+                            .map(|s| format!("*.{s}"))
+                    })
+                })
+                .collect(),
+            subdomain: p
+                .get("subdomain")
+                .and_then(toml::Value::as_str)
+                .and_then(safe_host),
         })
         .collect())
 }
@@ -706,6 +1056,63 @@ transport.useEncryption = true
                 .as_bool()
                 .unwrap()
         );
+    }
+    #[test]
+    fn masked_preview_never_echoes_unknown_keys_strings_or_comments() {
+        let raw = r#"serverAddr="private-server.example"
+serverPort=7000
+# PRIVATE_COMMENT
+user="PRIVATE_USER"
+loginFailExit=false
+[auth]
+method="oidc"
+token="PRIVATE_TOKEN"
+serverPort=987654
+[auth.oidc]
+clientSecret="PRIVATE_OIDC"
+tokenEndpointURL="https://PRIVATE_ENDPOINT.example/"
+[auth.oidc.additionalEndpointParams]
+PRIVATE_HEADER_KEY="PRIVATE_HEADER_VALUE"
+[[proxies]]
+name="PRIVATE_PROXY_NAME"
+type="tcp"
+localIP="192.168.1.1"
+localPort=80
+remotePort=1234
+customUnknown="PRIVATE_UNKNOWN"
+PRIVATE_UNKNOWN_KEY=123456
+[proxies.loadBalancer]
+groupKey="PRIVATE_GROUP_KEY"
+[proxies.transport]
+useEncryption=true
+"#;
+        let (preview, omitted) = masked_preview(raw).unwrap();
+        assert!(omitted >= 2);
+        for secret in [
+            "private-server.example",
+            "PRIVATE_COMMENT",
+            "PRIVATE_USER",
+            "PRIVATE_TOKEN",
+            "PRIVATE_OIDC",
+            "PRIVATE_ENDPOINT",
+            "PRIVATE_HEADER_KEY",
+            "PRIVATE_HEADER_VALUE",
+            "PRIVATE_PROXY_NAME",
+            "192.168.1.1",
+            "PRIVATE_UNKNOWN",
+            "PRIVATE_UNKNOWN_KEY",
+            "123456",
+            "987654",
+            "PRIVATE_GROUP_KEY",
+        ] {
+            assert!(!preview.contains(secret), "leaked {secret}");
+        }
+        assert!(
+            preview.contains("clientSecret")
+                && preview.contains("groupKey")
+                && preview.contains("***")
+        );
+        assert!(preview.contains("serverPort = 7000") && preview.contains("useEncryption = true"));
     }
     #[test]
     fn group_key_is_redacted_from_diagnostics() {

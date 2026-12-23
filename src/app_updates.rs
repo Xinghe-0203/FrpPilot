@@ -106,11 +106,13 @@ async fn check_inner(mode: UpdateMode) -> Result<AppUpdate> {
             }
         }))
         .build()?;
+    // Only the dedicated redirect-disabled metadata client can attach the
+    // optional CI authentication. Checksums and installers use the separate
+    // unauthenticated release asset client above.
+    let metadata_client =
+        crate::versions::MetadataClient::new(Duration::from_secs(10), Duration::from_secs(20))?;
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
-    let request = client
-        .get(LATEST_API)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
+    let request = metadata_client.get(Url::parse(LATEST_API)?)?;
     let metadata = fetch_bytes(request, MAX_METADATA, true).await?;
     let result = if let Some(metadata) = metadata {
         let release: Release =
@@ -125,10 +127,7 @@ async fn check_inner(mode: UpdateMode) -> Result<AppUpdate> {
         if candidate.is_none() && result.update_available {
             if let Some(target) = expected.as_deref() {
                 let newest = stable_tag(&release.tag_name)?;
-                let request = client
-                    .get(RECENT_API)
-                    .header("Accept", "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2022-11-28");
+                let request = metadata_client.get(Url::parse(RECENT_API)?)?;
                 let data = fetch_bytes(request, MAX_RECENT_METADATA, false)
                     .await?
                     .context("Official recent app release metadata unavailable")?;

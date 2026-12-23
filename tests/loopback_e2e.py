@@ -20,6 +20,27 @@ import urllib.request
 import urllib.error
 import zipfile
 
+# The CI token belongs only to the manager's metadata client. Remove this
+# wrapper secret (and any explicit developer metadata token) from our parent
+# process environment before fixture fetches, frps/frpc subprocesses, or browser
+# launches. Never print the token or pass it as command-line arguments.
+_CI_METADATA_TOKEN = os.environ.pop("FRP_PILOT_CI_METADATA_TOKEN", "")
+_EXPLICIT_METADATA_TOKEN = os.environ.pop("FRP_PILOT_GITHUB_METADATA_TOKEN", "")
+_MANAGER_METADATA_TOKEN = _CI_METADATA_TOKEN or _EXPLICIT_METADATA_TOKEN
+del _CI_METADATA_TOKEN, _EXPLICIT_METADATA_TOKEN
+
+
+def redact_metadata_token(text):
+    return text.replace(_MANAGER_METADATA_TOKEN, "[REDACTED]") if _MANAGER_METADATA_TOKEN else text
+
+
+def daemon_env(**overrides):
+    env = dict(os.environ, **overrides)
+    if _MANAGER_METADATA_TOKEN:
+        env["FRP_PILOT_GITHUB_METADATA_TOKEN"] = _MANAGER_METADATA_TOKEN
+    return env
+
+
 VERSION = "0.72.1"
 DIGESTS = {
     ("Linux", "amd64"): "2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394",
@@ -121,7 +142,7 @@ def main():
         assert len({server_port, remote_port, api_port, metrics_port, echo.server_address[1]}) == 5
         server_config = base / "frps.toml"
         server_config.write_text(f'bindAddr = "127.0.0.1"\nproxyBindAddr = "127.0.0.1"\nbindPort = {server_port}\nauth.token = "{token}"\ntransport.tls.force = true\nwebServer.addr = "127.0.0.1"\nwebServer.port = {metrics_port}\nwebServer.user = "monitor"\nwebServer.password = "{dashboard_password}"\nenablePrometheus = true\n', encoding="utf-8")
-        env = dict(os.environ, FRP_PILOT_PASSWORD=password)
+        env = daemon_env(FRP_PILOT_PASSWORD=password)
         manager, frps_proc = None, None
         profile_id = None
         url = f"http://127.0.0.1:{api_port}/api/v1"
@@ -135,6 +156,9 @@ def main():
             req.add_header("Origin", f"http://127.0.0.1:{api_port}")
             if csrf:
                 req.add_header("X-CSRF-Token", csrf)
+            if method=="DELETE" and path.startswith("/profiles/") and path.count("/")==2:
+                current=api("GET",path)["revision"]
+                req.add_header("If-Match",f'"{current}"')
             try:
                 with opener.open(req, timeout=180) as res:
                     if expected is not None:
@@ -154,7 +178,7 @@ def main():
                             for secret in (password, token, dashboard_password, csrf):
                                 if secret:
                                     message = message.replace(secret, "[REDACTED]")
-                            detail = ": " + "".join(c for c in message if c.isprintable())[:800]
+                            detail = ": " + "".join(c for c in redact_metadata_token(message) if c.isprintable())[:800]
                     except (ValueError, AttributeError):
                         pass
                 raise RuntimeError(f"{method} {path} returned HTTP {err.code}{detail}") from err
@@ -332,7 +356,7 @@ transport.useEncryption = true
                 for name in ("frps.log", "pilot.log"):
                     diagnostic = (base/name).read_bytes()[-16000:].decode("utf-8", "replace")
                     print(f"--- {name} (tail) ---", file=sys.stderr)
-                    print(diagnostic.replace(password, "[REDACTED]").replace(dashboard_password, "[REDACTED]").replace(token, "[REDACTED]"), file=sys.stderr)
+                    print(redact_metadata_token(diagnostic.replace(password, "[REDACTED]").replace(dashboard_password, "[REDACTED]").replace(token, "[REDACTED]")), file=sys.stderr)
                 raise
             finally:
                 # Stop through the control plane before terminating it, including

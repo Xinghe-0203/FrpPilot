@@ -53,7 +53,8 @@ import {
   type BatchReport,
   type BatchResponse,
 } from "./api";
-import { defaultToml } from "./config";
+import { defaultToml, readConfig, writeConfig, setProxyType } from "./config";
+import {ConfigPage} from "./config-page";
 import {
   connectionCounts,
   connectionFilterOptions,
@@ -105,6 +106,8 @@ import "./styles.css";
 const nav = [
   ["overview", "总览", LayoutDashboard],
   ["profiles", "连接与隧道", Network],
+  ["proxies","代理管理",Globe],
+  ["config","配置文件",FileText],
   ["versions", "FRP 版本", Box],
   ["logs", "运行日志", Terminal],
   ["settings", "设置 / 关于", Settings],
@@ -145,7 +148,7 @@ function App() {
     [loadError, setLoadError] = useState(""),
     [loading, setLoading] = useState(true),
     [working, setWorking] = useState(""),
-    [editor, setEditor] = useState<{ id?: string; input: Input } | null>(null),
+    [editor, setEditor] = useState<{ id?: string; input: Input; focusProxy?: string; revision?:string } | null>(null),
     [confirm, setConfirm] = useState<{
       title: string;
       detail: string;
@@ -156,6 +159,7 @@ function App() {
     [logError, setLogError] = useState(""),
     [logSearch, setLogSearch] = useState(""),
     [logLevel, setLogLevel] = useState("all"),
+    [logRefresh,setLogRefresh] = useState(0),
     [logPaused, setLogPaused] = useState(false),
     [logFollow, setLogFollow] = useState(false),
     [query, setQuery] = useState(""),
@@ -469,7 +473,7 @@ function App() {
       setLogs([]);
       return;
     }
-    if (logPaused) return;
+
     const ctrl = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const run = async () => {
@@ -481,20 +485,20 @@ function App() {
           ctrl.signal,
         );
         if (!ctrl.signal.aborted) {
-          setLogs(v);
+          setLogs(v.slice(-300));
           setLogError("");
         }
       } catch (e) {
         if (!ctrl.signal.aborted) setLogError(String(e));
       }
-      if (!ctrl.signal.aborted) timer = setTimeout(run, 2500);
+      if (!ctrl.signal.aborted && !logPaused) timer = setTimeout(run, 2500);
     };
     void run();
     return () => {
       ctrl.abort();
       clearTimeout(timer);
     };
-  }, [page, selectedLog, session?.authenticated, logPaused]);
+  }, [page, selectedLog, session?.authenticated, logPaused,logRefresh]);
   useEffect(() => {
     localStorage.setItem("metricsInterval", String(sampling));
   }, [sampling]);
@@ -626,19 +630,30 @@ function App() {
       },
     });
   }
-  async function edit(p: Profile) {
+  async function applyProfile(id:string,input:Input,revision?:string){
+    if(!revision)throw Error("配置版本未知，请关闭编辑器，刷新后重新编辑。");
+    const active=runtime.some(r=>r.profile_id===id&&r.state==="running");
+    if(!active){await api("/profiles/"+enc(id),"PATCH",input,undefined,revision);return "连接配置已保存"}
+    if(!window.confirm("客户端正在运行。应用配置需先验证，然后停止并重启客户端，现有连接将短暂中断。继续？"))throw Error("已取消应用配置");
+    const result=await api<{ok:boolean;saved:boolean;restarted:boolean;error?:string}>("/profiles/"+enc(id)+"/config-apply","POST",{profile:input,restart:true},undefined,revision);
+    if(!result.saved)throw Error(result.error??"配置未保存");
+    return result.ok? "连接配置已保存"+(result.restarted?"；客户端已重新启动":""):"配置已保存，但客户端后续操作失败："+redactDiagnostic(result.error??"请检查状态");
+  }
+  async function edit(p: Profile, proxyName?:string, addType?:string) {
     await action(
       "edit-" + p.id,
       async () => {
         const row = await api<Profile>("/profiles/" + enc(p.id));
+        let configToml=row.config_toml??"";
+        if(addType){const c=readConfig(configToml); c.proxies??=[];let n=c.proxies.length+1;while(c.proxies.some((q:any)=>q.name==="proxy-"+n))n++;const proxy={name:"proxy-"+n,type:"",localIP:"127.0.0.1",localPort:8080};setProxyType(proxy,addType);c.proxies.push(proxy);if(Array.isArray(c.start)&&c.start.length)c.start=[...c.start.filter((q:any)=>q!=="__frp_pilot_no_proxy__"),proxy.name];proxyName=proxy.name;configToml=writeConfig(c)}
         setEditor({
-          id: p.id,
+          id: p.id,focusProxy:proxyName,revision:row.revision,
           input: {
             name: row.name,
             enabled: row.enabled,
             auto_start: row.auto_start,
             version: row.version,
-            config_toml: row.config_toml ?? "",
+            config_toml: configToml,
           },
         });
       },
@@ -672,6 +687,8 @@ function App() {
     safePage * pageSize,
     (safePage + 1) * pageSize,
   );
+  const workspaceProfile=profiles.find(p=>p.id===selectedProfileId)??profiles[0];
+  const [profileRevision,setProfileRevision]=useState(0);
   const selectedProfile =
     visibleProfiles.find((p) => p.id === selectedProfileId) ??
     visibleProfiles[0];
@@ -817,7 +834,7 @@ function App() {
             <label htmlFor="quick-profile">快速定位配置</label>
             <select
               id="quick-profile"
-              value={selectedProfile?.id ?? ""}
+              value={workspaceProfile?.id ?? ""}
               onChange={(e) => {
                 const target = e.target.value;
                 if (!target) return;
@@ -825,7 +842,7 @@ function App() {
                 setQuery(target);
                 setFilter("all");
                 setInspectorTab("overview");
-                go("profiles");
+                if(page!=="proxies"&&page!=="config")go("profiles");
               }}
             >
               <option value="">选择配置</option>
@@ -837,6 +854,7 @@ function App() {
             </select>
           </div>
         )}
+        <div className="sidebar-shortcuts"><Button onClick={create}><Plus size={14}/>快速新建配置</Button>{health?.mode==="desktop"&&<a href="./__native/startup" className="btn"><Settings size={14}/>启动设置</a>}</div>
         <div>
           <div className="nav-label">管理</div>
           <nav id="main-navigation" className="nav" aria-label="主导航">
@@ -1418,7 +1436,7 @@ function App() {
                               run: () =>
                                 action(
                                   "delete",
-                                  () => api("/profiles/" + enc(p.id), "DELETE"),
+                                  () => api("/profiles/" + enc(p.id), "DELETE",undefined,undefined,p.revision),
                                   "配置已删除",
                                 ),
                             })
@@ -1552,7 +1570,7 @@ function App() {
                           aria-labelledby="inspector-tab-proxies"
                         >
                           <ProfileProxyManager
-                            key={p.id}
+                            key={p.id+"-"+profileRevision}
                             id={p.id}
                             runtime={r}
                             globalBusy={!!working}
@@ -1596,6 +1614,18 @@ function App() {
             </div>
           </>
         )}
+        {(page==="proxies"||page==="config")&&<>
+          <Head title={page==="proxies"?"代理管理":"配置文件"} detail={page==="proxies"?"按连接管理代理、检测 TCP 握手、编辑与启停。":"查看脱敏配置、导入、编辑和导出完整 TOML。"}/>
+          <Card title="选择客户端" action={<div className="actions">{workspaceProfile&&<>
+            <Button disabled={!!working||!workspaceProfile.enabled||["running","starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"start")}><Play size={15}/>启动客户端</Button>
+            <Button disabled={!!working||!["running","starting","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"stop")}><Square size={15}/>停止客户端</Button></>}<Button onClick={create}><Plus size={15}/>新建配置</Button></div>}><Field label="当前配置"><select value={workspaceProfile?.id??""} onChange={e=>setSelectedProfileId(e.target.value)}>{profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></Field></Card>
+          {workspaceProfile&&page==="config"&&<ConfigPage key={workspaceProfile.id} profile={workspaceProfile} runtime={rt(workspaceProfile)} onSaved={async()=>{await refresh();setProfileRevision(x=>x+1)}}/>}
+          {workspaceProfile&&page==="proxies"&&<Card title="代理工作区" subtitle="运行中修改代理需确认重启；转换状态期间禁止修改。">
+            <div className="proxy-quick-add">{["tcp","udp","http","https","stcp","xtcp","sudp","tcpmux"].map(t=><Button key={t} disabled={!!working||["starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void edit(workspaceProfile,undefined,t)}><Plus size={15}/>{t.toUpperCase()}</Button>)}</div>
+            <ProfileProxyManager key={workspaceProfile.id+"-"+profileRevision} id={workspaceProfile.id} runtime={rt(workspaceProfile)} globalBusy={!!working} onBusy={v=>setWorking(v?"proxy":"")} onRefresh={()=>refresh()} onEdit={name=>void edit(workspaceProfile,name)} onDelete={(name,revision)=>{if(!window.confirm("删除代理 "+name+"？"))return;void action("delete-proxy",async()=>{const p=await api<Profile>("/profiles/"+enc(workspaceProfile.id));if(p.revision!==revision)throw Error("配置已在其他窗口修改，请刷新并重新检查后操作。");const c=readConfig(p.config_toml??"");c.proxies=c.proxies.filter((q:any)=>q.name!==name);if(Array.isArray(c.start)){const prior=c.start;c.start=prior.filter((q:any)=>q!==name);if(prior.length&&!c.start.length)c.start=["__frp_pilot_no_proxy__"];}const outcome=await applyProfile(p.id,{name:p.name,version:p.version,enabled:p.enabled,auto_start:p.auto_start,config_toml:writeConfig(c)},revision);setProfileRevision(x=>x+1);if(outcome.includes("失败"))throw Error(outcome)},"代理已删除")}}/>
+            {(rt(workspaceProfile)?.admin_ready??rt(workspaceProfile)?.process_ready)&&<ClientRegistry id={workspaceProfile.id}/>}
+          </Card>}
+        </>}
         {page === "versions" && (
           <>
             <Head
@@ -1868,6 +1898,8 @@ function App() {
                     />
                     <strong>跟随最新日志</strong>
                   </label>
+                  <Button disabled={!selectedLog} onClick={()=>setLogRefresh(x=>x+1)}>立即刷新</Button>
+                  <Button kind="danger" disabled={!selectedLog||!!working} onClick={()=>{if(!window.confirm("清空当前客户端的日志缓冲区？"))return;void action("clear-logs",async()=>{await api("/profiles/"+enc(selectedLog)+"/logs/clear","POST");setLogs([]);setLogRefresh(x=>x+1)},"当前客户端日志已清空")}}>清空日志</Button>
                   <Button
                     kind={logPaused ? "primary" : ""}
                     onClick={() => setLogPaused(!logPaused)}
@@ -1886,7 +1918,7 @@ function App() {
               >
                 {visibleLogs.length ? (
                   visibleLogs.map((l, i) => (
-                    <div key={l.timestamp + "-" + i}>
+                    <div className={"log-line log-"+l.level.toLowerCase().replace(/[^a-z]/g,"")} key={l.timestamp + "-" + i}>
                       <span className="muted">{date(l.timestamp)}</span> [
                       {l.level}] {redactDiagnostic(l.message)}
                     </div>
@@ -2378,16 +2410,14 @@ function App() {
         {editor && (
           <ProfileEditor
             initial={editor.input}
+            focusProxy={editor.focusProxy}
             versions={installed}
             onClose={() => setEditor(null)}
             onSave={async (v) => {
-              await api(
-                editor.id ? "/profiles/" + enc(editor.id) : "/profiles",
-                editor.id ? "PATCH" : "POST",
-                v,
-              );
+              const outcome=editor.id?await applyProfile(editor.id,v,editor.revision):(await api("/profiles","POST",v),"连接配置已保存");
               await refresh();
-              setNotice({ kind: "success", text: "连接配置已保存" });
+              setProfileRevision(x=>x+1);
+              setNotice({ kind: outcome.includes("失败")?"error":"success", text: outcome });
             }}
           />
         )}

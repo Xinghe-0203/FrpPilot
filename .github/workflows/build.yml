@@ -84,11 +84,19 @@ jobs:
           cargo test --locked --all-targets
           cargo build --locked --release
           python packaging/check_runtime.py "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
+      - name: Real native FRP lifecycle and first-launch tests
+        shell: bash
+        env:
+          # Ephemeral, repository-scoped read token; never handed to fork PR
+          # code or build steps. Test harness forwards only to daemon metadata.
+          FRP_PILOT_CI_METADATA_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.token || '' }}
+        run: |
           python tests/loopback_e2e.py --archive "$FRP_ARCHIVE" --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
           python tests/protocol_e2e.py --archive "$FRP_ARCHIVE" --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
           python tests/first_launch_e2e.py --archive "$FRP_ARCHIVE" --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
-          python packaging/prepare.py "${{ github.ref_type == 'tag' && github.ref_name || '-' }}"
-      - name: Exercise real web dashboard with Chromium (Linux x64)
+      - shell: bash
+        run: python packaging/prepare.py "${{ github.ref_type == 'tag' && github.ref_name || '-' }}"
+      - name: Prepare Chromium and verify dashboard/editor contract (Linux x64)
         if: matrix.platform == 'linux' && matrix.arch == 'x64'
         shell: bash
         run: |
@@ -97,11 +105,18 @@ jobs:
           export CHROMIUM="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
           export PILOT_BINARY="$PWD/target/release/frp-pilot"
           export SCREENSHOT_DIR="$RUNNER_TEMP/frp-pilot-browser"
+          printf 'CHROMIUM=%s\nPILOT_BINARY=%s\nSCREENSHOT_DIR=%s\n' "$CHROMIUM" "$PILOT_BINARY" "$SCREENSHOT_DIR" >> "$GITHUB_ENV"
           python web/tests/browser_fixture.py
-          python web/tests/browser_forwarding.py
-          python web/tests/browser_telemetry.py
           test -x "$FRPC_VERIFY"
           python web/tests/browser_advanced_editor.py
+      - name: Real Chromium forwarding and telemetry (Linux x64)
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        shell: bash
+        env:
+          FRP_PILOT_CI_METADATA_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.token || '' }}
+        run: |
+          python web/tests/browser_forwarding.py
+          python web/tests/browser_telemetry.py
       - name: Verify fnOS lifecycle wrapper on Linux (not actual gateway acceptance)
         if: matrix.platform == 'linux'
         run: packaging/fnos/test-lifecycle.sh target/release/frp-pilot

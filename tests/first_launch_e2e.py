@@ -18,7 +18,7 @@ import urllib.request
 import urllib.error
 import uuid
 
-from loopback_e2e import Echo, eventually, get_fixture, terminate, unused_port
+from loopback_e2e import Echo, eventually, get_fixture, terminate, unused_port, daemon_env
 
 
 def main():
@@ -44,7 +44,7 @@ def main():
             f'bindAddr="127.0.0.1"\nproxyBindAddr="127.0.0.1"\nbindPort={server_port}\nauth.token="{token}"\ntransport.tls.force=true\n',
             encoding="utf-8",
         )
-        env = dict(os.environ, FRP_PILOT_PASSWORD=password)
+        env = daemon_env(FRP_PILOT_PASSWORD=password)
         # No inherited desktop bootstrap credential; authenticate using fixture password.
         env.pop("FRP_PILOT_DESKTOP_TOKEN", None)
         origin = f"http://127.0.0.1:{api_port}"
@@ -53,13 +53,24 @@ def main():
         manager = None
         frps_proc = None
 
-        def api(method, path, payload=None):
+        def api(method, path, payload=None, revision=None):
             req = urllib.request.Request(origin + "/api/v1" + path,
                 data=json.dumps(payload).encode() if payload is not None else None, method=method)
             req.add_header("Content-Type", "application/json")
             req.add_header("Origin", origin)
             if csrf:
                 req.add_header("X-CSRF-Token", csrf)
+            parts=path.strip("/").split("/")
+            requires_revision=parts[0]=="profiles" and (
+                (len(parts)==2 and method in ("PATCH","DELETE")) or
+                (len(parts)==3 and parts[2]=="config-apply") or
+                (len(parts)==4 and parts[2:]==["proxies","batch"]))
+            # Test fixture convenience only: real editors retain the revision from
+            # their original snapshot. False explicitly exercises missing header.
+            if requires_revision and revision is None:
+                revision=api("GET","/profiles/"+parts[1])["revision"]
+            if revision:
+                req.add_header("If-Match",f'"{revision}"')
             with opener.open(req, timeout=15) as res:
                 return json.loads(res.read())
 
@@ -244,6 +255,96 @@ def main():
                 assert api("POST",f"/profiles/{second}/proxies/batch",{"names":["second-batch-echo"],"enabled":True,"restart":True})["ok"]
                 eventually(lambda:forward(second_port),timeout=30)
                 print("Saved-endpoint TCP diagnostics, all-proxy disable sentinel, visitor preservation and explicit restart passed",flush=True)
+
+                # Dedicated safe readonly preview and per-profile log clear.
+                preview=api("GET",f"/profiles/{pid}/config-preview")
+                assert preview["redacted"] and token not in preview["config_toml"] and "***" in preview["config_toml"]
+                assert token in api("GET",f"/profiles/{pid}")["config_toml"]
+                old_other_logs=api("GET",f"/profiles/{second}/logs")
+                assert old_other_logs
+                csrf_before=csrf
+                csrf=None
+                try:
+                    api("POST",f"/profiles/{pid}/logs/clear",{})
+                    raise AssertionError("Log clear without CSRF was permitted")
+                except urllib.error.HTTPError as err:
+                    assert err.code==403
+                finally:
+                    csrf=csrf_before
+                assert api("POST",f"/profiles/{pid}/logs/clear",{})["cleared"]>0
+                assert api("GET",f"/profiles/{second}/logs")
+                assert forward(remote_port) and forward(second_port)
+
+                # Atomic full config apply: invalid official schema never stops
+                # current connection; explicit restart handles add/edit/delete.
+                add_port=unused_port();edited_port=unused_port()
+                assert len({server_port,remote_port,second_port,visitor_port,api_port,echo.server_address[1],add_port,edited_port})==8
+                extra=(f'\n[[proxies]]\nname="applied-extra"\ntype="tcp"\nlocalIP="127.0.0.1"\n'
+                       f'localPort={echo.server_address[1]}\nremotePort={add_port}\n')
+                def edited_input(text):
+                    return {"name":"Auto-start fixture","enabled":True,"auto_start":True,"version":version,"config_toml":text}
+                def apply_config(text,restart=True,revision=None):
+                    return api("POST",f"/profiles/{pid}/config-apply",{"profile":edited_input(text),"restart":restart},revision=revision)
+                current=eventually(both_connected,timeout=30)[0]
+                try:
+                    apply_config(raw+extra,False)
+                    raise AssertionError("Active config apply without explicit restart accepted")
+                except urllib.error.HTTPError as err:
+                    assert err.code==409
+                try:
+                    apply_config("definitelyInvalidOfficialField=true\n"+raw+extra)
+                    raise AssertionError("Invalid official schema accepted before active stop")
+                except urllib.error.HTTPError as err:
+                    assert err.code==400
+                assert eventually(both_connected,timeout=10)[0]["pid"]==current["pid"]
+                assert forward(remote_port) and forward(second_port)
+                # Simulate two authenticated editor tabs starting from one
+                # snapshot. Missing revision must not silently overwrite.
+                original_revision=api("GET",f"/profiles/{pid}")["revision"]
+                try:
+                    apply_config(raw+extra,revision=False)
+                    raise AssertionError("Missing config revision accepted")
+                except urllib.error.HTTPError as err:
+                    assert err.code==428
+                added=apply_config(raw+extra,revision=original_revision)
+                assert added["ok"] and added["saved"] and added["restarted"]
+                eventually(lambda:forward(remote_port) and forward(add_port) and forward(second_port),timeout=30)
+                saved=api("GET",f"/profiles/{pid}")
+                changed_revision=saved["revision"]
+                assert changed_revision!=original_revision
+                assert next(x for x in api("GET","/profiles") if x["id"]==pid)["revision"]==changed_revision
+                assert api("GET",f"/profiles/{pid}/config-preview")["revision"]==changed_revision
+                assert api("GET",f"/profiles/{pid}/proxies")["revision"]==changed_revision
+                active_pid=eventually(both_connected,timeout=30)[0]["pid"]
+                for method,path,body in [
+                    ("POST",f"/profiles/{pid}/config-apply",{"profile":edited_input(raw),"restart":True}),
+                    ("PATCH",f"/profiles/{pid}",edited_input(raw)),
+                    ("DELETE",f"/profiles/{pid}",None),
+                    ("POST",f"/profiles/{pid}/proxies/batch",{"names":["applied-extra"],"enabled":False,"restart":True})
+                ]:
+                    try:
+                        api(method,path,body,revision=original_revision)
+                        raise AssertionError(f"Stale revision accepted for {method} {path.split('/')[-1]}")
+                    except urllib.error.HTTPError as err:
+                        assert err.code==409
+                assert api("GET",f"/profiles/{pid}")["revision"]==changed_revision
+                assert eventually(both_connected,timeout=10)[0]["pid"]==active_pid
+                assert forward(add_port)
+                unchanged=apply_config(saved["config_toml"],revision=changed_revision)
+                assert unchanged["ok"] and unchanged["saved"] and not unchanged["restarted"]
+                assert api("GET",f"/profiles/{pid}")["revision"]==changed_revision
+                assert eventually(both_connected,timeout=10)[0]["pid"]==active_pid
+                print("Missing/stale revision rejected before mutation, no-op revision/PID stable",flush=True)
+                edited=apply_config(raw+extra.replace(f"remotePort={add_port}",f"remotePort={edited_port}"))
+                assert edited["ok"] and edited["restarted"]
+                eventually(lambda:not port_open(add_port) and forward(edited_port),timeout=30)
+                removed=apply_config(raw)
+                assert removed["ok"] and removed["restarted"]
+                eventually(lambda:not port_open(edited_port) and forward(remote_port) and forward(second_port),timeout=30)
+                assert len(api("GET",f"/profiles/{pid}/proxies")["proxies"])==1
+                # New logs after clearing remain available.
+                assert api("GET",f"/profiles/{pid}/logs")
+                print("Masked config preview, CSRF-guarded per-profile log clear and verified active apply/add/edit/delete passed",flush=True)
 
                 if os.name!="nt":
                     first,other=eventually(both_connected,timeout=30)

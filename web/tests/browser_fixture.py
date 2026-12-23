@@ -1,5 +1,5 @@
 """Browser integration test against a TEST-ONLY contract fixture. Never ships or contacts network."""
-import json, threading, time, os, tempfile
+import json, threading, time, os, tempfile, hashlib
 from pathlib import Path
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from playwright.sync_api import sync_playwright, expect
@@ -7,6 +7,8 @@ ROOT = Path(__file__).resolve().parents[1] / "dist"
 profiles, runtime, calls = [], {}, []
 telemetry_sources, telemetry_bindings = [], {}
 proxy_states = {}
+cleared_logs = set()
+def bump(p):p["revision"]=hashlib.sha256((p.get("revision","")+str(time.time_ns())).encode()).hexdigest()
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self,*a,**k): super().__init__(*a,directory=str(ROOT),**k)
     def log_message(self,*a): pass
@@ -68,17 +70,25 @@ class Handler(SimpleHTTPRequestHandler):
             result={'action':body['action'],'results':items}
         elif path=='/profiles':
             if self.command=='POST':
-                result={**body,'id':'profile-1','server_addr':'127.0.0.1','server_port':7000,'protocol':'tcp','auth_method':'token','proxy_count':1,'proxy_types':['tcp']};profiles.append(result)
+                result={**body,'id':'profile-1','server_addr':'127.0.0.1','server_port':7000,'protocol':'tcp','auth_method':'token','proxy_count':1,'proxy_types':['tcp']};bump(result);profiles.append(result)
             else:result=[{k:v for k,v in p.items() if k!='config_toml'} for p in profiles]
         elif path.startswith('/profiles/'):
             seg=path.split('/')
             p=next((x for x in profiles if x['id']==seg[2]),None)
+            if p and not p.get('revision'):bump(p)
+            requires_revision=(len(seg)==3 and self.command in ('PATCH','DELETE')) or (len(seg)==4 and seg[3]=='config-apply') or (len(seg)==5 and seg[3:]==['proxies','batch'])
+            if requires_revision and self.headers.get('If-Match')!=f'"{p["revision"]}"':
+                data=json.dumps({'error':'configuration changed, refresh and review'}).encode()
+                self.send_response(409);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
             if len(seg)==3:
-                if self.command=='PATCH':p.update(body)
+                if self.command=='PATCH':p.update(body);bump(p)
                 if self.command=='DELETE':profiles.remove(p)
                 result=p
             elif seg[3] in ('start','restart','stop'):
                 b=seg[3]!='stop';result={'profile_id':p['id'],'state':'running' if b else 'stopped','pid':1234 if b else None,'process_ready':b,'connection_state':'connected' if b else 'idle','admin_ready':b,'started_at':int(time.time())};runtime[p['id']]=result
+            elif seg[3]=='config-apply':p.update(body['profile']);bump(p);result={'ok':True,'saved':True,'restarted':True}
+            elif seg[3]=='config-preview':result={'revision':p['revision'],'config_toml':'serverPort = 7000\n[auth]\ntoken = "<redacted>"','redacted':True,'omitted_fields':1}
+            elif seg[3]=='client-status':result={'sampled_at':int(time.time()*1000),'proxies':[{'name':'fixture-proxy','status':'running'}]}
             elif seg[3]=='probe':
                 assert body=={} or body.get('proxy_name')=='fixture-proxy'
                 result={'ok':True,'latency_ms':0,'error':None}
@@ -86,10 +96,12 @@ class Handler(SimpleHTTPRequestHandler):
                 row={'name':'fixture-proxy','type':'tcp','enabled':proxy_states.get(p['id'],True),'local_ip':'127.0.0.1','local_port':9090,'remote_port':10090}
                 if len(seg)==5 and seg[4]=='batch':
                     assert body['names']==['fixture-proxy'] and body['restart']==(runtime.get(p['id'],{}).get('state')=='running')
-                    row['enabled']=body['enabled'];proxy_states[p['id']]=body['enabled']
+                    row['enabled']=body['enabled'];proxy_states[p['id']]=body['enabled'];bump(p)
                     result={'ok':True,'saved':True,'restarted':body['restart'],'proxies':[row]}
-                else:result={'proxies':[row]}
-            elif seg[3]=='logs':result=[{'timestamp':int(time.time()*1000),'level':'INFO','message':'fixture log, not actual FRP; token=fixture-secret'}]
+                else:result={'proxies':[row],'revision':p['revision']}
+            elif seg[3]=='logs':
+                if len(seg)==5 and seg[4]=='clear':cleared_logs.add(p['id']);result={'ok':True,'cleared':1}
+                else:result=[] if p['id'] in cleared_logs else [{'timestamp':int(time.time()*1000),'level':'INFO','message':'fixture log, not actual FRP; token=fixture-secret'}]
         data=json.dumps(result).encode()
         self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
 def main():
@@ -207,6 +219,26 @@ def main():
         page.get_by_label('搜索日志').fill('不存在的日志')
         expect(page.get_by_text('没有匹配的日志记录。')).to_be_visible()
         page.get_by_label('搜索日志').fill('')
+        page.get_by_role('button',name='立即刷新').click()
+        page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='清空日志').click()
+        expect(page.get_by_text('没有日志记录。')).to_be_visible()
+        page.get_by_role('button',name='配置文件',exact=True).click()
+        expect(page.get_by_role('region',name='脱敏配置预览')).to_contain_text('<redacted>')
+        page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='查看 / 编辑完整 TOML').click()
+        expect(page.get_by_label('完整 frpc.toml')).to_be_visible()
+        original=profiles[0].get('config_toml');old=page.get_by_label('完整 frpc.toml').input_value()
+        page.get_by_label('完整 frpc.toml').fill(old+'\n# stale edit test')
+        bump(profiles[0])
+        page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='保存配置',exact=True).click()
+        expect(page.get_by_text('配置已在别处修改。',exact=False)).to_be_visible()
+        assert profiles[0]['config_toml']==original and 'stale edit test' in page.get_by_label('完整 frpc.toml').input_value()
+        page.get_by_role('button',name='隐藏 / 放弃编辑').click()
+        expect(page.get_by_role('region',name='脱敏配置预览')).to_be_visible()
+        page.get_by_role('button',name='代理管理',exact=True).click()
+        expect(page.get_by_role('heading',name='代理管理',exact=True)).to_be_visible()
+        expect(page.get_by_role('button',name='TCPMUX',exact=True)).to_be_visible()
+        page.get_by_role('button',name='全部 TCP 检测').click()
+        expect(page.get_by_text('握手成功 · 0 ms',exact=True)).to_be_visible()
         page.get_by_role('button',name='FRP 版本').click()
         expect(page.get_by_role('heading',name='已安装版本')).to_be_visible()
         page.get_by_role('button',name='设置 / 关于').click()

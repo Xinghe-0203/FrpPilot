@@ -2,7 +2,7 @@
 import sys, os, time, socket, socketserver, threading, tempfile, secrets, subprocess, pathlib, json
 base_repo=pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(base_repo/'tests'))
-from loopback_e2e import get_fixture, unused_port, Echo, eventually, terminate
+from loopback_e2e import get_fixture, unused_port, Echo, eventually, terminate, daemon_env
 from playwright.sync_api import sync_playwright, expect
 dest=pathlib.Path(os.environ.get('SCREENSHOT_DIR',str(base_repo/'docs/screenshots')));dest.mkdir(parents=True,exist_ok=True)
 with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
  with (base/'frps.log').open('wb') as l1,(base/'pilot.log').open('wb') as l2:
   try:
    proc=subprocess.Popen([str(frps),'-c',str(config)],stdout=l1,stderr=subprocess.STDOUT,cwd=base)
-   pilot=subprocess.Popen([os.environ.get('PILOT_BINARY',str(base_repo/'target/debug/frp-pilot')),'--bind',f'127.0.0.1:{ap}','--data-dir',str(base/'data'),'--no-auto-download'],stdout=l2,stderr=subprocess.STDOUT,env=dict(os.environ,FRP_PILOT_PASSWORD=pw))
+   pilot=subprocess.Popen([os.environ.get('PILOT_BINARY',str(base_repo/'target/debug/frp-pilot')),'--bind',f'127.0.0.1:{ap}','--data-dir',str(base/'data'),'--no-auto-download'],stdout=l2,stderr=subprocess.STDOUT,env=daemon_env(FRP_PILOT_PASSWORD=pw))
    def can_connect(port):
       with socket.create_connection(('127.0.0.1',port),1):return True
    eventually(lambda: can_connect(ap))
@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
     b=p.chromium.launch(executable_path=os.environ.get('CHROMIUM','/usr/bin/chromium'),args=['--no-sandbox']);page=b.new_page(viewport={'width':1440,'height':900});errs=[];page.on('pageerror',lambda e:errs.append(str(e)))
     page.goto(f'http://127.0.0.1:{ap}/');page.get_by_label('管理员密码').fill(pw);page.get_by_role('button',name='登录',exact=True).click();expect(page.get_by_role('heading',name='连接总览')).to_be_visible()
     def api(path,method='GET',data=None):
-      return page.evaluate("""async ([path,method,data])=>{const s=await (await fetch('/api/v1/session')).json();const headers={'Content-Type':'application/json','X-CSRF-Token':s.csrf_token};const r=await fetch('/api/v1'+path,{method,headers,...(data===null?{}:{body:JSON.stringify(data)})});const v=await r.json();if(!r.ok)throw Error(v.error);return v}""",[path,method,data])
+      return page.evaluate("""async ([path,method,data])=>{const s=await (await fetch('/api/v1/session')).json();const headers={'Content-Type':'application/json','X-CSRF-Token':s.csrf_token};if(method==='DELETE'&&/^\/profiles\/[^/]+$/.test(path)){const v=await (await fetch('/api/v1'+path)).json();headers['If-Match']='"'+v.revision+'"';}const r=await fetch('/api/v1'+path,{method,headers,...(data===null?{}:{body:JSON.stringify(data)})});const v=await r.json();if(!r.ok)throw Error(v.error);return v}""",[path,method,data])
     api('/versions/install','POST',{'version':'0.72.1'});api('/metrics/settings','PUT',{'server_url':f'http://127.0.0.1:{mp}/metrics','username':'monitor','password':pw})
     page.get_by_role('button',name='新建连接').first.click();page.get_by_label('配置名称').fill('本地回环连接 · TCP');page.get_by_label('服务器地址').fill('127.0.0.1');page.get_by_label('服务器端口').fill(str(sp));page.get_by_label('Token',exact=True).fill(tok);page.get_by_role('button',name='添加',exact=True).click();page.get_by_label('名称',exact=True).fill('loopback-echo');page.get_by_label('本地端口').fill(str(echo.server_address[1]));page.get_by_label('远程端口').fill(str(rp));page.get_by_label('代理传输压缩').check();page.get_by_label('代理传输加密').check();page.locator('.modal').evaluate('(el) => el.scrollTop = 0');page.wait_for_timeout(200);page.screenshot(path=str(dest/'editor.png'));page.get_by_role('button',name='保存配置').click();expect(page.get_by_text('连接配置已保存')).to_be_visible()
     row=api('/profiles')[0];pid=row['id'];page.get_by_role('button',name='连接与隧道').click();page.get_by_role('button',name='启动',exact=True).click()
@@ -48,11 +48,57 @@ with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
     page.get_by_role('button',name='查看实时状态').click();expect(page.get_by_text('loopback-echo',exact=True).last).to_be_visible(timeout=20000)
     if page.get_by_role('button',name='关闭通知').is_visible(): page.get_by_role('button',name='关闭通知').click()
     page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'connections.png'),full_page=True)
+    # Dedicated proxy workspace: quick-add second real proxy while running, confirmed atomic restart.
+    page.get_by_role('button',name='代理管理',exact=True).click()
+    expect(page.get_by_role('heading',name='代理管理',exact=True)).to_be_visible()
+    extra_port=unused_port()
+    page.get_by_role('button',name='TCP',exact=True).click()
+    extra=page.locator('#editor-proxy-proxy-2')
+    expect(extra).to_be_visible()
+    extra.get_by_label('本地端口').fill(str(echo.server_address[1]))
+    extra.get_by_label('远程端口').fill(str(extra_port))
+    page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='保存配置').click()
+    expect(page.get_by_text('连接配置已保存；客户端已重新启动',exact=True)).to_be_visible(timeout=30000)
+    def extra_forward():
+     with socket.create_connection(('127.0.0.1',extra_port),2) as sock:
+      sock.sendall(b'actual-extra-proxy');return sock.recv(64)==b'actual-extra-proxy'
+    eventually(extra_forward)
+    page.get_by_role('button',name='全部 TCP 检测').click()
+    expect(page.get_by_text('握手成功',exact=False).first).to_be_visible(timeout=30000)
+    expect(page.get_by_role('row').filter(has_text='proxy-2').get_by_text('running',exact=True)).to_be_visible(timeout=30000)
+    if page.get_by_role('button',name='关闭通知').is_visible():page.get_by_role('button',name='关闭通知').click()
+    page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'proxy-management.png'),full_page=True)
+    # Delete second proxy via explicit two confirmations and verify port gone.
+    def accept_dialog(dialog):dialog.accept()
+    page.on('dialog',accept_dialog)
+    page.get_by_role('row').filter(has_text='proxy-2').get_by_role('button',name='删除',exact=True).click()
+    expect(page.get_by_text('代理已删除',exact=True)).to_be_visible(timeout=30000)
+    def extra_closed():
+     try:return not can_connect(extra_port)
+     except OSError:return True
+    eventually(extra_closed);eventually(forward)
+    # The default preview never loads full client TOML. Full reveal is explicit.
+    page.get_by_role('button',name='配置文件',exact=True).click()
+    preview=page.get_by_role('region',name='脱敏配置预览')
+    expect(preview).to_contain_text('serverPort',timeout=15000)
+    assert tok not in preview.inner_text() and pw not in preview.inner_text()
+    if page.get_by_role('button',name='关闭通知').is_visible():page.get_by_role('button',name='关闭通知').click()
+    page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'config-preview.png'),full_page=True)
+    page.get_by_role('button',name='查看 / 编辑完整 TOML').click()
+    raw=page.get_by_label('完整 frpc.toml');assert tok in raw.input_value()
+    page.get_by_role('button',name='隐藏 / 放弃编辑').click()
+    expect(preview).to_be_visible()
+    page.remove_listener('dialog',accept_dialog)
     page.get_by_role('button',name='总览',exact=True).click();expect(page.get_by_text('loopback-echo',exact=True)).to_be_visible(timeout=30000);page.wait_for_timeout(12000);forward();page.wait_for_timeout(12000)
     stats=api('/metrics');assert any(x['traffic_in_bytes']>0 and x['traffic_out_bytes']>0 for x in stats['proxies']);page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'overview.png'),full_page=True)
     page.get_by_role('button',name='切换明暗主题').click();page.wait_for_timeout(350);page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'overview-dark.png'),full_page=True)
     page.get_by_role('button',name='切换明暗主题').click();page.get_by_role('button',name='FRP 版本').click();expect(page.get_by_text('0.72.1',exact=True).first).to_be_visible();page.wait_for_timeout(4000);page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'versions.png'),full_page=True)
     page.get_by_role('button',name='运行日志').click();page.wait_for_timeout(2500);assert page.locator('.log-box').inner_text().find(tok)<0 and page.locator('.log-box').inner_text().find(pw)<0;page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'logs.png'))
+    page.get_by_role('button',name='暂停轮询').click()
+    page.get_by_role('button',name='立即刷新').click()
+    page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='清空日志').click()
+    expect(page.get_by_text('当前客户端日志已清空',exact=True)).to_be_visible()
+    expect(page.get_by_text('没有日志记录。',exact=True)).to_be_visible(timeout=10000)
     page.get_by_role('button',name='设置 / 关于').click()
     page.get_by_role('tab',name='备份与更新').click();expect(page.get_by_role('heading',name='备份与恢复')).to_be_visible()
     with page.expect_download() as download:

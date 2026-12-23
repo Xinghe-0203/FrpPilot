@@ -69,6 +69,7 @@ struct GithubAsset {
 pub struct VersionManager {
     root: PathBuf,
     client: Client,
+    metadata: MetadataClient,
     platform: Platform,
     mutation: Arc<Mutex<()>>,
     install_lock: Arc<Mutex<()>>,
@@ -200,9 +201,11 @@ impl VersionManager {
             }))
             .build()
             .map_err(|_| anyhow!("Could not initialize verified GitHub HTTPS client"))?;
+        let metadata = MetadataClient::new(Duration::from_secs(15), Duration::from_secs(90))?;
         Ok(Self {
             root,
             client,
+            metadata,
             platform: Platform::current()?,
             mutation: Arc::new(Mutex::new(())),
             install_lock: Arc::new(Mutex::new(())),
@@ -291,16 +294,7 @@ impl VersionManager {
     }
 
     async fn fetch_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
-        let url = Url::parse(url)?;
-        ensure!(
-            url.host_str() == Some("api.github.com") && release_host_allowed(&url),
-            "Unsafe upstream API URL"
-        );
-        let request = self
-            .client
-            .get(url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
+        let request = self.metadata.get(Url::parse(url)?)?;
         let bytes = request_bytes(request, MAX_API, FetchPhase::Metadata).await?;
         serde_json::from_slice(&bytes).context("Decode upstream release metadata")
     }
@@ -476,6 +470,96 @@ fn canonical_version(s: &str) -> Result<String> {
         "Only canonical stable FRP versions are supported"
     );
     Ok(s.to_owned())
+}
+
+/// Optional ephemeral CI token. Never persisted or installed as a default
+/// header. Only exact official release metadata requests may receive it.
+const METADATA_TOKEN_ENV: &str = "FRP_PILOT_GITHUB_METADATA_TOKEN";
+
+#[derive(Clone)]
+pub(crate) struct MetadataClient(Client);
+
+fn metadata_redirect_policy() -> redirect::Policy {
+    // Even a same-origin redirect could cross to a different repository or
+    // API operation. Do not forward the credential to any redirect target.
+    redirect::Policy::none()
+}
+
+impl MetadataClient {
+    pub(crate) fn new(connect: Duration, timeout: Duration) -> Result<Self> {
+        Ok(Self(
+            Client::builder()
+                .user_agent(concat!("frp-pilot/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(connect)
+                .timeout(timeout)
+                .https_only(true)
+                .redirect(metadata_redirect_policy())
+                .build()
+                .map_err(|_| {
+                    anyhow!("Could not initialize official GitHub metadata HTTPS client")
+                })?,
+        ))
+    }
+
+    pub(crate) fn get(&self, url: Url) -> Result<reqwest::RequestBuilder> {
+        let token = match std::env::var(METADATA_TOKEN_ENV) {
+            Ok(value) if value.is_empty() => None,
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => bail!("Invalid configured GitHub metadata authentication token"),
+        };
+        metadata_request_with_token(&self.0, url, token.as_deref())
+    }
+}
+
+fn metadata_endpoint_allowed(url: &Url) -> bool {
+    if !release_host_allowed(url)
+        || url.host_str() != Some("api.github.com")
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    match (url.path(), url.query()) {
+        ("/repos/fatedier/frp/releases/latest", None)
+        | ("/repos/fatedier/frp/releases", Some("per_page=100"))
+        | ("/repos/Xinghe-0203/FrpPilot/releases/latest", None)
+        | ("/repos/Xinghe-0203/FrpPilot/releases", Some("per_page=20")) => true,
+        (path, None) => path
+            .strip_prefix("/repos/fatedier/frp/releases/tags/v")
+            .is_some_and(|version| canonical_version(version).is_ok()),
+        _ => false,
+    }
+}
+
+fn metadata_request_with_token(
+    client: &Client,
+    url: Url,
+    token: Option<&str>,
+) -> Result<reqwest::RequestBuilder> {
+    ensure!(
+        metadata_endpoint_allowed(&url),
+        "Unsafe upstream GitHub release metadata endpoint"
+    );
+    let mut request = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(token) = token {
+        // Current GitHub Actions and PAT tokens use ASCII alphanumeric/underscore.
+        // Reject malformed configuration without displaying the value.
+        ensure!(
+            (16..=512).contains(&token.len())
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+            "Invalid configured GitHub metadata authentication token"
+        );
+        let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| anyhow!("Invalid configured GitHub metadata authentication token"))?;
+        header.set_sensitive(true);
+        request = request.header(reqwest::header::AUTHORIZATION, header);
+    }
+    Ok(request)
 }
 
 fn release_host_allowed(url: &Url) -> bool {
@@ -958,6 +1042,7 @@ fn unpack(bytes: &[u8], version: &str, platform: Platform) -> Result<(Vec<u8>, V
 async fn validate_native_version(path: &Path, expected: &str) -> Result<()> {
     let mut command = tokio::process::Command::new(path);
     command.env_clear();
+    command.env_remove(METADATA_TOKEN_ENV);
     #[cfg(windows)]
     {
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -1404,5 +1489,120 @@ mod tests {
         validate_native_version(&binary, "0.72.1").await.unwrap();
         manager.remove("0.72.1").await.unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn metadata_credential_is_exactly_scoped_and_sensitive() {
+        use reqwest::header::AUTHORIZATION;
+        let client = MetadataClient::new(Duration::from_secs(2), Duration::from_secs(3)).unwrap();
+        let fake = "fixture_token_never_real_123";
+        for url in [
+            "https://api.github.com/repos/fatedier/frp/releases/latest",
+            "https://api.github.com/repos/fatedier/frp/releases?per_page=100",
+            "https://api.github.com/repos/fatedier/frp/releases/tags/v0.72.1",
+            "https://api.github.com/repos/Xinghe-0203/FrpPilot/releases/latest",
+            "https://api.github.com/repos/Xinghe-0203/FrpPilot/releases?per_page=20",
+        ] {
+            let url = Url::parse(url).unwrap();
+            let request = metadata_request_with_token(&client.0, url.clone(), Some(fake))
+                .unwrap()
+                .build()
+                .unwrap();
+            let header = &request.headers()[AUTHORIZATION];
+            assert!(header.is_sensitive());
+            assert_eq!(header.to_str().unwrap(), format!("Bearer {fake}"));
+            assert!(!format!("{request:?}").contains(fake));
+            let anonymous = metadata_request_with_token(&client.0, url, None)
+                .unwrap()
+                .build()
+                .unwrap();
+            assert!(!anonymous.headers().contains_key(AUTHORIZATION));
+        }
+        for url in [
+            "https://github.com/fatedier/frp/releases/download/v0.72.1/file",
+            "https://release-assets.githubusercontent.com/file",
+            "https://api.github.com/repos/fatedier/frp/releases/assets/123",
+            "https://api.github.com/repos/evil/project/releases/latest",
+            "https://api.github.com/repos/fatedier/frp/releases/tags/v0.72.1?extra=1",
+            "https://api.github.com/repos/fatedier/frp/releases?per_page=101",
+            "https://api.github.com/repos/Xinghe-0203/FrpPilot/releases/latest#extra",
+            "http://api.github.com/repos/fatedier/frp/releases/latest",
+            "https://api.github.com:8443/repos/fatedier/frp/releases/latest",
+            "https://user@api.github.com/repos/fatedier/frp/releases/latest",
+        ] {
+            assert!(
+                metadata_request_with_token(&client.0, Url::parse(url).unwrap(), Some(fake))
+                    .is_err(),
+                "{url}"
+            );
+        }
+        let error = metadata_request_with_token(
+            &client.0,
+            Url::parse("https://api.github.com/repos/fatedier/frp/releases/latest").unwrap(),
+            Some("invalid\nsecret-value-not-logged"),
+        )
+        .err()
+        .unwrap();
+        assert!(!error.to_string().contains("secret-value-not-logged"));
+        let root =
+            std::env::temp_dir().join(format!("frp-pilot-metadata-scope-test-{}", Uuid::new_v4()));
+        let manager = VersionManager::new(root.clone()).unwrap();
+        let archive = manager
+            .client
+            .get(manager.platform.url("0.72.1"))
+            .build()
+            .unwrap();
+        assert!(!archive.headers().contains_key(AUTHORIZATION));
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_redirect_policy_never_forwards_even_fixture_auth() {
+        // Test the same production redirect policy with a synthetic local HTTP
+        // server and a non-secret fixture credential. Production metadata client
+        // additionally requires HTTPS and exact API origin/path.
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let second_addr = second.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let (mut conn, _) = first.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !bytes.ends_with(b"\r\n\r\n") && bytes.len() < 8192 {
+                let n = conn.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            assert!(
+                String::from_utf8_lossy(&bytes)
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer fixture-token")
+            );
+            conn.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://{second_addr}/must-not-follow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(metadata_redirect_policy())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("http://{first_addr}/release"))
+            .bearer_auth("fixture-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        responder.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), second.accept())
+                .await
+                .is_err()
+        );
     }
 }

@@ -15,7 +15,7 @@ FRP Pilot 使用官方 [frpc](https://github.com/fatedier/frp) 执行穿透，�
 
 ## 界面一览
 
-以下均为在 Linux 云电脑中运行真实 Rust 后端、官方 frps/frpc 0.72.1 和本地 TCP 回显服务时截取的界面；流量来自实际 frps 监控，使用一次性测试凭据，无模拟运行数据。这不是 Windows/Linux 原生安装包或 fnOS 实机部署的验收截图。
+以下均为在 Linux 云电脑中运行真实 Rust 后端、官方 frps/frpc 0.72.1 和本地 TCP 回显服务时截取的界面；流量来自实际 frps 监控，使用一次性测试凭据，无模拟运行数据。这不是 Windows/Linux 原生安装包或 fnOS 实机部署的验收截图。软件更新页展示实际查询时的暂无正式发行状态；不代表已通过公开安装包的实际升级验收。所有截图仅使用隔离回环测试配置，不包含用户私人服务器、日志或凭据。
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="FRP Pilot 实际运行总览：连接、流量、运行状态" width="100%" />
@@ -26,12 +26,14 @@ FRP Pilot 使用官方 [frpc](https://github.com/fatedier/frp) 执行穿透，�
 | ![夜间总览](docs/screenshots/overview-dark.png) | ![连接管理](docs/screenshots/connections.png) |
 | 配置编辑 | FRP 内核版本 |
 | ![配置编辑](docs/screenshots/editor.png) | ![内核版本管理](docs/screenshots/versions.png) |
+| 独立代理管理 | 脱敏配置文件预览 |
+| ![独立代理管理](docs/screenshots/proxy-management.png) | ![默认脱敏 TOML 预览](docs/screenshots/config-preview.png) |
 | 运行日志 | 设置与备份 |
 | ![运行日志](docs/screenshots/logs.png) | ![设置与备份](docs/screenshots/settings.png) |
 | 多服务器归属流量 | 监控源管理 |
 | ![真实按连接观测流量](docs/screenshots/telemetry-connection.png) | ![监控源管理](docs/screenshots/telemetry-sources.png) |
 
-**多配置批量管理：** 两个官方 frpc 同时真实转发，支持快速定位、批量操作、独立状态和分栏查看。
+**多配置批量管理：** 实际验收两个官方 frpc 同时转发，截图为批量启动操作返回与运行状态实时更新。在管理器中支持快速定位、批量操作和独立状态详情。
 
 ![实际多配置批量管理](docs/screenshots/multi-profiles.png)
 
@@ -54,7 +56,7 @@ FRP Pilot 使用官方 [frpc](https://github.com/fatedier/frp) 执行穿透，�
 - 按代理选择启用/禁用、批量管理隧道；运行中的配置先核验后显式确认重启，支持压缩、加密、限速、高级传输和 HTTP 代理参数。
 - 网络诊断：测试已保存的 frps TCP 连接和支持的代理 TCP 握手耗时；不以握手成功冒充登录或业务端到端成功。
 - 后台进程与服务器连接状态分离：记录连接次数、上下线时间、认证失败，支持可控首连重试、官方 frpc 的断线恢复和管理器有限退避式异常进程恢复。
-- frpc 代理注册状态、诊断日志（过滤、暂停、脱敏导出）、版本与配置管理；可连接 frps 获取真实监控数据。
+- 独立代理管理、配置文件和运行日志工作区：快捷协议添加、单项/批量代理启停及检测、默认脱敏 TOML 预览、明确授权查看完整配置、最近 300 条日志的搜索/刷新/暂停/清空与脱敏导出；frpc 代理注册状态、版本与配置管理；可连接 frps 获取真实监控数据。
 - 多服务器监控源和连接显式关联：验证代理的当前客户端归属，分别展示各连接的观测区间流量增量、代理状态和未知数据覆盖率。
 - 全量配置备份、脱敏模板、导入预览、原子恢复（不覆盖原配置、不自动启动）。
 - FRP Pilot 自身检测 GitHub 正式发行版，匹配平台与架构；支持用户主动下载、实际校验 SHA-256 后保存安装包，不自动运行、升级或提升权限。首次正式发行前仅有测试资产覆盖这一流程。
