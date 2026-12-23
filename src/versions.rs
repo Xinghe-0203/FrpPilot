@@ -545,13 +545,19 @@ fn metadata_request_with_token(
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28");
     if let Some(token) = token {
-        // Current GitHub Actions and PAT tokens use ASCII alphanumeric/underscore.
-        // Reject malformed configuration without displaying the value.
+        // Treat bearer credentials as opaque. GitHub's newer stateless
+        // installation tokens can contain a long JWT (including dots); do not
+        // assume a prefix, fixed length or historical token alphabet.
+        // Validate bounded RFC 6750 b64token syntax: nonempty base characters
+        // followed by optional trailing padding only, with no whitespace.
+        let unpadded = token.trim_end_matches('=');
         ensure!(
-            (16..=512).contains(&token.len())
-                && token
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+            token.len() <= 8192
+                && !unpadded.is_empty()
+                && unpadded.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+                }),
             "Invalid configured GitHub metadata authentication token"
         );
         let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
@@ -1554,6 +1560,57 @@ mod tests {
             .unwrap();
         assert!(!archive.headers().contains_key(AUTHORIZATION));
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn metadata_accepts_long_opaque_bearer_without_injection_or_leakage() {
+        use reqwest::header::AUTHORIZATION;
+        let client = MetadataClient::new(Duration::from_secs(2), Duration::from_secs(3)).unwrap();
+        let url =
+            Url::parse("https://api.github.com/repos/fatedier/frp/releases/tags/v0.72.1").unwrap();
+        // Synthetic JWT-shaped token, deliberately over the historical 512-byte
+        // cap. No real token is read, decoded, format-inferred, or printed.
+        let jwt = format!(
+            "ghs_123_{}.{}.{}",
+            "a".repeat(1100),
+            "b".repeat(1100),
+            "c".repeat(512)
+        );
+        for valid in [jwt.as_str(), "opaque-._~+/==", "x"] {
+            let request = metadata_request_with_token(&client.0, url.clone(), Some(valid))
+                .unwrap()
+                .build()
+                .unwrap();
+            assert!(request.headers()[AUTHORIZATION].is_sensitive());
+            assert_eq!(
+                request.headers()[AUTHORIZATION].to_str().unwrap(),
+                format!("Bearer {valid}")
+            );
+            if valid.len() > 10 {
+                assert!(!format!("{request:?}").contains(valid));
+            }
+        }
+        let over_limit = "a".repeat(8193);
+        for invalid in [
+            "",
+            "=",
+            "ab=cd",
+            "ab c",
+            "ab\tcd",
+            "ab\r\nX-Injected: yes",
+            "ab\nsecret",
+            "ä",
+            "ab\0cd",
+            over_limit.as_str(),
+        ] {
+            let error = metadata_request_with_token(&client.0, url.clone(), Some(invalid))
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.to_string(),
+                "Invalid configured GitHub metadata authentication token"
+            );
+        }
     }
 
     #[tokio::test]
