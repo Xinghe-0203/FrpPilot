@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import random
 import secrets
 import socket
 import socketserver
@@ -40,6 +41,36 @@ def percentile(values, fraction):
     return round(ordered[min(len(ordered)-1, int((len(ordered)-1)*fraction))], 3)
 
 
+def reserve_listener_ports(count):
+    """Reserve non-ephemeral listener ports for the entire loopback fixture.
+
+    bind(0) returns ephemeral ports. Once released, outgoing TCP connections
+    can consume those same ports before frps binds its 32 proxy listeners.
+    Pick outside the kernel's automatic source-port range instead; never
+    mutate sysctls or reuse another fixture's live listener.
+    """
+    low, high = map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+    candidates = [p for p in range(10000, 65536) if not low <= p <= high]
+    random.SystemRandom().shuffle(candidates)
+    reserved = []
+    try:
+        for port in candidates:
+            sock = socket.socket()
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                sock.close()
+                continue
+            reserved.append(sock)
+            if len(reserved) == count:
+                return reserved
+        raise RuntimeError("Insufficient non-ephemeral loopback fixture ports")
+    except BaseException:
+        for sock in reserved:
+            sock.close()
+        raise
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--pilot", type=Path, required=True)
@@ -59,13 +90,8 @@ def main():
             daemon_threads = True
         echo = WorkloadEcho(("127.0.0.1", 0), Echo)
         threading.Thread(target=echo.serve_forever, daemon=True).start()
-        # Reserve a set of unique loopback ports while selecting this test's endpoints.
-        reserved = [socket.socket() for _ in range(args.count+2)]
-        for sock in reserved:
-            sock.bind(("127.0.0.1", 0))
+        reserved = reserve_listener_ports(args.count+2)
         server_port, api_port, *remote_ports = [sock.getsockname()[1] for sock in reserved]
-        for sock in reserved:
-            sock.close()
         conf = root / "frps.toml"
         conf.write_text(f'bindAddr="127.0.0.1"\nproxyBindAddr="127.0.0.1"\nbindPort={server_port}\nauth.token="{token}"\ntransport.tls.force=true\n')
         origin = f"http://127.0.0.1:{api_port}"
@@ -109,10 +135,12 @@ def main():
             return round(time.monotonic()-start, 3)
         with (root/"server.log").open("wb") as server_log, (root/"manager.log").open("wb") as manager_log:
             try:
+                reserved[0].close()
                 server = subprocess.Popen([str(frps),"-c",str(conf)], cwd=root, stdout=server_log, stderr=subprocess.STDOUT)
                 eventually(listening)
                 env = daemon_env(FRP_PILOT_PASSWORD=password)
                 env.pop("FRP_PILOT_DESKTOP_TOKEN", None)
+                reserved[1].close()
                 manager = subprocess.Popen([str(pilot),"--bind",f"127.0.0.1:{api_port}","--data-dir",str(root/"data"),"--no-auto-download"],env=env,stdout=manager_log,stderr=subprocess.STDOUT)
                 eventually(lambda: api("GET","/health"))
                 api("POST","/login",{"password":password})
@@ -124,6 +152,9 @@ def main():
                     profile = api("POST","/profiles",{"name":f"Perf {i}","enabled":True,"auto_start":False,"version":VERSION,"config_toml":toml})
                     ids.append(profile["id"])
                 rss_idle, _ = process_stats(manager.pid)
+                # Keep proxy reservations until all the real clients are configured.
+                for sock in reserved[2:]:
+                    sock.close()
                 start_s = batch("start")
                 def ready_state():
                     current = state()
@@ -137,8 +168,18 @@ def main():
                         return True
                     except (OSError, AssertionError):
                         return False
-                for port in remote_ports:
-                    eventually(lambda port=port: probe(port),timeout=20)
+                for i, port in enumerate(remote_ports):
+                    try:
+                        eventually(lambda port=port: probe(port),timeout=20)
+                    except AssertionError:
+                        entry = next((r for r in state() if r["profile_id"] == ids[i]), {})
+                        # Fixed booleans only; never print fixture config, logs or tokens.
+                        print(json.dumps({"failed_proxy_index":i,"port":port,
+                            "process_ready":entry.get("process_ready") is True,
+                            "owned_pid_present":bool(entry.get("pid")),
+                            "manager_alive":manager.poll() is None,
+                            "frps_alive":server.poll() is None}),flush=True)
+                        raise
                 durations=[]; polls=[]; rss_peak=0; child_rss_peak=0
                 start = time.monotonic(); _, ticks_start = process_stats(manager.pid)
                 # Concurrent independent TLS/compressed/encrypted traffic to each actual client.
@@ -157,6 +198,8 @@ def main():
                 rss_after,_=process_stats(manager.pid)
                 print(json.dumps({"platform":platform.machine(),"available_logical_cpus":len(os.sched_getaffinity(0)),"profiles":len(ids),"duration_s":round(elapsed,2),"exact_payloads":len(durations),"payload_bytes":65536,"start_batch_s":start_s,"stop_batch_s":stop_s,"status_p50_ms":percentile(polls,.5),"status_p95_ms":percentile(polls,.95),"loopback_p95_ms":percentile(durations,.95),"manager_idle_rss_kib":rss_idle,"manager_max_sampled_rss_kib":rss_peak,"manager_after_stop_rss_kib":rss_after,"frpc_sum_max_sampled_rss_kib":child_rss_peak,"manager_avg_single_core_cpu_percent":round((ticks_end-ticks_start)/os.sysconf("SC_CLK_TCK")/elapsed*100,2),"leaked_owned_children":0},indent=2))
             finally:
+                for sock in reserved:
+                    sock.close()
                 if manager and manager.poll() is None and ids:
                     try: batch("stop")
                     except Exception: pass

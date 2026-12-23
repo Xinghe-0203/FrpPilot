@@ -1,0 +1,26 @@
+name: Windows task token diagnostic
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-token-probe.yml'
+      - 'tests/windows_task_token_probe.ps1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: Token probe (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Probe disposable task tokens without running product
+        shell: pwsh
+        run: tests/windows_task_token_probe.ps1
