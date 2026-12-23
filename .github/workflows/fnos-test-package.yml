@@ -55,6 +55,7 @@ jobs:
           python packaging/check_runtime.py target/release/frp-pilot
           python tests/loopback_e2e.py --pilot target/release/frp-pilot
           python tests/protocol_e2e.py --pilot target/release/frp-pilot
+          python tests/first_launch_e2e.py --pilot target/release/frp-pilot
           packaging/fnos/test-lifecycle.sh target/release/frp-pilot
       - name: Download official fnpack and verify pinned checksum
         env:

@@ -1,1 +1,2 @@
 body{background:#10233b;color:#eef2fa;font:16px system-ui,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh}main{border-radius:20px;background:#203c5b;padding:40px;max-width:420px}h1{font-size:30px}
+.actions{display:flex;flex-wrap:wrap;gap:12px;margin:18px 0}.actions a{padding:10px 14px;border-radius:12px;background:#466c8b;color:white;text-decoration:none;font-size:14px}.actions a:focus-visible{outline:2px solid #a6eaff}

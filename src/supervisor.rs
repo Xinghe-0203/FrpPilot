@@ -6,6 +6,8 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::{
     collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
@@ -31,6 +33,63 @@ const STOP_ALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Initial retry is an explicit opt-in and bounded. Once connected, FRP may
 /// continue its own backed-off network recovery until the user stops it.
 const MAX_INITIAL_ATTEMPTS: u64 = 30;
+
+const MAX_RECOVERY_BINARY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RECOVERY_CONFIG_BYTES: u64 = 512 * 1024;
+#[derive(Clone, Copy)]
+struct LaunchIntegrity {
+    binary: [u8; 32],
+    config: [u8; 32],
+}
+fn file_digest(path: &Path, max: u64, private: bool) -> Result<[u8; 32]> {
+    if private {
+        store::check_private_file(path)?;
+    } else {
+        store::check_regular(path)?;
+    }
+    let mut file = std::fs::File::open(path)?.take(max + 1);
+    let mut hash = Sha256::new();
+    let mut bytes = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        bytes += n as u64;
+        if bytes > max {
+            bail!("managed launch file exceeds integrity size limit");
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hash.finalize().into())
+}
+fn verify_launch_integrity(
+    exe: &Path,
+    path: &Path,
+    expected: LaunchIntegrity,
+    private_binary: bool,
+) -> Result<()> {
+    if private_binary {
+        for file in [exe, path] {
+            let parent = file
+                .parent()
+                .ok_or_else(|| anyhow!("managed launch file lacks parent"))?;
+            // Never recreate a missing recovery directory; check the existing
+            // directory ownership/ACL and refuse a replacement symlink.
+            if !std::fs::symlink_metadata(parent)?.is_dir() {
+                bail!("invalid managed launch directory");
+            }
+            store::private_dir(parent)?;
+        }
+    }
+    if file_digest(exe, MAX_RECOVERY_BINARY_BYTES, private_binary)? != expected.binary
+        || file_digest(path, MAX_RECOVERY_CONFIG_BYTES, true)? != expected.config
+    {
+        bail!("managed launch files no longer match verified bytes");
+    }
+    Ok(())
+}
 
 fn now() -> u64 {
     SystemTime::now()
@@ -58,6 +117,9 @@ pub struct RuntimeStatus {
     pub connect_attempts: u64,
     pub login_fail_exit: bool,
     pub admin_ready: bool,
+    pub crash_restarts: u64,
+    pub last_crash_at: Option<u64>,
+    pub next_retry_at: Option<u64>,
 }
 impl RuntimeStatus {
     pub fn stopped(id: &str) -> Self {
@@ -75,6 +137,9 @@ impl RuntimeStatus {
             connect_attempts: 0,
             login_fail_exit: true,
             admin_ready: false,
+            crash_restarts: 0,
+            last_crash_at: None,
+            next_retry_at: None,
         }
     }
     fn disconnected(&mut self, state: &str) {
@@ -106,6 +171,7 @@ struct Record {
 }
 struct Entry {
     record: Mutex<Record>,
+    operation: tokio::sync::Mutex<()>,
     control: tokio::sync::Mutex<Option<mpsc::Sender<Control>>>,
     fatal_connection: tokio::sync::Notify,
 }
@@ -122,6 +188,7 @@ impl Entry {
                 logs: VecDeque::new(),
                 log_bytes: 0,
             }),
+            operation: tokio::sync::Mutex::new(()),
             control: tokio::sync::Mutex::new(None),
             fatal_connection: tokio::sync::Notify::new(),
         }
@@ -161,14 +228,14 @@ impl Entry {
 #[derive(Clone)]
 pub struct Supervisor {
     root: PathBuf,
-    operations: Arc<tokio::sync::Mutex<()>>,
+    operations: Arc<tokio::sync::RwLock<()>>,
     entries: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<Entry>>>>,
 }
 impl Supervisor {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
-            operations: Arc::new(tokio::sync::Mutex::new(())),
+            operations: Arc::new(tokio::sync::RwLock::new(())),
             entries: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
         }
     }
@@ -208,8 +275,74 @@ impl Supervisor {
         e.map(|e| e.lock().logs.iter().cloned().collect())
             .unwrap_or_default()
     }
+    /// Strict official config verification without starting a persistent process
+    /// or changing the active profile. Uses the same managed config policy.
+    pub async fn verify_config(&self, raw: &str, executable: &Path) -> Result<()> {
+        let normalized = config::runtime_config(raw)?;
+        store::check_regular(executable)?;
+        let exe = tokio::fs::canonicalize(executable).await?;
+        store::private_dir(&self.root)?;
+        let dir = self.root.join("config-checks");
+        store::private_dir(&dir)?;
+        let dir = tokio::fs::canonicalize(dir).await?;
+        let path = dir.join(format!("{}.toml", uuid::Uuid::new_v4()));
+        store::write_private_atomic(&path, normalized.as_bytes())?;
+        let entry = Arc::new(Entry::new("configuration-check"));
+        let secrets = Arc::new(config::secrets(raw));
+        let result = async {
+            let mut child = command(&exe, &dir)
+                .arg("verify")
+                .arg("-c")
+                .arg(&path)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let guard = match attach_process_guard(&child) {
+                Ok(g) => Some(g),
+                Err(_) if child.try_wait().ok().flatten().is_some() => None,
+                Err(_) => {
+                    let _ = timeout(STOP_TIMEOUT, child.kill()).await;
+                    bail!("Unable to own configuration verification process");
+                }
+            };
+            let mut readers = Vec::new();
+            if let Some(out) = child.stdout.take() {
+                readers.push(tokio::spawn(capture(
+                    out,
+                    entry.clone(),
+                    secrets.clone(),
+                    "verify",
+                )));
+            }
+            if let Some(err) = child.stderr.take() {
+                readers.push(tokio::spawn(capture(err, entry.clone(), secrets, "verify")));
+            }
+            let status = timeout(VERIFY_TIMEOUT, child.wait()).await;
+            if status.is_err() {
+                let _ = timeout(STOP_TIMEOUT, child.kill()).await;
+            }
+            drop(guard);
+            drain_readers(readers).await;
+            if !matches!(status,Ok(Ok(s)) if s.success()) {
+                let detail = entry
+                    .lock()
+                    .logs
+                    .back()
+                    .map(|x| x.message.clone())
+                    .unwrap_or_else(|| "verification rejected or timed out".into());
+                bail!("Official frpc config verification failed: {detail}");
+            }
+            Ok(())
+        }
+        .await;
+        let _ = tokio::fs::remove_file(path).await;
+        result
+    }
     pub async fn start(&self, profile: &Profile, executable: &Path) -> Result<RuntimeStatus> {
-        let _guard = self.operations.lock().await;
+        store::validate_id(&profile.id)?;
+        let _guard = self.operations.read().await;
+        let entry = self.entry(&profile.id).await;
+        let _profile = entry.operation.lock().await;
         self.start_inner(profile, executable).await
     }
     async fn start_inner(&self, profile: &Profile, executable: &Path) -> Result<RuntimeStatus> {
@@ -219,7 +352,7 @@ impl Supervisor {
         }
         let e = self.entry(&profile.id).await;
         let mut control = e.control.lock().await;
-        if control.as_ref().is_some_and(|sender| !sender.is_closed()) {
+        if e.status().pid.is_some() || control.as_ref().is_some_and(|sender| !sender.is_closed()) {
             bail!("profile already has a live or terminating process");
         }
         *control = None;
@@ -279,6 +412,18 @@ impl Supervisor {
         let path = dir.join("frpc.toml");
         store::write_private_atomic(&path, runtime.as_bytes())
             .context("write private runtime configuration")?;
+        // Production executable was already receipt/hash-validated by
+        // VersionManager. Pin those exact bytes plus generated private TOML
+        // for the entire owned-child lifecycle, including crash recovery.
+        let hash_exe = exe.clone();
+        let binary = tokio::task::spawn_blocking(move || {
+            file_digest(&hash_exe, MAX_RECOVERY_BINARY_BYTES, false)
+        })
+        .await??;
+        let integrity = LaunchIntegrity {
+            binary,
+            config: Sha256::digest(runtime.as_bytes()).into(),
+        };
         let mut secret_values = config::secrets(&profile.config_toml);
         secret_values.push(password.clone());
         secret_values.push(user.clone());
@@ -344,6 +489,16 @@ impl Supervisor {
                 bail!("frpc config verification timed out");
             }
         }
+        let check_exe = exe.clone();
+        let check_path = path.clone();
+        let check = tokio::task::spawn_blocking(move || {
+            verify_launch_integrity(&check_exe, &check_path, integrity, false)
+        })
+        .await;
+        if !matches!(check, Ok(Ok(()))) {
+            let _ = tokio::fs::remove_file(&path).await;
+            bail!("managed launch files changed during verification");
+        }
         // Keep the reservation throughout strict config verification. FRP binds
         // its own listener before logging readiness; a lost port race makes it
         // exit rather than returning credentials for an unverified endpoint.
@@ -393,17 +548,36 @@ impl Supervisor {
             )));
         }
         if let Some(err) = child.stderr.take() {
-            readers.push(tokio::spawn(capture(err, e.clone(), secrets, "stderr")));
+            readers.push(tokio::spawn(capture(
+                err,
+                e.clone(),
+                secrets.clone(),
+                "stderr",
+            )));
         }
         e.push(
             "info",
             "managed frpc process launched; waiting for server login".into(),
         );
-        tokio::spawn(monitor(child, rx, e, path, readers, process_guard));
+        tokio::spawn(monitor(
+            child,
+            rx,
+            e,
+            path,
+            readers,
+            process_guard,
+            exe,
+            dir,
+            secrets,
+            integrity,
+        ));
         Ok(tx)
     }
     pub async fn stop(&self, id: &str) -> Result<RuntimeStatus> {
-        let _guard = self.operations.lock().await;
+        store::validate_id(id)?;
+        let _guard = self.operations.read().await;
+        let entry = self.entry(id).await;
+        let _profile = entry.operation.lock().await;
         self.stop_inner(id).await
     }
     async fn stop_inner(&self, id: &str) -> Result<RuntimeStatus> {
@@ -428,11 +602,11 @@ impl Supervisor {
                     }
                     match tokio::time::timeout_at(deadline, rx).await {
                         Ok(Ok(result)) => result?,
-                        _ if e.status().pid.is_none() => {}
+                        _ if e.status().pid.is_none() && sender.is_closed() => {}
                         _ => bail!("process stop not confirmed; refusing to launch a replacement"),
                     }
                 }
-                _ if e.status().pid.is_none() => {}
+                _ if e.status().pid.is_none() && sender.is_closed() => {}
                 _ => bail!("owned process stop request could not be confirmed"),
             }
         } else if e.status().pid.is_some() {
@@ -463,13 +637,16 @@ impl Supervisor {
         Ok(e.status())
     }
     pub async fn restart(&self, profile: &Profile, executable: &Path) -> Result<RuntimeStatus> {
-        let _guard = self.operations.lock().await;
+        store::validate_id(&profile.id)?;
+        let _guard = self.operations.read().await;
+        let entry = self.entry(&profile.id).await;
+        let _profile = entry.operation.lock().await;
         self.stop_inner(&profile.id).await?;
         self.start_inner(profile, executable).await
     }
     /// Delete runtime diagnostics only after confirmed process shutdown.
     pub async fn forget(&self, id: &str) -> Result<()> {
-        let _guard = self.operations.lock().await;
+        let _guard = self.operations.write().await;
         store::validate_id(id)?;
         let mut entries = self.entries.lock().await;
         if let Some(e) = entries.get(id) {
@@ -487,7 +664,7 @@ impl Supervisor {
         Ok(())
     }
     pub async fn stop_all(&self) -> Result<()> {
-        let _guard = self.operations.lock().await;
+        let _guard = self.operations.write().await;
         let ids: Vec<_> = self.entries.lock().await.keys().cloned().collect();
         let mut tasks = tokio::task::JoinSet::new();
         for id in ids {
@@ -604,51 +781,215 @@ async fn monitor(
     mut rx: mpsc::Receiver<Control>,
     e: Arc<Entry>,
     path: PathBuf,
-    readers: Vec<JoinHandle<()>>,
-    _process_guard: ProcessGuard,
+    mut readers: Vec<JoinHandle<()>>,
+    process_guard: ProcessGuard,
+    exe: PathBuf,
+    dir: PathBuf,
+    secrets: Arc<Vec<String>>,
+    integrity: LaunchIntegrity,
 ) {
     enum End {
         Exit(std::io::Result<std::process::ExitStatus>),
         Stop(Option<oneshot::Sender<Result<()>>>),
         Fatal(String),
     }
-    let end = loop {
-        tokio::select! {
-            result=child.wait()=>{
-                match result {
-                    Ok(status)=>break End::Exit(Ok(status)),
-                    Err(_)=>{
-                        e.fail("unable to confirm frpc process exit; maintaining ownership");
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                }
-            },
-            _=e.fatal_connection.notified()=>{
-                let reason=e.lock().fatal_connection_error.clone();
-                if let Some(reason)=reason{
+    let mut guard = Some(process_guard);
+    let mut consecutive = 0u32;
+    let end = 'supervise: loop {
+        let exited = loop {
+            tokio::select! {biased;
+                // Intentional stop wins when simultaneously ready with process exit.
+                msg=rx.recv()=>{
+                    let response=msg.map(|c|c.response);
                     match timeout(STOP_TIMEOUT,child.kill()).await{
-                        Ok(Ok(()))=>break End::Fatal(reason),
-                        _=>e.fail("unable to stop frpc after login rejection; manual stop required"),
-                    }
-                }
-            },
-            msg=rx.recv()=>{
-                let response=msg.map(|c|c.response);
-                match timeout(STOP_TIMEOUT,child.kill()).await{
-                    Ok(Ok(()))=>break End::Stop(response),
-                    _=>{
-                        e.fail("owned frpc process did not confirm termination");
-                        if let Some(response)=response{let _=response.send(Err(anyhow!("owned process termination not confirmed")));}
-                        else { // Manager handle dropped; Child kill-on-drop remains the last resort.
-                            return;
+                        Ok(Ok(()))=>break End::Stop(response),
+                        _=>{
+                            if child.try_wait().ok().flatten().is_some(){break End::Stop(response);}
+                            e.fail("owned frpc process did not confirm termination");
+                            if let Some(response)=response{let _=response.send(Err(anyhow!("owned process termination not confirmed")));}
+                            else{return;}
                         }
                     }
+                },
+
+                result=child.wait()=>{
+                    match result {
+                        Ok(status)=>break End::Exit(Ok(status)),
+                        Err(_)=>{
+                            e.fail("unable to confirm frpc process exit; maintaining ownership");
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                },
+                _=e.fatal_connection.notified()=>{
+                    let reason=e.lock().fatal_connection_error.clone();
+                    if let Some(reason)=reason{
+                        match timeout(STOP_TIMEOUT,child.kill()).await{
+                            Ok(Ok(()))=>break End::Fatal(reason),
+                            _=>e.fail("unable to stop frpc after login rejection; manual stop required"),
+                        }
+                    }
+                },
+            }
+        };
+        // Drain final exit/auth diagnostics before deciding whether recovery is safe.
+        drain_readers(std::mem::take(&mut readers)).await;
+        drop(guard.take());
+        if let End::Exit(Ok(exit_status)) = &exited {
+            let (eligible, stable) = {
+                let r = e.lock();
+                let connected_this_run = r
+                    .status
+                    .last_connected_at
+                    .zip(r.status.started_at)
+                    .is_some_and(|(connected, started)| connected >= started);
+                let stable = r.status.process_ready
+                    && r.status
+                        .last_connected_at
+                        .is_some_and(|connected| now().saturating_sub(connected) >= 60_000);
+                (
+                    connected_this_run
+                        && r.fatal_connection_error.is_none()
+                        && r.status.state == "running",
+                    stable,
+                )
+            };
+            if stable {
+                consecutive = 0;
+            }
+            if eligible && consecutive < 7 {
+                let delay = Duration::from_secs((1u64 << consecutive).min(60));
+                consecutive += 1;
+                {
+                    let mut r = e.lock();
+                    r.status.pid = None;
+                    r.status.state = "restarting".into();
+                    r.status.disconnected("reconnecting");
+                    r.status.admin_ready = false;
+                    r.status.last_crash_at = Some(now());
+                    r.status.next_retry_at = Some(now().saturating_add(delay.as_millis() as u64));
+                    r.status.last_error = Some(format!(
+                        "Unexpected frpc exit ({exit_status}); recovery scheduled"
+                    ));
+                    if let Some(admin) = r.admin.as_mut() {
+                        admin.ready = false;
+                    }
                 }
+                e.push(
+                    "warn",
+                    format!(
+                        "Unexpected frpc exit; owned recovery attempt {consecutive} in {}s",
+                        delay.as_secs()
+                    ),
+                );
+                tokio::select! {biased;
+                    msg=rx.recv()=>break 'supervise End::Stop(msg.map(|c|c.response)),
+                    _=tokio::time::sleep(delay)=>{}
+                }
+                // Check for an enqueued stop once more before spawning. The same
+                // actor retains exclusive ownership throughout the backoff window.
+                match rx.try_recv() {
+                    Ok(msg) => break 'supervise End::Stop(Some(msg.response)),
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        break 'supervise End::Stop(None);
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                }
+                // Recovery re-checks both exact bytes and private regular-file
+                // requirements. A failed check deliberately ends recovery;
+                // never execute a substituted binary or modified runtime TOML.
+                let check_exe = exe.clone();
+                let check_path = path.clone();
+                let check = tokio::task::spawn_blocking(move || {
+                    verify_launch_integrity(&check_exe, &check_path, integrity, true)
+                });
+                let result = tokio::select! {biased;
+                    msg=rx.recv()=>break 'supervise End::Stop(msg.map(|c|c.response)),
+                    v=timeout(Duration::from_secs(5),check)=>v
+                };
+                if !matches!(result, Ok(Ok(Ok(())))) {
+                    break 'supervise End::Fatal("FRP recovery refused because verified executable or private runtime configuration integrity could not be confirmed; review installation and start manually".into());
+                }
+                // A stop may have arrived just after the integrity read.
+                match rx.try_recv() {
+                    Ok(msg) => break 'supervise End::Stop(Some(msg.response)),
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        break 'supervise End::Stop(None);
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                }
+                let next = match command(&exe, &dir)
+                    .arg("-c")
+                    .arg(&path)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                {
+                    Ok(next) => next,
+                    Err(_) => {
+                        break 'supervise End::Fatal(
+                            "Unable to relaunch verified frpc after unexpected exit".into(),
+                        );
+                    }
+                };
+                child = next;
+                guard = match attach_process_guard(&child) {
+                    Ok(g) => Some(g),
+                    Err(_) => {
+                        if timeout(STOP_TIMEOUT, child.kill())
+                            .await
+                            .is_ok_and(|r| r.is_ok())
+                        {
+                            break 'supervise End::Fatal(
+                                "Unable to establish ownership of recovered frpc".into(),
+                            );
+                        }
+                        // Do not pretend termination was confirmed.
+                        e.fail("Recovered process ownership could not be established; stop not confirmed");
+                        {
+                            let mut r = e.lock();
+                            r.status.pid = child.id();
+                            r.status.next_retry_at = None;
+                        }
+                        continue 'supervise;
+                    }
+                };
+                {
+                    let mut r = e.lock();
+                    r.status.pid = child.id();
+                    r.status.started_at = Some(now());
+                    r.status.state = "running".into();
+                    r.status.connection_state = "connecting".into();
+                    r.status.next_retry_at = None;
+                    r.status.crash_restarts = r.status.crash_restarts.saturating_add(1);
+                    r.status.last_error = None;
+                }
+                if let Some(out) = child.stdout.take() {
+                    readers.push(tokio::spawn(capture(
+                        out,
+                        e.clone(),
+                        secrets.clone(),
+                        "info",
+                    )));
+                }
+                if let Some(err) = child.stderr.take() {
+                    readers.push(tokio::spawn(capture(
+                        err,
+                        e.clone(),
+                        secrets.clone(),
+                        "stderr",
+                    )));
+                }
+                continue 'supervise;
+            }
+            if eligible && consecutive >= 7 {
+                break 'supervise End::Fatal(
+                    "FRP crash recovery limit reached; review logs and start manually".into(),
+                );
             }
         }
+        break 'supervise exited;
     };
-    // Capture the final failure diagnostic, with a finite drain deadline.
-    drain_readers(readers).await;
     let _ = tokio::fs::remove_file(path).await;
     let response = match end {
         End::Exit(status) => {
@@ -662,6 +1003,7 @@ async fn monitor(
             r.status.last_error = Some(msg);
             r.status.disconnected("failed");
             r.status.admin_ready = false;
+            r.status.next_retry_at = None;
             r.status.pid = None;
             if let Some(reason) = r.fatal_connection_error.clone() {
                 r.status.last_error = Some(reason);
@@ -677,6 +1019,7 @@ async fn monitor(
             r.status.disconnected("failed");
             r.status.admin_ready = false;
             r.status.last_error = Some(reason);
+            r.status.next_retry_at = None;
             r.admin = None;
             None
         }
@@ -687,6 +1030,7 @@ async fn monitor(
             r.status.disconnected("idle");
             r.status.admin_ready = false;
             r.status.last_error = None;
+            r.status.next_retry_at = None;
             r.admin = None;
             response
         }
@@ -1007,6 +1351,45 @@ mod tests {
             "oversized FRP log line omitted"
         );
     }
+    #[tokio::test]
+    async fn independent_profile_commands_share_gate_but_same_profile_is_serialized() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Supervisor::new(d.path().join("data"));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut ids = Vec::new();
+        for i in 0..2 {
+            let id = Uuid::new_v4().to_string();
+            let e = s.entry(&id).await;
+            e.lock().status.pid = Some(2000 + i);
+            let (tx, mut rx) = mpsc::channel::<Control>(2);
+            *e.control.lock().await = Some(tx);
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                let msg = rx.recv().await.unwrap();
+                barrier.wait().await;
+                e.lock().status.pid = None;
+                rx.close();
+                let _ = msg.response.send(Ok(()));
+            });
+            ids.push(id);
+        }
+        // Duplicate stop for one UUID must wait on that profile only, not
+        // block the second UUID. The synthetic barrier deadlocks under global
+        // exclusive serialization or overlapping same-profile ownership.
+        let s1 = s.clone();
+        let id1 = ids[0].clone();
+        let s2 = s.clone();
+        let id2 = ids[1].clone();
+        let s3 = s.clone();
+        let id3 = ids[0].clone();
+        let (a, b, c) = timeout(Duration::from_secs(3), async {
+            tokio::join!(s1.stop(&id1), s2.stop(&id2), s3.stop(&id3))
+        })
+        .await
+        .unwrap();
+        assert!(a.unwrap().pid.is_none() && b.unwrap().pid.is_none() && c.unwrap().pid.is_none());
+    }
+
     #[tokio::test]
     async fn parallel_stop_all_does_not_wait_for_entries_sequentially() {
         let d = tempfile::tempdir().unwrap();
@@ -1359,6 +1742,73 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn crash_recovery_refuses_tampered_runtime_or_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        for modify_binary in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let bin = d.path().join("bin");
+            store::private_dir(&bin).unwrap();
+            let exe = bin.join("fixture-frpc");
+            std::fs::write(&exe,"#!/bin/sh\nif [ \"$1\" = verify ]; then exit 0; fi\nprintf '[client/service.go:123] login to server success, get run id [fixture]\\n'\nexec sleep 60\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let root = d.path().join("manager");
+            let s = Supervisor::new(root.clone());
+            let p = Profile {
+                id: Uuid::new_v4().to_string(),
+                name: "fixture".into(),
+                enabled: true,
+                auto_start: false,
+                version: "latest".into(),
+                config_toml: "serverAddr='localhost'".into(),
+            };
+            let pid = s.start(&p, &exe).await.unwrap().pid.unwrap();
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    if s.statuses().await[0].process_ready {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            // Signal only the child created/owned by this test fixture.
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    if s.statuses().await[0].state == "restarting" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            if modify_binary {
+                std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+            } else {
+                let path = root.join("runtime").join(&p.id).join("frpc.toml");
+                std::fs::write(&path, "serverAddr='different.test'").unwrap();
+            }
+            timeout(Duration::from_secs(4), async {
+                loop {
+                    let r = s.statuses().await.remove(0);
+                    if r.state == "error" && r.pid.is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let status = s.statuses().await.remove(0);
+            assert_eq!(status.crash_restarts, 0);
+            assert!(status.last_error.unwrap().contains("integrity"));
+            s.stop(&p.id).await.unwrap();
+        }
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn lifecycle_uses_owned_child() {

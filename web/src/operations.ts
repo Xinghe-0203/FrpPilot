@@ -17,6 +17,8 @@ export function classifyConnection(
 ): Exclude<ConnectionFilter, "all"> {
   if (!p.enabled) return "disabled";
   switch (r?.state?.toLowerCase()) {
+    case "restarting":
+      return "retry";
     case "starting":
     case "stopping":
       return "busy";
@@ -44,9 +46,14 @@ export function filterConnections(
     (p) =>
       (state === "all" || classifyConnection(p, map.get(p.id)) === state) &&
       (!needle ||
-        [p.name, p.version, p.id].some((v) =>
-          v.toLowerCase().includes(needle),
-        )),
+        [
+          p.name,
+          p.version,
+          p.id,
+          p.server_addr ?? "",
+          p.protocol ?? "",
+          ...(p.proxy_types ?? []),
+        ].some((v) => v.toLowerCase().includes(needle))),
   );
 }
 export function connectionCounts(profiles: Profile[], runtime: Runtime[]) {

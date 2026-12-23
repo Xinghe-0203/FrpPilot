@@ -5,10 +5,14 @@ import {
   readConfig,
   writeConfig,
   proxies,
+  versionSupports,
+  setProxyType,
+  setVisitorType,
   type Obj,
   type Proxy,
 } from "./config";
 import { Modal, Button, Field } from "./components";
+import { AdvancedTransport, AdvancedProxy, AdvancedVisitor, OidcFields, ListField } from "./advanced-config-editor";
 export function ProfileEditor({
   initial,
   versions,
@@ -253,17 +257,7 @@ export function ProfileEditor({
                     />
                   </Field>
                 ) : (
-                  <Field label="OIDC 客户端 ID">
-                    <input
-                      value={config.auth?.oidc?.clientID ?? ""}
-                      onChange={(e) =>
-                        update((c) => {
-                          c.auth.oidc ??= {};
-                          c.auth.oidc.clientID = e.target.value;
-                        })
-                      }
-                    />
-                  </Field>
+                  <OidcFields value={config} edit={update} />
                 )}
                 <Field label="传输协议">
                   <select
@@ -311,6 +305,8 @@ export function ProfileEditor({
                   管理。已知认证错误需要修正配置后手动重试。
                 </p>
               </div>
+              <AdvancedTransport value={config} edit={update}
+                wireProtocolSupported={versionSupports(v.version, versions.map(x=>x.version), "0.69.0")} />
             </div>
             <div className="form-section">
               <div className="card-top">
@@ -359,18 +355,11 @@ export function ProfileEditor({
                         }
                       />
                     </Field>
-                    <Field label="类型">
+                    <Field label="类型" help="切换类型会清除不兼容的专属参数；共同参数与其他导入字段保留。">
                       <select
                         value={p.type}
                         onChange={(e) =>
-                          updateProxy(i, (x) => {
-                            x.type = e.target.value;
-                            if (!["tcp", "udp"].includes(x.type))
-                              delete x.remotePort;
-                            else x.remotePort ??= 8080;
-                            if (!["http", "https"].includes(x.type))
-                              delete x.customDomains;
-                          })
+                          updateProxy(i, (x) => setProxyType(x, e.target.value))
                         }
                       >
                         {[
@@ -430,21 +419,8 @@ export function ProfileEditor({
                       </Field>
                     )}
                     {["http", "https", "tcpmux"].includes(p.type) && (
-                      <Field label="域名（逗号分隔）">
-                        <input
-                          value={(p.customDomains ?? []).join(",")}
-                          onChange={(e) =>
-                            updateProxy(
-                              i,
-                              (x) =>
-                                (x.customDomains = e.target.value
-                                  .split(",")
-                                  .map((v) => v.trim())
-                                  .filter(Boolean)),
-                            )
-                          }
-                        />
-                      </Field>
+                      <ListField value={p} edit={(fn)=>updateProxy(i, fn)}
+                        path={["customDomains"]} label="域名（逗号分隔）" />
                     )}
                     {["stcp", "xtcp", "sudp"].includes(p.type) && (
                       <Field label="共享密钥">
@@ -500,6 +476,7 @@ export function ProfileEditor({
                       <strong>代理传输压缩</strong>
                     </label>
                   </div>
+                  <AdvancedProxy value={p} edit={(fn)=>updateProxy(i, fn)} kind={p.type} />
                 </div>
               ))}
             </div>
@@ -552,11 +529,11 @@ export function ProfileEditor({
                           }
                         />
                       </Field>
-                      <Field label="访问者类型">
+                      <Field label="访问者类型" help="切换类型会清除不适用的打洞专属参数。">
                         <select
                           value={v.type}
                           onChange={(e) =>
-                            updateVisitor(i, (x) => (x.type = e.target.value))
+                            updateVisitor(i, (x) => setVisitorType(x, e.target.value))
                           }
                         >
                           {["stcp", "xtcp", "sudp"].map((t) => (
@@ -602,10 +579,10 @@ export function ProfileEditor({
                           }
                         />
                       </Field>
-                      <Field label="监听端口">
+                      <Field label="监听端口" help="-1 表示不监听物理端口，通常用作其他访问者的回退。">
                         <input
                           type="number"
-                          min={1}
+                          min={-1}
                           max={65535}
                           required
                           value={v.bindPort ?? 9000}
@@ -618,6 +595,7 @@ export function ProfileEditor({
                         />
                       </Field>
                     </div>
+                    <AdvancedVisitor value={v} edit={(fn)=>updateVisitor(i, fn)} kind={v.type} />
                   </div>
                 ),
               )}

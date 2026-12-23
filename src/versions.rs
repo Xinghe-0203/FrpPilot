@@ -198,7 +198,8 @@ impl VersionManager {
                     attempt.follow()
                 }
             }))
-            .build()?;
+            .build()
+            .map_err(|_| anyhow!("Could not initialize verified GitHub HTTPS client"))?;
         Ok(Self {
             root,
             client,
@@ -300,9 +301,7 @@ impl VersionManager {
             .get(url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
-        let bytes = request_bytes(request, MAX_API)
-            .await
-            .context("Fetch official frp release metadata")?;
+        let bytes = request_bytes(request, MAX_API, FetchPhase::Metadata).await?;
         serde_json::from_slice(&bytes).context("Decode upstream release metadata")
     }
 
@@ -340,9 +339,8 @@ impl VersionManager {
         }
 
         let url = Url::parse(&self.platform.url(&info.version))?;
-        let bytes = request_bytes(self.client.get(url), info.asset_size)
-            .await
-            .context("Download official frpc archive")?;
+        let bytes =
+            request_bytes(self.client.get(url), info.asset_size, FetchPhase::Archive).await?;
         ensure!(
             bytes.len() as u64 == info.asset_size,
             "Upstream archive size mismatch"
@@ -543,18 +541,101 @@ fn release_info(
     })
 }
 
-async fn request_bytes(request: reqwest::RequestBuilder, limit: u64) -> Result<Vec<u8>> {
-    tokio::time::timeout(
-        Duration::from_secs(120),
-        request_bytes_inner(request, limit),
-    )
-    .await
-    .context("Official GitHub request timed out after bounded retries")?
+/// Never expose raw HTTP response bodies, redirect URLs (which may carry
+/// temporary signed asset credentials) or low-level proxy/TLS error chains.
+#[derive(Clone, Copy)]
+enum FetchPhase {
+    Metadata,
+    Archive,
+}
+impl FetchPhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Metadata => "Official FRP release metadata",
+            Self::Archive => "Official frpc archive download",
+        }
+    }
+
+    fn failure(self, reason: &str) -> anyhow::Error {
+        anyhow!("{}: {}", self.label(), reason)
+    }
 }
 
-async fn request_bytes_inner(request: reqwest::RequestBuilder, limit: u64) -> Result<Vec<u8>> {
-    // Retry only transient network errors and gateway failures. Never retry rejected
-    // digests, oversized files, authentication/rate limits or unsafe redirects.
+fn rate_limited(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::FORBIDDEN
+            && (headers
+                .get("x-ratelimit-remaining")
+                .is_some_and(|value| value == "0")
+                || headers.contains_key(reqwest::header::RETRY_AFTER))
+}
+
+fn http_failure(
+    phase: FetchPhase,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> anyhow::Error {
+    let code = status.as_u16();
+    let reason = if rate_limited(status, headers) {
+        "GitHub rate limit reached; wait before retrying"
+    } else {
+        match code {
+            401 | 403 => "access denied by GitHub or network policy",
+            404 => "official release or asset unavailable",
+            408 | 500 | 502 | 503 | 504 => "upstream service temporarily unavailable",
+            _ => "request unsuccessful",
+        }
+    };
+    // Use only the allowlisted stage label, numeric status and static reason.
+    // Never include a raw status body, Location, Retry-After or signed URL.
+    phase.failure(&format!("HTTP {code}; {reason}"))
+}
+
+fn transient_status(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> bool {
+    !headers.contains_key(reqwest::header::RETRY_AFTER)
+        && matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504)
+}
+
+fn transient_transport(error: &reqwest::Error) -> bool {
+    !error.is_redirect() && (error.is_timeout() || error.is_connect() || error.is_body())
+}
+
+fn transport_failure(phase: FetchPhase, error: &reqwest::Error) -> anyhow::Error {
+    let reason = if error.is_redirect() {
+        "unsafe or excessive upstream redirect rejected"
+    } else if error.is_timeout() {
+        "HTTPS request timed out; retry when the network is available"
+    } else if error.is_connect() {
+        "could not establish verified HTTPS connection; check DNS, proxy and network"
+    } else if error.is_body() {
+        "HTTPS response was interrupted; retry when the network is available"
+    } else {
+        "HTTPS request failed"
+    };
+    phase.failure(reason)
+}
+
+async fn request_bytes(
+    request: reqwest::RequestBuilder,
+    limit: u64,
+    phase: FetchPhase,
+) -> Result<Vec<u8>> {
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        request_bytes_inner(request, limit, phase),
+    )
+    .await
+    .map_err(|_| phase.failure("HTTPS request timed out after bounded retries"))?
+}
+
+async fn request_bytes_inner(
+    request: reqwest::RequestBuilder,
+    limit: u64,
+    phase: FetchPhase,
+) -> Result<Vec<u8>> {
+    // Retry only transient transport or gateway errors, always restart the
+    // response from byte zero. No retry for integrity/size violations,
+    // authorization/rate limits, Retry-After, or rejected redirects.
     for attempt in 0..3 {
         let response = request
             .try_clone()
@@ -563,34 +644,51 @@ async fn request_bytes_inner(request: reqwest::RequestBuilder, limit: u64) -> Re
             .await;
         match response {
             Ok(response) => {
-                if attempt < 2 && matches!(response.status().as_u16(), 502 | 503 | 504) {
-                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
-                    continue;
+                ensure!(
+                    release_host_allowed(response.url()),
+                    "Unsafe upstream response location"
+                );
+                if !response.status().is_success() {
+                    if attempt < 2 && transient_status(response.status(), response.headers()) {
+                        tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                        continue;
+                    }
+                    return Err(http_failure(phase, response.status(), response.headers()));
                 }
-                return bounded_response(response, limit).await;
+                match bounded_response(response, limit, phase).await {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(error) => {
+                        // The only raw reqwest error that can cross bounded_response
+                        // represents body reading. Classify it here and never expose it.
+                        if let Some(cause) = error.downcast_ref::<reqwest::Error>() {
+                            if attempt < 2 && transient_transport(cause) {
+                                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                                continue;
+                            }
+                            return Err(transport_failure(phase, cause));
+                        }
+                        return Err(error);
+                    }
+                }
             }
-            Err(error) if attempt < 2 && (error.is_timeout() || error.is_connect()) => {
+            Err(error) if attempt < 2 && transient_transport(&error) => {
                 tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
             }
-            Err(error) => return Err(error.without_url().into()),
+            Err(error) => return Err(transport_failure(phase, &error)),
         }
     }
-    unreachable!("retry loop always returns on final attempt")
+    Err(phase.failure("HTTPS request failed after bounded retries"))
 }
 
-async fn bounded_response(mut response: reqwest::Response, limit: u64) -> Result<Vec<u8>> {
-    ensure!(
-        release_host_allowed(response.url()),
-        "Unsafe upstream response location"
-    );
-    if !response.status().is_success() {
-        bail!(
-            "Official GitHub request returned HTTP {} (network or API rate limit)",
-            response.status()
-        );
-    }
+async fn bounded_response(
+    mut response: reqwest::Response,
+    limit: u64,
+    phase: FetchPhase,
+) -> Result<Vec<u8>> {
     if let Some(length) = response.content_length() {
-        ensure!(length <= limit, "Upstream response exceeds size limit");
+        if length > limit {
+            return Err(phase.failure("upstream response exceeds expected size limit"));
+        }
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
@@ -598,10 +696,9 @@ async fn bounded_response(mut response: reqwest::Response, limit: u64) -> Result
         .await
         .map_err(reqwest::Error::without_url)?
     {
-        ensure!(
-            bytes.len() as u64 + chunk.len() as u64 <= limit,
-            "Upstream response exceeds size limit"
-        );
+        if bytes.len() as u64 + chunk.len() as u64 > limit {
+            return Err(phase.failure("upstream response exceeds expected size limit"));
+        }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
@@ -1233,6 +1330,79 @@ mod tests {
         })
         .await
         .unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn upstream_diagnostics_preserve_status_without_exposing_headers() {
+        use reqwest::{
+            StatusCode,
+            header::{HeaderMap, HeaderValue, LOCATION, RETRY_AFTER},
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            LOCATION,
+            HeaderValue::from_static(
+                "https://release-assets.githubusercontent.com/asset?token=DO-NOT-EXPOSE",
+            ),
+        );
+        headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+        let message =
+            http_failure(FetchPhase::Metadata, StatusCode::FORBIDDEN, &headers).to_string();
+        assert!(
+            message.contains("metadata")
+                && message.contains("HTTP 403")
+                && message.contains("rate limit")
+        );
+        assert!(!message.contains("DO-NOT-EXPOSE") && !message.contains("https://"));
+        assert!(!transient_status(StatusCode::FORBIDDEN, &headers));
+        let mut headers = HeaderMap::new();
+        let message =
+            http_failure(FetchPhase::Archive, StatusCode::NOT_FOUND, &headers).to_string();
+        assert!(message.contains("archive download") && message.contains("HTTP 404"));
+        assert!(!transient_status(StatusCode::NOT_FOUND, &headers));
+        assert!(transient_status(StatusCode::BAD_GATEWAY, &headers));
+        assert!(transient_status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &headers
+        ));
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+        assert!(!transient_status(StatusCode::SERVICE_UNAVAILABLE, &headers));
+        assert!(!transient_status(StatusCode::TOO_MANY_REQUESTS, &headers));
+        assert!(
+            http_failure(FetchPhase::Archive, StatusCode::TOO_MANY_REQUESTS, &headers)
+                .to_string()
+                .contains("HTTP 429")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires official GitHub release access and native execution"]
+    async fn official_pinned_install_0721() {
+        let root = std::env::temp_dir().join(format!("frp-pilot-pinned-test-{}", Uuid::new_v4()));
+        let manager = VersionManager::new(root.clone()).unwrap();
+        // Tests the exact API /releases/tags path used by mandatory loopback CI.
+        let receipt = manager.install("0.72.1").await.unwrap();
+        let expected = match (manager.platform.os, manager.platform.arch) {
+            ("linux", "amd64") => {
+                "2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394"
+            }
+            ("linux", "arm64") => {
+                "3e871c34999cc25a20078fe3ccd3e58c6bdd339abe7a07320c5431cb08f0ce2d"
+            }
+            ("windows", "amd64") => {
+                "a84999c49c57a6a984b294b569b4432529a526d3772e213da21eb8a2802f4e25"
+            }
+            ("windows", "arm64") => {
+                "3f32faa3c893a044372fd028f4fd52458d5b048337692d92bad812525e41a758"
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(receipt.version, "0.72.1");
+        assert_eq!(receipt.sha256, expected);
+        let binary = manager.executable("0.72.1").await.unwrap();
+        validate_native_version(&binary, "0.72.1").await.unwrap();
+        manager.remove("0.72.1").await.unwrap();
         fs::remove_dir(root).unwrap();
     }
 }

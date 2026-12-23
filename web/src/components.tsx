@@ -257,6 +257,7 @@ export function Status({ runtime }: { runtime?: Runtime }) {
         {
           stopped: "已停止",
           starting: "启动中",
+          restarting: "等待崩溃恢复",
           running: "进程运行",
           stopping: "停止中",
           failed: "失败",
@@ -274,7 +275,7 @@ export function ProcessStatus({ state }: { state?: string }) {
       kind={
         st === "running"
           ? "good"
-          : ["starting", "stopping"].includes(st)
+          : ["starting", "stopping", "restarting"].includes(st)
             ? "warn"
             : ["failed", "error", "crashed", "exited"].includes(st)
               ? "danger"
@@ -286,6 +287,7 @@ export function ProcessStatus({ state }: { state?: string }) {
           stopped: "进程已停止",
           running: "进程运行",
           starting: "进程启动",
+          restarting: "等待崩溃恢复",
           stopping: "进程停止中",
           failed: "进程失败",
           error: "进程异常",
@@ -434,7 +436,13 @@ export function ClientRegistry({ id }: { id: string }) {
           {snapshot ? (
             <>
               <p className="small muted">
-                采样时间：{date(snapshot.sampled_at)}
+                采样时间：{date(snapshot.sampled_at)} · 客户端报告运行{" "}
+                {
+                  snapshot.proxies.filter((v) =>
+                    ["running", "online"].includes(v.status.toLowerCase()),
+                  ).length
+                }{" "}
+                / {snapshot.proxies.length} 个代理
               </p>
               {snapshot.proxies.length ? (
                 <div className="table-wrap">

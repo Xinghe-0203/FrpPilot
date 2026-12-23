@@ -126,14 +126,29 @@ def main():
                     row=next(x for x in api("/profiles") if x["name"]==f"本地连接 {label}")
                     spec["id"]=row["id"];active_ids.append(row["id"])
                     page.locator(".profile-item").filter(has_text=f"本地连接 {label}").click()
+                    page.get_by_role("tab",name="流量",exact=True).click()
                     page.get_by_label("关联 FRPS 监控源").select_option(label=f"本地监控源 {label}")
                     page.get_by_role("button",name="保存关联").click()
                     expect(page.get_by_role("button",name="保存关联")).to_be_disabled()
-                    page.get_by_role("button",name="启动",exact=True).click()
+                    # Real sanitized metadata is available without reading credentials for each row.
+                    assert row["server_port"]==spec["control"] and row["proxy_count"]==1 and row["protocol"]=="tcp"
+                    expect(page.get_by_text(f"127.0.0.1:{spec['control']}",exact=True).first).to_be_visible()
+                # One UI request starts both independent configured clients together.
+                page.get_by_role("tab",name="概况",exact=True).click()
+                page.get_by_label("选择当前页全部连接").check()
+                expect(page.get_by_text("已选择 2 个连接")).to_be_visible()
+                page.get_by_role("button",name="批量启动",exact=True).click()
+                expect(page.get_by_text("批量启动结果",exact=True)).to_be_visible(timeout=60000)
+                expect(page.get_by_text("2 项成功",exact=True)).to_be_visible()
+                for spec in server_specs:
                     eventually(lambda: forward(spec["remote"],1024))
-                    expect(page.locator(".profile-card").get_by_text("已登录 FRPS",exact=True)).to_be_visible(timeout=30000)
+                expect(page.locator(".profile-card").get_by_text("已登录 FRPS",exact=True)).to_be_visible(timeout=30000)
+                page.evaluate("window.scrollTo(0,0)");page.screenshot(path=str(OUT/"multi-profiles.png"),full_page=True)
                 binding=api("/telemetry/settings")
                 assert len(binding["bindings"])==2 and len(set(binding["bindings"].values()))==2
+                page.get_by_role("button",name="收起结果").click()
+                page.get_by_role("tab",name="流量",exact=True).click()
+                page.set_viewport_size({"width":1440,"height":1280})
                 # Browser currently selected B; scroll its optional panel into view to start observation.
                 panel=page.get_by_role("region",name="连接使用流量")
                 panel.scroll_into_view_if_needed()
@@ -144,7 +159,7 @@ def main():
                 assert forward(server_specs[1]["remote"],49152)
                 expect(panel.locator('[aria-label="观测期间入站增量数值"]')).to_have_text("48.0 KiB",timeout=30000)
                 expect(panel.locator('[aria-label="观测期间出站增量数值"]')).to_have_text("48.0 KiB")
-                screenshot=OUT/"telemetry-connection-b.png";page.evaluate("window.scrollTo(0,0)");page.screenshot(path=str(screenshot),full_page=True)
+                screenshot=OUT/"telemetry-connection-b.png";page.evaluate("window.scrollTo(0,0)");expect(panel.locator('[aria-label="观测期间入站增量数值"]')).to_have_text("48.0 KiB");page.screenshot(path=str(screenshot),full_page=True)
                 # Cached server observation is the same across both profiles, verify separation.
                 sample=api("/telemetry")
                 a=next(x for x in sample["profiles"] if x["profile_id"]==server_specs[0]["id"])
@@ -167,13 +182,27 @@ def main():
                 expect(page.get_by_text("已解除监控关联",exact=True)).to_be_visible()
                 expect(source_a.get_by_role("button",name="删除")).to_be_enabled()
                 assert server_specs[0]["id"] not in api("/telemetry/settings")["bindings"]
-                for pid in active_ids:
-                    api("/profiles/"+pid+"/stop","POST")
-                    api("/profiles/"+pid,"DELETE")
+                # Real simultaneous restart and stop via the same batch UI.
+                page.get_by_role("button",name="连接与隧道").click()
+                expect(page.get_by_text("已选择 2 个连接")).to_be_visible()
+                page.get_by_role("button",name="批量重启",exact=True).click()
+                expect(page.get_by_text("批量重启结果",exact=True)).to_be_visible(timeout=60000)
+                expect(page.get_by_text("2 项成功",exact=True)).to_be_visible()
+                for spec in server_specs:
+                    eventually(lambda: forward(spec["remote"],1024))
+                page.get_by_role("button",name="批量停止",exact=True).click()
+                expect(page.get_by_text("批量停止结果",exact=True)).to_be_visible(timeout=60000)
+                expect(page.get_by_text("2 项成功",exact=True)).to_be_visible()
+                def closed(port):
+                    try:
+                        with socket.create_connection(("127.0.0.1",port),1): return False
+                    except OSError: return True
+                for spec in server_specs: eventually(lambda: closed(spec["remote"]))
+                for pid in active_ids: api("/profiles/"+pid,"DELETE")
                 active_ids.clear()
                 assert not errors,errors
                 browser.close()
-                print("PASS actual browser two FRPS sources, explicit clientIDs, binding, same-name proxy attribution, 128 KiB vs 48 KiB distinct observed deltas, unbinding, cleanup")
+                print("PASS actual browser batch start/restart/stop of two clients, sanitized summaries, two FRPS sources, explicit clientIDs, binding, same-name proxy attribution, 128 KiB vs 48 KiB distinct observed deltas, unbinding, cleanup")
         finally:
             if api:
                 for pid in active_ids:

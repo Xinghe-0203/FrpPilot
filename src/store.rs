@@ -33,19 +33,95 @@ pub struct ProfileSummary {
     pub enabled: bool,
     pub auto_start: bool,
     pub version: String,
+    pub server_addr: Option<String>,
+    pub server_port: u16,
+    pub protocol: String,
+    pub proxy_count: usize,
+    pub proxy_types: Vec<String>,
+    pub auth_method: String,
     #[serde(skip_serializing)]
     pub login_fail_exit: bool,
 }
 impl ProfileSummary {
-    fn from_profile(profile: &Profile, login_fail_exit: bool) -> Self {
-        Self {
-            id: profile.id.clone(),
-            name: profile.name.clone(),
-            enabled: profile.enabled,
-            auto_start: profile.auto_start,
-            version: profile.version.clone(),
-            login_fail_exit,
-        }
+    fn from_profile(profile: &Profile, previous: Option<&ProfileSummary>) -> Result<Self> {
+        let mut meta = if let Some(previous) = previous {
+            previous.clone()
+        } else {
+            let config = config::validate(&profile.config_toml)?;
+            let address = config
+                .get("serverAddr")
+                .and_then(toml::Value::as_str)
+                .filter(|s| {
+                    // Never echo malformed URL credentials or arbitrary raw
+                    // serverAddr text into the lightweight summary. IPv6 is
+                    // allowed only after an actual IP parse.
+                    s.trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok()
+                        || s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+                .map(str::to_owned);
+            let protocol = config
+                .get("transport")
+                .and_then(|v| v.get("protocol"))
+                .and_then(toml::Value::as_str)
+                .unwrap_or("tcp");
+            let auth = config
+                .get("auth")
+                .and_then(|v| v.get("method"))
+                .and_then(toml::Value::as_str)
+                .unwrap_or("token");
+            let proxies = config.get("proxies").and_then(toml::Value::as_array);
+            let mut proxy_types: Vec<_> = proxies
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.get("type").and_then(toml::Value::as_str))
+                .filter(|t| {
+                    [
+                        "tcp", "udp", "http", "https", "tcpmux", "stcp", "sudp", "xtcp",
+                    ]
+                    .contains(t)
+                })
+                .map(str::to_owned)
+                .collect();
+            proxy_types.sort();
+            proxy_types.dedup();
+            Self {
+                id: String::new(),
+                name: String::new(),
+                enabled: false,
+                auto_start: false,
+                version: String::new(),
+                server_addr: address,
+                server_port: config
+                    .get("serverPort")
+                    .and_then(toml::Value::as_integer)
+                    .unwrap_or(7000) as u16,
+                protocol: if ["tcp", "kcp", "quic", "websocket", "wss"].contains(&protocol) {
+                    protocol.into()
+                } else {
+                    "unknown".into()
+                },
+                auth_method: if ["token", "oidc"].contains(&auth) {
+                    auth.into()
+                } else {
+                    "unknown".into()
+                },
+                proxy_count: proxies.map_or(0, Vec::len),
+                proxy_types,
+                login_fail_exit: config
+                    .get("loginFailExit")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(true),
+            }
+        };
+        meta.id = profile.id.clone();
+        meta.name = profile.name.clone();
+        meta.enabled = profile.enabled;
+        meta.auto_start = profile.auto_start;
+        meta.version = profile.version.clone();
+        Ok(meta)
     }
 }
 
@@ -642,8 +718,7 @@ impl Store {
         }
         let mut summaries = BTreeMap::new();
         for (id, profile) in &profiles {
-            let retry = config::login_fail_exit(&profile.config_toml)?;
-            summaries.insert(id.clone(), ProfileSummary::from_profile(profile, retry));
+            summaries.insert(id.clone(), ProfileSummary::from_profile(profile, None)?);
         }
         Ok(Self {
             path,
@@ -694,13 +769,11 @@ impl Store {
             let previous = s.summary_lock().clone();
             let mut summaries = BTreeMap::new();
             for (id, profile) in &next {
-                let retry = match (current.get(id), previous.get(id)) {
-                    (Some(old), Some(meta)) if old.config_toml == profile.config_toml => {
-                        meta.login_fail_exit
-                    }
-                    _ => config::login_fail_exit(&profile.config_toml)?,
+                let cached = match (current.get(id), previous.get(id)) {
+                    (Some(old), Some(meta)) if old.config_toml == profile.config_toml => Some(meta),
+                    _ => None,
                 };
-                summaries.insert(id.clone(), ProfileSummary::from_profile(profile, retry));
+                summaries.insert(id.clone(), ProfileSummary::from_profile(profile, cached)?);
             }
             write_private_atomic(&s.path, &data).context("save private profiles")?;
             *current = next;
@@ -856,6 +929,43 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn summary_never_echoes_malformed_address_credentials() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path().join("store")).unwrap();
+        for (address, expected) in [
+            ("user:PRIVATE_MALFORMED_ADDRESS_SECRET", None),
+            ("example.org", Some("example.org")),
+            ("[2001:db8::42]", Some("[2001:db8::42]")),
+            ("127.0.0.1", Some("127.0.0.1")),
+        ] {
+            let p = s
+                .create(ProfileInput {
+                    name: "fixture".into(),
+                    enabled: false,
+                    auto_start: false,
+                    version: "latest".into(),
+                    config_toml: format!("serverAddr='{address}'"),
+                })
+                .await
+                .unwrap();
+            let summaries = s.list_summaries().await;
+            assert_eq!(
+                summaries
+                    .iter()
+                    .find(|m| m.id == p.id)
+                    .unwrap()
+                    .server_addr
+                    .as_deref(),
+                expected
+            );
+            assert!(
+                !serde_json::to_string(&summaries)
+                    .unwrap()
+                    .contains("PRIVATE_MALFORMED_ADDRESS_SECRET")
+            );
+        }
+    }
+    #[tokio::test]
     async fn large_store_summary_is_small_secret_free_and_durable() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("store");
@@ -883,7 +993,7 @@ mod tests {
         assert_eq!(summaries.len(), MAX_PROFILES);
         assert!(fs::metadata(root.join("profiles.json")).unwrap().len() > 8 * 1024 * 1024);
         let bytes = serde_json::to_string(&summaries).unwrap();
-        assert!(bytes.len() < 24 * 1024);
+        assert!(bytes.len() < 64 * 1024);
         assert!(!bytes.contains(private_marker));
         assert!(!bytes.contains("config_toml"));
         assert!(!bytes.contains("login_fail_exit"));
@@ -892,18 +1002,34 @@ mod tests {
             assert_eq!(meta.login_fail_exit, i % 2 == 0);
             assert_eq!(meta.name, p.name);
             assert_eq!(meta.version, p.version);
+            assert_eq!(meta.server_addr.as_deref(), Some("localhost"));
+            assert_eq!(meta.server_port, 7000);
+            assert_eq!(meta.protocol, "tcp");
+            assert_eq!(meta.auth_method, "token");
+            assert_eq!(meta.proxy_count, 0);
+            assert!(meta.proxy_types.is_empty());
         }
 
         let mut changed = created[0].input();
         changed.enabled = true;
         changed.auto_start = true;
         changed.name = "renamed".into();
-        changed.config_toml = "serverAddr='localhost'\nloginFailExit=false".into();
+        changed.config_toml = "serverAddr='127.0.0.1'\nserverPort=7100\nloginFailExit=false\ntransport.protocol='quic'\nauth.method='token'\nauth.token='PRIVATE_NEW_TOKEN'\n[[proxies]]\nname='tcp'\ntype='tcp'\nlocalPort=1234\nremotePort=4321".into();
         s.update(&created[0].id, changed).await.unwrap();
         let summaries = s.list_summaries().await;
         let updated = summaries.iter().find(|m| m.id == created[0].id).unwrap();
         assert_eq!(updated.name, "renamed");
         assert!(updated.enabled && updated.auto_start && !updated.login_fail_exit);
+        assert_eq!(updated.server_addr.as_deref(), Some("127.0.0.1"));
+        assert_eq!(updated.server_port, 7100);
+        assert_eq!(updated.protocol, "quic");
+        assert_eq!(updated.proxy_count, 1);
+        assert_eq!(updated.proxy_types, vec!["tcp"]);
+        assert!(
+            !serde_json::to_string(&summaries)
+                .unwrap()
+                .contains("PRIVATE_NEW_TOKEN")
+        );
 
         // Update failure must leave the previously published snapshot intact.
         let mut invalid = created[0].input();

@@ -101,7 +101,18 @@ def main():
                     return json.loads(raw) if raw else None
             except urllib.error.HTTPError as exc:
                 # Avoid printing server response bodies that could contain private config.
-                raise RuntimeError(f"{method} {endpoint} failed with HTTP {exc.code}") from exc
+                detail = ""
+                if endpoint == "/versions/install":
+                    try:
+                        message = json.loads(exc.read(4096)).get("error", "")
+                        if isinstance(message, str):
+                            for secret in (password, token, stcp_key, csrf):
+                                if secret:
+                                    message = message.replace(secret, "[REDACTED]")
+                            detail = ": " + "".join(c for c in message if c.isprintable())[:800]
+                    except (ValueError, AttributeError):
+                        pass
+                raise RuntimeError(f"{method} {endpoint} failed with HTTP {exc.code}{detail}") from exc
 
         def reachable(port):
             with socket.create_connection(("127.0.0.1", port), 2):

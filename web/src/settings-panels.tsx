@@ -1,7 +1,10 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { CloudDownload, Shield, RefreshCw } from "lucide-react";
 import {
   api,
+  apiUrl,
+  enc,
+  type PreparedUpdate,
   date,
   size,
   type Backup,
@@ -250,14 +253,27 @@ export function BackupPanel({
     </Card>
   );
 }
-export function AppUpdatePanel() {
+export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
   const [result, setResult] = useState<AppUpdate | null>(null),
     [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
+    [error, setError] = useState(""),
+    [preparing, setPreparing] = useState(false),
+    [prepared, setPrepared] = useState<
+      (PreparedUpdate & { expiresAt: number }) | null
+    >(null);
+  useEffect(() => {
+    if (!prepared) return;
+    const timer = setTimeout(
+      () => setPrepared(null),
+      Math.max(0, prepared.expiresAt - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [prepared]);
   const check = async () => {
     setBusy(true);
     setError("");
     setResult(null);
+    setPrepared(null);
     try {
       setResult(await api<AppUpdate>("/app-update"));
     } catch (e) {
@@ -269,12 +285,41 @@ export function AppUpdatePanel() {
   const release = safeOfficialRelease(result?.release_url),
     file = safeOfficialRelease(result?.asset?.url),
     manifest = safeOfficialRelease(result?.asset?.checksums_url);
+  const prepare = async () => {
+    if (!result?.asset || !result.latest_version || !result.update_available)
+      return;
+    setPreparing(true);
+    setPrepared(null);
+    setError("");
+    try {
+      const v = await api<PreparedUpdate>("/app-update/prepare", "POST", {
+        version: result.compatible_version ?? result.latest_version,
+      });
+      if (
+        !/^[A-Za-z0-9_-]{43}$/.test(v.ticket) ||
+        v.name !== result.asset.name ||
+        v.size !== result.asset.size ||
+        v.sha256.toLowerCase() !== result.asset.sha256.toLowerCase() ||
+        !Number.isFinite(v.expires_in_seconds) ||
+        v.expires_in_seconds <= 0
+      )
+        throw Error("下载校验回执与官方版本信息不一致，已拒绝提供链接");
+      setPrepared({
+        ...v,
+        expiresAt: Date.now() + v.expires_in_seconds * 1000,
+      });
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setPreparing(false);
+    }
+  };
   return (
     <Card
       title="软件更新"
       subtitle="从官方 GitHub Releases 检查管理程序版本；与 FRP 核心更新独立。"
       action={
-        <Button disabled={busy} onClick={() => void check()}>
+        <Button disabled={busy || preparing} onClick={() => void check()}>
           <RefreshCw size={15} />
           {busy ? "正在检查…" : "检查软件更新"}
         </Button>
@@ -289,9 +334,16 @@ export function AppUpdatePanel() {
               <strong>{result.current_version}</strong>
             </div>
             <div className="info-row">
-              <span className="muted">最新版本</span>
+              <span className="muted">最新正式版</span>
               <strong>{result.latest_version ?? "—"}</strong>
             </div>
+            {result.compatible_version &&
+              result.compatible_version !== result.latest_version && (
+                <div className="info-row">
+                  <span className="muted">可下载兼容版本</span>
+                  <strong>{result.compatible_version}</strong>
+                </div>
+              )}
             <div className="info-row">
               <span className="muted">发布时间</span>
               <strong>{date(result.published_at)}</strong>
@@ -329,15 +381,42 @@ export function AppUpdatePanel() {
               file &&
               result.asset &&
               /^[a-f0-9]{64}$/i.test(result.asset.sha256) && (
-                <a
-                  className="btn primary"
-                  href={file}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <CloudDownload size={15} />
-                  下载安装包
-                </a>
+                <>
+                  <Button
+                    kind={prepared ? "" : "primary"}
+                    disabled={preparing}
+                    onClick={() => void prepare()}
+                  >
+                    <CloudDownload size={15} />
+                    {preparing
+                      ? "正在下载并校验…"
+                      : prepared
+                        ? "重新下载并校验"
+                        : "下载并校验安装包"}
+                  </Button>
+                  {prepared && (
+                    <a
+                      className="btn primary"
+                      href={
+                        apiUrl("/app-update/download/" + enc(prepared.ticket))
+                          .href
+                      }
+                      download={prepared.name}
+                      onClick={() => setTimeout(() => setPrepared(null), 1000)}
+                    >
+                      <CloudDownload size={15} />
+                      保存已校验安装包
+                    </a>
+                  )}
+                  <a
+                    className="btn"
+                    href={file}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    官方直接下载
+                  </a>
+                </>
               )}
             {release && (
               <a
@@ -360,6 +439,20 @@ export function AppUpdatePanel() {
               </a>
             )}
           </div>
+          {preparing && (
+            <p className="small muted" role="status" style={{ marginTop: 10 }}>
+              正在下载官方文件到私有临时区并校验大小与 SHA-256；可能需要几分钟。
+            </p>
+          )}
+          {prepared && (
+            <p
+              className="banner success"
+              role="status"
+              style={{ marginTop: 10 }}
+            >
+              文件已通过完整校验，可在链接有效期内保存；一次下载后链接失效。
+            </p>
+          )}
         </>
       ) : (
         <p className="small muted">
@@ -367,8 +460,18 @@ export function AppUpdatePanel() {
         </p>
       )}
       <p className="small muted" style={{ marginTop: 12 }}>
-        仅提供官方发布链接和校验信息，不自动执行安装或提升权限。请停止客户端和管理服务后再手动更新。
+        管理服务可下载并验证官方安装包，也保留官方直接下载链接。不会自动执行安装或提升权限；请停止客户端和管理服务后手动更新。
       </p>
+      {desktop && (
+        <div className="actions" style={{ marginTop: 8 }}>
+          <span className="small muted">
+            桌面端已校验文件保存到本地数据目录的 service/downloads。
+          </span>
+          <a className="btn ghost" href="./__native/data-dir">
+            打开本地数据目录
+          </a>
+        </div>
+      )}
     </Card>
   );
 }

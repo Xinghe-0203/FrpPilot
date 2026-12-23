@@ -144,7 +144,20 @@ def main():
             except urllib.error.HTTPError as err:
                 if expected is not None and err.code == expected:
                     return None
-                raise RuntimeError(f"{method} {path} returned HTTP {err.code}") from err
+                detail = ""
+                if path == "/versions/install":
+                    # Only version-install diagnostics; other errors could echo a
+                    # profile config. Limit the body and redact generated secrets.
+                    try:
+                        message = json.loads(err.read(4096)).get("error", "")
+                        if isinstance(message, str):
+                            for secret in (password, token, dashboard_password, csrf):
+                                if secret:
+                                    message = message.replace(secret, "[REDACTED]")
+                            detail = ": " + "".join(c for c in message if c.isprintable())[:800]
+                    except (ValueError, AttributeError):
+                        pass
+                raise RuntimeError(f"{method} {path} returned HTTP {err.code}{detail}") from err
 
         def connect(port):
             with socket.create_connection(("127.0.0.1", port), 2):

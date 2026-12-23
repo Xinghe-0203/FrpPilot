@@ -49,6 +49,9 @@ import {
   type MetricSettings,
   type Log,
   type TelemetrySettings,
+  type BatchAction,
+  type BatchReport,
+  type BatchResponse,
 } from "./api";
 import { defaultToml } from "./config";
 import {
@@ -79,6 +82,19 @@ import {
   type Sample,
 } from "./components";
 import { ProfileEditor } from "./profile-editor";
+import {
+  InspectorTabs,
+  ProfileProbe,
+  ProfileProxyManager,
+  type InspectorTab,
+} from "./profile-tools";
+import {
+  ProfileManager,
+  BATCH_LIMIT,
+  batchLabels,
+  profileEndpoint,
+  canOperate,
+} from "./profile-manager";
 import { BackupPanel, AppUpdatePanel } from "./settings-panels";
 import {
   TelemetrySourcesPanel,
@@ -96,6 +112,12 @@ const nav = [
 type Page = (typeof nav)[number][0];
 function App() {
   const [selectedProfileId, setSelectedProfileId] = useState("");
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
+  const [batchSelected, setBatchSelected] = useState<string[]>([]),
+    [batchPending, setBatchPending] = useState<BatchAction | null>(null),
+    [batchReport, setBatchReport] = useState<BatchReport | null>(null),
+    [batchError, setBatchError] = useState("");
+  const batchLock = useRef(false);
   const [telemetrySettings, setTelemetrySettings] =
       useState<TelemetrySettings | null>(null),
     [telemetrySettingsError, setTelemetrySettingsError] = useState("");
@@ -511,6 +533,54 @@ function App() {
     if (!profiles.some((p) => p.id === selectedLog))
       setSelectedLog(profiles[0]?.id ?? "");
   }, [profiles, selectedLog]);
+  useEffect(() => {
+    const ids = new Set(profiles.map((p) => p.id));
+    setBatchSelected((old) => {
+      const next = old.filter((id) => ids.has(id));
+      return next.length === old.length ? old : next;
+    });
+  }, [profiles]);
+  useEffect(() => {
+    if (!session?.authenticated) {
+      setBatchSelected([]);
+      setBatchReport(null);
+      setBatchError("");
+    }
+  }, [session?.authenticated]);
+  async function runBatch(operation: BatchAction) {
+    if (batchLock.current || working) return;
+    const ids = batchSelected
+      .filter((id) => profiles.some((p) => p.id === id))
+      .slice(0, BATCH_LIMIT);
+    if (!ids.length) return;
+    batchLock.current = true;
+    setBatchPending(operation);
+    setWorking("batch-" + operation);
+    setBatchReport(null);
+    setBatchError("");
+    setNotice(null);
+    try {
+      const response = await api<BatchResponse>("/profiles/batch", "POST", {
+        action: operation,
+        ids,
+      });
+      setBatchReport({ response, requested: ids, finishedAt: Date.now() });
+      await refresh();
+    } catch (e) {
+      if (!unauthorized(e))
+        setBatchError(
+          "批量" +
+            batchLabels[operation] +
+            "未完成：" +
+            redactDiagnostic(String(e)),
+        );
+      await refresh().catch(() => {});
+    } finally {
+      batchLock.current = false;
+      setBatchPending(null);
+      setWorking("");
+    }
+  }
   async function action(
     key: string,
     fn: () => Promise<unknown>,
@@ -742,6 +812,31 @@ function App() {
             <X size={16} />
           </button>
         </div>
+        {profiles.length > 0 && (
+          <div className="sidebar-profile">
+            <label htmlFor="quick-profile">快速定位配置</label>
+            <select
+              id="quick-profile"
+              value={selectedProfile?.id ?? ""}
+              onChange={(e) => {
+                const target = e.target.value;
+                if (!target) return;
+                setSelectedProfileId(target);
+                setQuery(target);
+                setFilter("all");
+                setInspectorTab("overview");
+                go("profiles");
+              }}
+            >
+              <option value="">选择配置</option>
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         <div>
           <div className="nav-label">管理</div>
           <nav id="main-navigation" className="nav" aria-label="主导航">
@@ -795,53 +890,58 @@ function App() {
             <Badge kind={loadError ? "danger" : loading ? "warn" : "good"}>
               {loadError ? "状态更新失败" : loading ? "同步中" : "服务已连接"}
             </Badge>
-            <button
-              className="icon-btn"
-              aria-label="刷新状态"
-              disabled={!!working}
-              onClick={() => {
-                void refresh();
-                void refreshCatalog(undefined, true);
-              }}
-            >
-              <RefreshCw size={17} />
-            </button>
-            <button
-              className="icon-btn"
-              aria-label="切换明暗主题"
-              onClick={() =>
-                setTheme(
-                  document.documentElement.dataset.theme === "dark"
-                    ? "light"
-                    : "dark",
-                )
-              }
-            >
-              {document.documentElement.dataset.theme === "dark" ? (
-                <Sun size={17} />
-              ) : (
-                <Moon size={17} />
-              )}
-            </button>
-            <button
-              className="icon-btn"
-              aria-label="退出登录"
-              onClick={() =>
-                void action(
-                  "logout",
-                  async () => {
-                    await api("/logout", "POST");
-                    setSession({ authenticated: false, setup_required: false });
-                    setToken();
-                    setLogs([]);
-                    setSamples([]);
-                  },
-                  "已退出登录",
-                )
-              }
-            >
-              <LogOut size={16} />
-            </button>
+            <div className="control-dock" role="group" aria-label="工作区操作">
+              <button
+                className="icon-btn"
+                aria-label="刷新状态"
+                disabled={!!working}
+                onClick={() => {
+                  void refresh();
+                  void refreshCatalog(undefined, true);
+                }}
+              >
+                <RefreshCw size={17} />
+              </button>
+              <button
+                className="icon-btn"
+                aria-label="切换明暗主题"
+                onClick={() =>
+                  setTheme(
+                    document.documentElement.dataset.theme === "dark"
+                      ? "light"
+                      : "dark",
+                  )
+                }
+              >
+                {document.documentElement.dataset.theme === "dark" ? (
+                  <Sun size={17} />
+                ) : (
+                  <Moon size={17} />
+                )}
+              </button>
+              <button
+                className="icon-btn"
+                aria-label="退出登录"
+                onClick={() =>
+                  void action(
+                    "logout",
+                    async () => {
+                      await api("/logout", "POST");
+                      setSession({
+                        authenticated: false,
+                        setup_required: false,
+                      });
+                      setToken();
+                      setLogs([]);
+                      setSamples([]);
+                    },
+                    "已退出登录",
+                  )
+                }
+              >
+                <LogOut size={16} />
+              </button>
+            </div>
           </div>
         </header>
         {(loadError || notice) && (
@@ -1161,8 +1261,8 @@ function App() {
               }
             />
             <Card
-              title="客户端状态"
-              subtitle="实际配置和登录状态，不代表实际转发。"
+              title="多配置管理"
+              subtitle="所有配置的服务器、核心、代理和真实运行状态；可选择多项统一操作。"
             >
               <div className="summary-grid">
                 {connectionFilterOptions
@@ -1190,54 +1290,35 @@ function App() {
                 counts={counts}
                 total={filteredProfiles.length}
               />
+              <ProfileManager
+                allProfiles={profiles}
+                visibleProfiles={visibleProfiles}
+                runtime={runtime}
+                focusId={selectedProfile?.id}
+                selectedIds={batchSelected}
+                onSelect={(ids) => setBatchSelected(ids.slice(0, BATCH_LIMIT))}
+                onFocus={setSelectedProfileId}
+                onCommand={(p, operation) => void command(p, operation)}
+                onBatch={(operation) => void runBatch(operation)}
+                onCreate={create}
+                busy={!!working}
+                pending={batchPending}
+                report={batchReport}
+                requestError={batchError}
+                onClearReport={() => {
+                  setBatchReport(null);
+                  setBatchError("");
+                }}
+                filteredCount={filteredProfiles.length}
+              />
+              <Pagination
+                page={safePage}
+                total={filteredProfiles.length}
+                limit={pageSize}
+                onPage={setConnectionPage}
+              />
             </Card>
-            <div className="profile-split">
-              <Card
-                title="配置列表"
-                subtitle={filteredProfiles.length + " 个连接"}
-                className="profile-list"
-              >
-                <div className="profile-list-items">
-                  {visibleProfiles.map((p) => (
-                    <button
-                      type="button"
-                      className={
-                        "profile-item " +
-                        (selectedProfile?.id === p.id ? "selected" : "")
-                      }
-                      key={p.id}
-                      aria-pressed={selectedProfile?.id === p.id}
-                      onClick={() => setSelectedProfileId(p.id)}
-                    >
-                      <span className="profile-item-icon">
-                        <Network size={17} />
-                      </span>
-                      <span className="profile-item-main">
-                        <strong>{p.name}</strong>
-                        <small>
-                          {p.version} · {p.enabled ? "已启用" : "已禁用"}
-                        </small>
-                      </span>
-                      <span
-                        className={
-                          "profile-indicator " +
-                          (rt(p)?.process_ready ? "ready" : "")
-                        }
-                        aria-label={rt(p)?.process_ready ? "已登录" : "未登录"}
-                      />
-                    </button>
-                  ))}
-                </div>
-                {!visibleProfiles.length && (
-                  <p className="small muted">暂无匹配项。</p>
-                )}
-                <Pagination
-                  page={safePage}
-                  total={filteredProfiles.length}
-                  limit={pageSize}
-                  onPage={setConnectionPage}
-                />
-              </Card>
+            <div className="profile-detail-layout">
               <div className="profile-inspector">
                 {(selectedProfile ? [selectedProfile] : []).map((p) => {
                   const r = rt(p);
@@ -1260,102 +1341,24 @@ function App() {
                         </div>
                       }
                     >
-                      <div className="profile-facts">
-                        <div className="info-row">
-                          <span className="muted">配置启用</span>
-                          <strong>{p.enabled ? "已启用" : "已禁用"}</strong>
-                        </div>
-                        <div className="info-row">
-                          <span className="muted">进程 PID</span>
-                          <strong>{r?.pid ?? "—"}</strong>
-                        </div>
-                        <div className="info-row">
-                          <span className="muted">启动时间</span>
-                          <strong>{date(r?.started_at)}</strong>
-                        </div>
-                        {r?.connection_state && (
-                          <>
-                            <div className="info-row">
-                              <span className="muted">最近登录成功</span>
-                              <strong>{date(r.last_connected_at)}</strong>
-                            </div>
-                            <div className="info-row">
-                              <span className="muted">最近断开连接</span>
-                              <strong>{date(r.last_disconnected_at)}</strong>
-                            </div>
-                            <div className="info-row">
-                              <span className="muted">登录尝试次数</span>
-                              <strong>{r.connect_attempts ?? "—"}</strong>
-                            </div>
-                            <div className="info-row">
-                              <span className="muted">初次登录失败</span>
-                              <strong>
-                                {r.login_fail_exit === false
-                                  ? "按客户端机制自动重试"
-                                  : r.login_fail_exit === true
-                                    ? "退出客户端"
-                                    : "—"}
-                              </strong>
-                            </div>
-                          </>
-                        )}
-                        {r?.last_connection_error && (
-                          <div className="banner">
-                            历史连接错误：
-                            {redactDiagnostic(r.last_connection_error)}
-                          </div>
-                        )}
-                        {r?.last_error && (
-                          <div
-                            className="banner error"
-                            style={{ overflowWrap: "anywhere" }}
-                          >
-                            {redactDiagnostic(r.last_error)}
-                          </div>
-                        )}
-                      </div>
-                      <ProfileTelemetryPanel
-                        key={p.id}
-                        profileId={p.id}
-                        settings={telemetrySettings}
-                        settingsError={telemetrySettingsError}
-                        onRefresh={() => refreshTelemetrySettings()}
-                        onOpenSettings={() => {
-                          setSettingsTab("monitor");
-                          go("settings");
-                        }}
-                      />
-                      {(r?.admin_ready ?? r?.process_ready) && (
-                        <ClientRegistry id={p.id} />
-                      )}
-                      <div className="profile-footer">
+                      <div className="profile-actions">
                         <Button
                           kind="primary"
-                          disabled={
-                            !!working ||
-                            !p.enabled ||
-                            ["running", "starting", "stopping"].includes(
-                              r?.state ?? "",
-                            )
-                          }
+                          disabled={!!working || !canOperate(p, r, "start")}
                           onClick={() => void command(p, "start")}
                         >
                           <Play size={15} />
                           启动
                         </Button>
                         <Button
-                          disabled={
-                            !!working ||
-                            !r ||
-                            ["stopped", "failed", "crashed"].includes(r.state)
-                          }
+                          disabled={!!working || !canOperate(p, r, "stop")}
                           onClick={() => void command(p, "stop")}
                         >
                           <Square size={15} />
                           停止
                         </Button>
                         <Button
-                          disabled={!!working || !p.enabled}
+                          disabled={!!working || !canOperate(p, r, "restart")}
                           onClick={() => void command(p, "restart")}
                         >
                           <RefreshCw size={15} />
@@ -1398,9 +1401,12 @@ function App() {
                           kind="danger"
                           disabled={
                             !!working ||
-                            ["running", "starting", "stopping"].includes(
-                              r?.state ?? "",
-                            )
+                            [
+                              "running",
+                              "starting",
+                              "stopping",
+                              "restarting",
+                            ].includes(r?.state ?? "")
                           }
                           onClick={() =>
                             setConfirm({
@@ -1422,31 +1428,170 @@ function App() {
                           删除
                         </Button>
                       </div>
+                      <InspectorTabs
+                        value={inspectorTab}
+                        onChange={setInspectorTab}
+                      />
+                      {inspectorTab === "overview" && (
+                        <div
+                          role="tabpanel"
+                          id="inspector-panel-overview"
+                          aria-labelledby="inspector-tab-overview"
+                        >
+                          <div className="profile-facts">
+                            <div className="info-row">
+                              <span className="muted">服务器</span>
+                              <strong className="mono">
+                                {profileEndpoint(p)}
+                              </strong>
+                            </div>
+                            <div className="info-row">
+                              <span className="muted">传输 / 认证</span>
+                              <strong>
+                                {p.protocol?.toUpperCase() ?? "—"} /{" "}
+                                {p.auth_method?.toUpperCase() ?? "—"}
+                              </strong>
+                            </div>
+                            <div className="info-row">
+                              <span className="muted">代理配置</span>
+                              <strong>
+                                {p.proxy_count ?? "—"} 个 ·{" "}
+                                {p.proxy_types?.length
+                                  ? p.proxy_types
+                                      .map((t) => t.toUpperCase())
+                                      .join(" / ")
+                                  : "—"}
+                              </strong>
+                            </div>
+                            <div className="info-row">
+                              <span className="muted">配置启用</span>
+                              <strong>{p.enabled ? "已启用" : "已禁用"}</strong>
+                            </div>
+                            <div className="info-row">
+                              <span className="muted">进程 PID</span>
+                              <strong>{r?.pid ?? "—"}</strong>
+                            </div>
+                            <div className="info-row">
+                              <span className="muted">启动时间</span>
+                              <strong>{date(r?.started_at)}</strong>
+                            </div>
+                            {r?.connection_state && (
+                              <>
+                                <div className="info-row">
+                                  <span className="muted">最近登录成功</span>
+                                  <strong>{date(r.last_connected_at)}</strong>
+                                </div>
+                                <div className="info-row">
+                                  <span className="muted">最近断开连接</span>
+                                  <strong>
+                                    {date(r.last_disconnected_at)}
+                                  </strong>
+                                </div>
+                                <div className="info-row">
+                                  <span className="muted">登录尝试次数</span>
+                                  <strong>{r.connect_attempts ?? "—"}</strong>
+                                </div>
+                                <div className="info-row">
+                                  <span className="muted">初次登录失败</span>
+                                  <strong>
+                                    {r.login_fail_exit === false
+                                      ? "按客户端机制自动重试"
+                                      : r.login_fail_exit === true
+                                        ? "退出客户端"
+                                        : "—"}
+                                  </strong>
+                                </div>
+                              </>
+                            )}
+                            {r?.crash_restarts !== undefined && (
+                              <>
+                                <div className="info-row">
+                                  <span className="muted">崩溃恢复次数</span>
+                                  <strong>{r.crash_restarts}</strong>
+                                </div>
+                                <div className="info-row">
+                                  <span className="muted">最近异常退出</span>
+                                  <strong>{date(r.last_crash_at)}</strong>
+                                </div>
+                                <div className="info-row">
+                                  <span className="muted">下次恢复尝试</span>
+                                  <strong>{date(r.next_retry_at)}</strong>
+                                </div>
+                              </>
+                            )}
+                            {r?.last_connection_error && (
+                              <div className="banner">
+                                历史连接错误：
+                                {redactDiagnostic(r.last_connection_error)}
+                              </div>
+                            )}
+                            {r?.last_error && (
+                              <div
+                                className="banner error"
+                                style={{ overflowWrap: "anywhere" }}
+                              >
+                                {redactDiagnostic(r.last_error)}
+                              </div>
+                            )}
+                          </div>
+                          <p className="small muted" style={{ marginTop: 8 }}>
+                            崩溃恢复：曾成功登录的客户端意外退出后按退避机制重启，最多连续
+                            7 次。手动停止、认证或首次登录失败不会触发此恢复。
+                          </p>
+                          <ProfileProbe
+                            key={p.id}
+                            id={p.id}
+                            endpoint={profileEndpoint(p)}
+                          />
+                        </div>
+                      )}
+                      {inspectorTab === "proxies" && (
+                        <div
+                          role="tabpanel"
+                          id="inspector-panel-proxies"
+                          aria-labelledby="inspector-tab-proxies"
+                        >
+                          <ProfileProxyManager
+                            key={p.id}
+                            id={p.id}
+                            runtime={r}
+                            globalBusy={!!working}
+                            onBusy={(value) => {
+                              if (value) setWorking("proxy");
+                              else
+                                setWorking((old) =>
+                                  old === "proxy" ? "" : old,
+                                );
+                            }}
+                            onRefresh={() => refresh()}
+                          />
+                          {(r?.admin_ready ?? r?.process_ready) && (
+                            <ClientRegistry id={p.id} />
+                          )}
+                        </div>
+                      )}
+                      {inspectorTab === "telemetry" && (
+                        <div
+                          role="tabpanel"
+                          id="inspector-panel-telemetry"
+                          aria-labelledby="inspector-tab-telemetry"
+                        >
+                          <ProfileTelemetryPanel
+                            key={p.id}
+                            profileId={p.id}
+                            settings={telemetrySettings}
+                            settingsError={telemetrySettingsError}
+                            onRefresh={() => refreshTelemetrySettings()}
+                            onOpenSettings={() => {
+                              setSettingsTab("monitor");
+                              go("settings");
+                            }}
+                          />
+                        </div>
+                      )}
                     </Card>
                   );
                 })}
-                {!visibleProfiles.length && (
-                  <Card title="连接列表">
-                    <Empty
-                      title={
-                        profiles.length ? "没有匹配的连接" : "尚未创建连接"
-                      }
-                      detail={
-                        profiles.length
-                          ? "请调整搜索关键词或状态筛选。"
-                          : "先安装核心，再创建客户端连接。"
-                      }
-                      action={
-                        !profiles.length ? (
-                          <Button onClick={create}>
-                            <Plus size={15} />
-                            新建连接
-                          </Button>
-                        ) : undefined
-                      }
-                    />
-                  </Card>
-                )}
               </div>
             </div>
           </>
@@ -1857,6 +2002,26 @@ function App() {
                   ))}
                 </div>
               </Card>
+              {health?.mode === "desktop" && (
+                <div style={{ marginTop: 16 }}>
+                  <Card
+                    title="桌面启动与存储"
+                    subtitle="使用本机系统设置管理真实的登录启动、托盘和数据目录。"
+                  >
+                    <div className="actions">
+                      <a className="btn" href="./__native/startup">
+                        启动与托盘设置
+                      </a>
+                      <a className="btn" href="./__native/data-dir">
+                        打开本地数据目录
+                      </a>
+                    </div>
+                    <p className="small muted" style={{ marginTop: 8 }}>
+                      桌面模式支持登录后启动；系统登录前的后台服务依平台部署方式设置。
+                    </p>
+                  </Card>
+                </div>
+              )}
             </div>
             <div
               className="settings-tabpanel"
@@ -2143,7 +2308,7 @@ function App() {
               hidden={settingsTab !== "backup"}
             >
               <BackupPanel onImported={() => refresh()} />
-              <AppUpdatePanel />
+              <AppUpdatePanel desktop={health?.mode === "desktop"} />
             </div>
             <div
               className="settings-tabpanel"
@@ -2157,6 +2322,26 @@ function App() {
                   <div className="info-row">
                     <span className="muted">版本</span>
                     <strong>{health?.version ?? "—"}</strong>
+                  </div>
+                  <div className="info-row">
+                    <span className="muted">项目主页</span>
+                    <a
+                      href="https://github.com/Xinghe-0203/FrpPilot"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      Xinghe-0203/FrpPilot
+                    </a>
+                  </div>
+                  <div className="info-row">
+                    <span className="muted">发行说明</span>
+                    <a
+                      href="https://github.com/Xinghe-0203/FrpPilot/releases"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      GitHub Releases
+                    </a>
                   </div>
                   <div className="info-row">
                     <span className="muted">FRP 核心</span>

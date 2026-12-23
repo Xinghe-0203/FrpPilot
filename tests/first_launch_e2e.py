@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import socketserver
 import subprocess
@@ -14,6 +15,8 @@ import tempfile
 import threading
 import time
 import urllib.request
+import urllib.error
+import uuid
 
 from loopback_e2e import Echo, eventually, get_fixture, terminate, unused_port
 
@@ -91,9 +94,9 @@ def main():
             except OSError:
                 return False
 
-        def forward():
+        def forward(port=remote_port):
             payload = b"Auto-start real forwarding\x00" + secrets.token_bytes(65536)
-            with socket.create_connection(("127.0.0.1", remote_port), timeout=2) as stream:
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as stream:
                 stream.settimeout(5)
                 stream.sendall(payload)
                 received = bytearray()
@@ -158,7 +161,114 @@ def main():
                 assert api("GET", "/profiles/"+pid)["auto_start"]
                 assert api("GET", "/versions/installed")[0]["version"] == version
                 print("Clean restart auto-started saved profile; real encrypted/compressed TCP echo passed", flush=True)
+                # Reuse the already verified official frpc cache and server for
+                # independent batch lifecycle acceptance, without more downloads.
+                second_port=unused_port()
+                assert second_port not in {server_port,remote_port,api_port,echo.server_address[1]}
+                visitor_port=unused_port()
+                assert visitor_port not in {second_port,server_port,remote_port,api_port,echo.server_address[1]}
+                second_raw=raw.replace('name="first-launch-echo"','name="second-batch-echo"').replace(f"remotePort={remote_port}",f"remotePort={second_port}")
+                second_raw+=f'\n[[visitors]]\nname="kept-visitor"\ntype="stcp"\nserverName="not-registered-fixture"\nsecretKey="fixture"\nbindAddr="127.0.0.1"\nbindPort={visitor_port}\n'
+                second=api("POST","/profiles",{"name":"Second concurrent fixture","enabled":True,"auto_start":False,"version":version,"config_toml":second_raw})["id"]
+                disabled=api("POST","/profiles",{"name":"Disabled batch fixture","enabled":False,"auto_start":False,"version":version,"config_toml":second_raw})["id"]
+                missing=str(uuid.uuid4())
+                listed=api("GET","/profiles")
+                assert all(x["server_addr"]=="127.0.0.1" and x["server_port"]==server_port and x["proxy_count"]==1 and x["proxy_types"]==["tcp"] and x["protocol"]=="tcp" and x["auth_method"]=="token" for x in listed)
+                assert token not in json.dumps(listed) and "config_toml" not in json.dumps(listed)
+                try:
+                    api("POST","/profiles/batch",{"action":"start","ids":[second,second]})
+                    raise AssertionError("Duplicate batch IDs accepted")
+                except urllib.error.HTTPError as err:
+                    assert err.code==400
+                assert not port_open(second_port)
+                response=api("POST","/profiles/batch",{"action":"start","ids":[second,disabled,missing,pid]})
+                assert response["action"]=="start"
+                assert [r["id"] for r in response["results"]]==[second,disabled,missing,pid]
+                assert [r["ok"] for r in response["results"]]==[True,False,False,False]
+                eventually(lambda:forward(second_port),timeout=30)
+                assert forward(remote_port)
+                def both_connected():
+                    active={r["profile_id"]:r for r in api("GET","/runtime")}
+                    a,b=active[pid],active[second]
+                    return (a,b) if a["process_ready"] and b["process_ready"] and a["pid"]!=b["pid"] else None
+                first,other=eventually(both_connected,timeout=30)
+                restarted=api("POST","/profiles/batch",{"action":"restart","ids":[pid,second]})
+                assert all(r["ok"] for r in restarted["results"])
+                new_first,new_other=eventually(both_connected,timeout=30)
+                # PID reuse is theoretically possible, but start timestamps
+                # must advance for newly spawned children.
+                assert new_first["started_at"]>first["started_at"] and new_other["started_at"]>other["started_at"]
+                eventually(lambda:forward(remote_port) and forward(second_port),timeout=30)
+                stopped=api("POST","/profiles/batch",{"action":"stop","ids":[pid]})
+                assert stopped["results"][0]["ok"] and stopped["results"][0]["status"]["pid"] is None
+                eventually(lambda:not port_open(remote_port),timeout=20)
+                assert forward(second_port),"Stopping one profile interrupted another"
+                stopped=api("POST","/profiles/batch",{"action":"stop","ids":[second,disabled]})
+                assert all(r["ok"] for r in stopped["results"])
+                eventually(lambda:not port_open(second_port),timeout=20)
+                started=api("POST","/profiles/batch",{"action":"start","ids":[pid,second]})
+                assert all(r["ok"] for r in started["results"])
+                eventually(both_connected,timeout=30)
+                eventually(lambda:forward(remote_port) and forward(second_port),timeout=30)
+                stopped=api("POST","/profiles/batch",{"action":"stop","ids":[pid,second]})
+                assert all(r["ok"] and r["status"]["pid"] is None for r in stopped["results"])
+                eventually(lambda:not port_open(remote_port) and not port_open(second_port),timeout=20)
+                assert api("GET","/profiles/"+pid)["auto_start"] and not api("GET","/profiles/"+second)["auto_start"]
+                # Start again before exit to ensure simultaneous child cleanup.
+                assert all(r["ok"] for r in api("POST","/profiles/batch",{"action":"start","ids":[pid,second]})["results"])
+                eventually(both_connected,timeout=30)
+                print("Batch concurrent start/restart/stop, mixed failures, duplicate rejection, independent forwarding and summary privacy passed",flush=True)
+                assert api("POST",f"/profiles/{pid}/probe",{})["ok"]
+                assert api("POST",f"/profiles/{pid}/probe",{"proxy_name":"first-launch-echo"})["ok"]
+                try:
+                    api("POST",f"/profiles/{pid}/proxies/batch",{"names":["first-launch-echo"],"enabled":False,"restart":False})
+                    raise AssertionError("Active proxy change must require explicit restart")
+                except urllib.error.HTTPError as err:
+                    assert err.code==409
+                disabled_proxy=api("POST",f"/profiles/{pid}/proxies/batch",{"names":["first-launch-echo"],"enabled":False,"restart":True})
+                assert disabled_proxy["ok"] and disabled_proxy["saved"] and disabled_proxy["restarted"]
+                assert not disabled_proxy["proxies"][0]["enabled"]
+                eventually(lambda:not port_open(remote_port),timeout=20)
+                eventually(both_connected,timeout=30) # logged in while no proxy selected
+                assert not port_open(remote_port),"Empty FRP start selection accidentally enabled all proxies"
+                assert forward(second_port)
+                assert not api("POST",f"/profiles/{pid}/probe",{"proxy_name":"first-launch-echo"})["ok"]
+                assert api("POST",f"/profiles/{pid}/proxies/batch",{"names":["first-launch-echo"],"enabled":True,"restart":True})["ok"]
+                eventually(lambda:forward(remote_port),timeout=30)
+                assert api("POST",f"/profiles/{second}/proxies/batch",{"names":["second-batch-echo"],"enabled":False,"restart":True})["ok"]
+                eventually(lambda:not port_open(second_port),timeout=20)
+                eventually(lambda:port_open(visitor_port),timeout=20)
+                # The visitor must remain selected even with all normal proxies off.
+                assert forward(remote_port)
+                assert 'kept-visitor' in api("GET","/profiles/"+second)["config_toml"]
+                assert api("POST",f"/profiles/{second}/proxies/batch",{"names":["second-batch-echo"],"enabled":True,"restart":True})["ok"]
+                eventually(lambda:forward(second_port),timeout=30)
+                print("Saved-endpoint TCP diagnostics, all-proxy disable sentinel, visitor preservation and explicit restart passed",flush=True)
+
+                if os.name!="nt":
+                    first,other=eventually(both_connected,timeout=30)
+                    # Test fault injection only on the identified owned fixture PID.
+                    os.kill(first["pid"],signal.SIGKILL)
+                    def recovered():
+                        row=next(x for x in api("GET","/runtime") if x["profile_id"]==pid)
+                        return row if row["process_ready"] and row["pid"]!=first["pid"] and row["crash_restarts"]>=1 else None
+                    recovered_runtime=eventually(recovered,timeout=20)
+                    assert forward(second_port)
+                    eventually(lambda:forward(remote_port),timeout=20)
+                    os.kill(recovered_runtime["pid"],signal.SIGKILL)
+                    def backoff():
+                        row=next(x for x in api("GET","/runtime") if x["profile_id"]==pid)
+                        return row if row["state"]=="restarting" and row["pid"] is None and row["next_retry_at"] else None
+                    eventually(backoff,timeout=5)
+                    assert api("POST",f"/profiles/{pid}/stop")["state"]=="stopped"
+                    time.sleep(3)
+                    assert not port_open(remote_port) and forward(second_port)
+                    assert next(x for x in api("GET","/runtime") if x["profile_id"]==pid)["pid"] is None
+                    api("POST",f"/profiles/{pid}/start")
+                    eventually(lambda:forward(remote_port),timeout=20)
+                    print("Actual abrupt frpc exit recovered; manual stop during bounded backoff prevented relaunch",flush=True)
                 stop_clean()
+                eventually(lambda:not port_open(second_port),timeout=20)
                 eventually(lambda: not port_open(remote_port), timeout=20)
                 print("Graceful exit stopped owned frpc and released forwarded port", flush=True)
             finally:

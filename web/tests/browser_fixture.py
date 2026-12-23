@@ -6,6 +6,7 @@ from playwright.sync_api import sync_playwright, expect
 ROOT = Path(__file__).resolve().parents[1] / "dist"
 profiles, runtime, calls = [], {}, []
 telemetry_sources, telemetry_bindings = [], {}
+proxy_states = {}
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self,*a,**k): super().__init__(*a,directory=str(ROOT),**k)
     def log_message(self,*a): pass
@@ -46,16 +47,28 @@ class Handler(SimpleHTTPRequestHandler):
             now=int(time.time()*1000);owner=telemetry_bindings.get('profile-1')
             assert owner, 'Unbound inspector must never sample telemetry'
             result={'sampled_at':now,'sources':[{'source_id':owner,'name':'Fixture source','status':'available','sampled_at':now,'server_started_at':now-60000,'warning':None}],'profiles':[{'profile_id':'profile-1','expected_proxies':2,'verified_proxies':1,'delta_coverage':1,'observed_delta_in_bytes':None,'observed_delta_out_bytes':None}],'proxies':[{'profile_id':'profile-1','source_id':owner,'name':'fixture-tcp','effective_name':'fixture-user.fixture-tcp','proxy_type':'tcp','attribution':'verified_current_owner','warning':None,'status':'online','current_connections':0,'server_series_in_bytes':8192,'server_series_out_bytes':8192,'observed_delta_in_bytes':1024,'observed_delta_out_bytes':2048,'sampled_at':now,'interval_start_at':now-8000},{'profile_id':'profile-1','source_id':owner,'name':'fixture-xtcp','effective_name':'fixture-xtcp','proxy_type':'xtcp','attribution':'unsupported_direct','warning':'Direct XTCP traffic bypasses FRPS','status':None,'current_connections':None,'server_series_in_bytes':None,'server_series_out_bytes':None,'observed_delta_in_bytes':None,'observed_delta_out_bytes':None,'sampled_at':None,'interval_start_at':None}],'counter_scope':'frps_series_and_verified_observed_deltas','warning':'Server series may include older owners; fixture test'}
-        elif path=='/app-update':result={'current_version':'0.1.0','latest_version':'0.2.0','update_available':True,'release_url':'https://github.com/Xinghe-0203/FrpPilot/releases/tag/v0.2.0','published_at':None,'asset':{'name':'fixture.zip','url':'https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/fixture.zip','size':123,'sha256':'a'*64,'checksums_url':'https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/SHA256SUMS'},'status':'available'}
+        elif path=='/app-update':result={'current_version':'0.1.0','latest_version':'0.3.0','compatible_version':'0.2.0','update_available':True,'release_url':'https://github.com/Xinghe-0203/FrpPilot/releases/tag/v0.2.0','published_at':None,'asset':{'name':'fixture.zip','url':'https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/fixture.zip','size':123,'sha256':'a'*64,'checksums_url':'https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/SHA256SUMS'},'status':'available'}
+        elif path=='/app-update/prepare':
+            assert body['version']=='0.2.0'
+            result={'ticket':'a'*43,'name':'fixture.zip','size':123,'sha256':'a'*64,'expires_in_seconds':600}
         elif path.startswith('/backup?'):result={'schema_version':1,'redacted':path.endswith('true'),'profiles':[]}
         elif path=='/backup/import':
             draft=body['backup']['profiles'][0];result={'dry_run':body['dry_run'],'imported':[{'name':draft['name']}],'skipped':[],'warnings':[]}
             if not body['dry_run']:profiles.append({**draft,'id':'backup-restore','enabled':False,'auto_start':False})
         elif path=='/versions/status':result={'state':'ready'}
         elif path.startswith('/versions/'):result=[{'version':'0.72.1','sha256':'fixture','installed_at':int(time.time()),'asset_size':500,'is_latest':True}]
+        elif path=='/profiles/batch':
+            items=[]
+            for pid in body['ids']:
+                p=next((x for x in profiles if x['id']==pid),None)
+                if not p or (body['action']!='stop' and not p['enabled']):
+                    items.append({'id':pid,'ok':False,'error':'Configuration disabled' if p else 'Not found'});continue
+                b=body['action']!='stop';status={'profile_id':pid,'state':'running' if b else 'stopped','pid':1234 if b else None,'process_ready':b,'connection_state':'connected' if b else 'idle','admin_ready':b,'started_at':int(time.time())};runtime[pid]=status
+                items.append({'id':pid,'ok':True,'status':status})
+            result={'action':body['action'],'results':items}
         elif path=='/profiles':
             if self.command=='POST':
-                result={**body,'id':'profile-1'};profiles.append(result)
+                result={**body,'id':'profile-1','server_addr':'127.0.0.1','server_port':7000,'protocol':'tcp','auth_method':'token','proxy_count':1,'proxy_types':['tcp']};profiles.append(result)
             else:result=[{k:v for k,v in p.items() if k!='config_toml'} for p in profiles]
         elif path.startswith('/profiles/'):
             seg=path.split('/')
@@ -66,6 +79,16 @@ class Handler(SimpleHTTPRequestHandler):
                 result=p
             elif seg[3] in ('start','restart','stop'):
                 b=seg[3]!='stop';result={'profile_id':p['id'],'state':'running' if b else 'stopped','pid':1234 if b else None,'process_ready':b,'connection_state':'connected' if b else 'idle','admin_ready':b,'started_at':int(time.time())};runtime[p['id']]=result
+            elif seg[3]=='probe':
+                assert body=={} or body.get('proxy_name')=='fixture-proxy'
+                result={'ok':True,'latency_ms':0,'error':None}
+            elif seg[3]=='proxies':
+                row={'name':'fixture-proxy','type':'tcp','enabled':proxy_states.get(p['id'],True),'local_ip':'127.0.0.1','local_port':9090,'remote_port':10090}
+                if len(seg)==5 and seg[4]=='batch':
+                    assert body['names']==['fixture-proxy'] and body['restart']==(runtime.get(p['id'],{}).get('state')=='running')
+                    row['enabled']=body['enabled'];proxy_states[p['id']]=body['enabled']
+                    result={'ok':True,'saved':True,'restarted':body['restart'],'proxies':[row]}
+                else:result={'proxies':[row]}
             elif seg[3]=='logs':result=[{'timestamp':int(time.time()*1000),'level':'INFO','message':'fixture log, not actual FRP; token=fixture-secret'}]
         data=json.dumps(result).encode()
         self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
@@ -99,6 +122,21 @@ def main():
         page.get_by_role('button',name='连接与隧道').click()
         page.get_by_role('button',name='启动',exact=True).click()
         expect(page.locator('.profile-card').get_by_text('已登录 FRPS',exact=True)).to_be_visible()
+        page.get_by_role('button',name='检测服务器 TCP').click()
+        expect(page.get_by_text('TCP 握手成功',exact=True)).to_be_visible()
+        expect(page.get_by_text('0 ms',exact=True)).to_be_visible()
+        page.get_by_role('tab',name='代理',exact=True).click()
+        page.get_by_role('button',name='检测 TCP',exact=True).click()
+        expect(page.get_by_text('握手成功 · 0 ms',exact=True)).to_be_visible()
+        page.get_by_label('选择代理 fixture-proxy').check()
+        page.once('dialog',lambda d:d.accept())
+        page.get_by_role('button',name='批量禁用代理').click()
+        expect(page.get_by_text('配置已禁用',exact=True)).to_be_visible()
+        page.get_by_label('选择代理 fixture-proxy').check()
+        page.once('dialog',lambda d:d.accept())
+        page.get_by_role('button',name='批量启用代理').click()
+        expect(page.get_by_text('配置已启用',exact=True)).to_be_visible()
+        page.get_by_role('tab',name='流量',exact=True).click()
         # Optional multi-server settings; no /telemetry poll without explicit binding.
         expect(page.get_by_label('关联 FRPS 监控源')).to_be_enabled()
         assert not any(path=='/telemetry' for method,path in calls)
@@ -138,6 +176,29 @@ def main():
         page.locator('.telemetry-source-row').filter(has_text='Fixture server 1 renamed').get_by_role('button',name='删除').click()
         expect(page.get_by_text('Fixture server 1 renamed',exact=True)).to_have_count(0)
         page.get_by_role('button',name='连接与隧道').click()
+        # Batch selection stays separate from inspector focus; backend returns actual per-item results.
+        profiles.append({'id':'batch-disabled','name':'测试批量禁用','version':'0.72.1','enabled':False,'auto_start':True,'config_toml':'serverAddr="127.0.0.1"','server_addr':'127.0.0.2','server_port':7001,'protocol':'quic','auth_method':'token','proxy_count':2,'proxy_types':['tcp','udp']})
+        page.get_by_role('button',name='刷新状态').click()
+        expect(page.get_by_text('127.0.0.2:7001',exact=True)).to_be_visible()
+        page.get_by_role('button',name='停止',exact=True).click()
+        page.get_by_label('选择当前页全部连接').check()
+        expect(page.get_by_text('已选择 2 个连接')).to_be_visible()
+        page.locator('.profile-item').filter(has_text='测试批量禁用').click()
+        expect(page.get_by_label('选择 测试隧道',exact=True)).to_be_checked()
+        expect(page.get_by_label('选择 测试批量禁用',exact=True)).to_be_checked()
+        page.get_by_role('button',name='批量启动').click()
+        expect(page.get_by_text('1 项成功',exact=True)).to_be_visible()
+        expect(page.get_by_text('1 项失败或未知',exact=True)).to_be_visible()
+        expect(page.get_by_text('Configuration disabled',exact=True)).to_be_visible()
+        page.get_by_role('button',name='批量重启').click()
+        expect(page.get_by_text('批量重启结果',exact=True)).to_be_visible()
+        page.get_by_role('button',name='批量停止').click()
+        expect(page.get_by_text('2 项成功',exact=True)).to_be_visible()
+        page.get_by_role('button',name='关闭结果').click()
+        page.get_by_role('button',name='清除选择').click()
+        profiles[:]=[x for x in profiles if x['id']!='batch-disabled'];runtime.pop('batch-disabled',None)
+        page.get_by_role('button',name='刷新状态').click()
+        page.locator('.profile-item').filter(has_text='测试隧道').click()
         page.get_by_role('button',name='日志',exact=True).click()
         expect(page.get_by_text('fixture log, not actual FRP',exact=False)).to_be_visible()
         assert 'fixture-secret' not in page.locator('.log-box').inner_text()
@@ -153,7 +214,10 @@ def main():
         page.get_by_role('button',name='夜间模式').click()
         page.get_by_role('tab',name='备份与更新').click()
         page.get_by_role('button',name='检查软件更新').click()
-        expect(page.get_by_role('link',name='下载安装包')).to_have_attribute('href','https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/fixture.zip')
+        expect(page.get_by_role('link',name='官方直接下载')).to_have_attribute('href','https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/fixture.zip')
+        expect(page.get_by_text('可下载兼容版本',exact=True)).to_be_visible()
+        page.get_by_role('button',name='下载并校验安装包').click()
+        expect(page.get_by_role('link',name='保存已校验安装包')).to_have_attribute('href',f'http://127.0.0.1:{server.server_port}/apps/pilot/api/v1/app-update/download/'+('a'*43))
         page.get_by_label('选择 JSON 备份').set_input_files({'name':'fixture.json','mimeType':'application/json','buffer':json.dumps({'schema_version':1,'redacted':False,'profiles':[{'name':'Fixture restore','version':'0.72.1','enabled':True,'auto_start':True,'config_toml':'serverAddr="127.0.0.1"'}]}).encode()})
         expect(page.get_by_role('button',name='确认导入')).to_be_disabled()
         page.get_by_role('button',name='检查 / 预演').click()
@@ -168,6 +232,23 @@ def main():
         assert download.value.suggested_filename=='frp-pilot-template.json'
         profiles[:]=[x for x in profiles if x['id']!='backup-restore']
         assert page.locator('html').get_attribute('data-theme')=='dark'
+        def contrast_token(fg,bg):
+            vals=page.evaluate('(args)=>args.map(x=>getComputedStyle(document.documentElement).getPropertyValue(x).trim())',[fg,bg])
+            def lum(s):
+                s=s.lstrip('#');s=''.join(c*2 for c in s) if len(s)==3 else s;rgb=[int(s[i:i+2],16)/255 for i in (0,2,4)]
+                rgb=[v/12.92 if v<=.04045 else ((v+.055)/1.055)**2.4 for v in rgb]
+                return .2126*rgb[0]+.7152*rgb[1]+.0722*rgb[2]
+            a,b=map(lum,vals);return (max(a,b)+.05)/(min(a,b)+.05)
+        assert contrast_token('--text','--canvas')>=4.5 and contrast_token('--muted','--canvas')>=4.5
+        assert contrast_token('--focus','--canvas')>=3
+        page.emulate_media(reduced_motion='reduce',contrast='more')
+        assert page.locator('.sidebar').evaluate('(el)=>getComputedStyle(el).backdropFilter')=='none'
+        page.emulate_media(reduced_motion='no-preference',contrast='no-preference')
+        page.get_by_role('tab',name='常规').click();page.get_by_role('button',name='日间模式').click()
+        assert contrast_token('--text','--canvas')>=4.5 and contrast_token('--muted','--canvas')>=4.5
+        assert contrast_token('--control-border','--raised')>=3
+        page.get_by_role('button',name='夜间模式').click()
+
         page.set_viewport_size({'width':390,'height':844})
         page.get_by_role('button',name='打开菜单').click()
         page.get_by_role('button',name='总览',exact=True).click()
@@ -182,8 +263,17 @@ def main():
         page.get_by_role('button',name='打开菜单').click();page.get_by_role('button',name='连接与隧道').click()
         expect(page.get_by_text('显示 36 / 36 个连接')).to_be_visible()
         expect(page.get_by_text('第 1 / 3 页')).to_be_visible()
+        page.get_by_label('选择当前页全部连接').check()
+        expect(page.get_by_text('已选择 12 个连接')).to_be_visible()
         page.get_by_role('button',name='下一页').click()
         expect(page.get_by_text('第 2 / 3 页')).to_be_visible()
+        expect(page.get_by_text('已选择 12 个连接')).to_be_visible()
+        page.get_by_label('选择当前页全部连接').check()
+        expect(page.get_by_text('已选择 24 个连接')).to_be_visible()
+        page.get_by_role('button',name='下一页').click()
+        expect(page.get_by_label('选择当前页全部连接')).to_be_disabled()
+        page.get_by_role('button',name='清除选择').click()
+        page.get_by_role('button',name='上一页').click()
         page.get_by_label('搜索连接').fill('extremely-long-unbroken-name')
         expect(page.get_by_text('显示 1 / 36 个连接')).to_be_visible()
         page.set_viewport_size({'width':1280,'height':720})
@@ -195,7 +285,7 @@ def main():
         page.get_by_label('筛选连接状态').select_option('disabled')
         expect(page.get_by_text('没有匹配的连接')).to_be_visible()
         assert not errors, errors
-        print('PASS: rendered dashboard, CRUD create/transport flags, start/logs, versions, theme, two telemetry sources and explicit binding, no unbound polls, partial/XTCP unknown, backup preview+import, update link check, redacted export, log filtering/redaction/pause, 36-profile pagination/filter, mobile keyboard focus and 320px no overflow')
+        print('PASS: rendered dashboard, CRUD create/transport flags, start/logs, versions, theme, batch select across pages, 32 cap, partial failure, batch start/restart/stop, metadata, server/proxy TCP probes, confirmed proxy toggles, verified update ticket, contrast/reduced-motion, two telemetry sources and explicit binding, no unbound polls, partial/XTCP unknown, backup preview+import, update link check, redacted export, log filtering/redaction/pause, 36-profile pagination/filter, mobile keyboard focus and 320px no overflow')
         browser.close()
     finally: server.shutdown()
 if __name__=='__main__':main()

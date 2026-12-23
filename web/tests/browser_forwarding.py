@@ -34,7 +34,18 @@ with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
       while len(buf)<len(payload):buf+=s.recv(65536)
       return buf==payload
     eventually(forward);eventually(lambda: api('/metrics').get('proxies'));expect(page.locator('.profile-card').get_by_text('已登录 FRPS',exact=True)).to_be_visible(timeout=20000)
-    page.get_by_role('button',name='查看实时状态').click();expect(page.get_by_text('loopback-echo',exact=True)).to_be_visible(timeout=20000)
+    page.get_by_role('button',name='检测服务器 TCP').click();expect(page.get_by_text('TCP 握手成功',exact=True)).to_be_visible(timeout=20000)
+    page.get_by_role('tab',name='代理',exact=True).click()
+    page.get_by_role('button',name='检测 TCP',exact=True).click();expect(page.get_by_text('握手成功',exact=False).last).to_be_visible(timeout=20000)
+    page.get_by_label('选择代理 loopback-echo').check();page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='批量禁用代理').click()
+    expect(page.get_by_text('配置已禁用',exact=True)).to_be_visible(timeout=30000)
+    def closed():
+     try:return not can_connect(rp)
+     except OSError:return True
+    eventually(closed)
+    page.get_by_label('选择代理 loopback-echo').check();page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='批量启用代理').click()
+    expect(page.get_by_text('配置已启用',exact=True)).to_be_visible(timeout=30000);eventually(forward)
+    page.get_by_role('button',name='查看实时状态').click();expect(page.get_by_text('loopback-echo',exact=True).last).to_be_visible(timeout=20000)
     if page.get_by_role('button',name='关闭通知').is_visible(): page.get_by_role('button',name='关闭通知').click()
     page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'connections.png'),full_page=True)
     page.get_by_role('button',name='总览',exact=True).click();expect(page.get_by_text('loopback-echo',exact=True)).to_be_visible(timeout=30000);page.wait_for_timeout(12000);forward();page.wait_for_timeout(12000)

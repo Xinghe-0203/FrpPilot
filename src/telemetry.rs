@@ -356,15 +356,46 @@ impl TelemetryManager {
         self.commit(&mut registry, next)
     }
 
-    pub async fn sample(
+    /// Load full profiles only on a genuine cache miss, after acquiring the
+    /// observation gate. Concurrent dashboard polls never clone the entire
+    /// profile store while waiting for another sample to complete.
+    pub async fn sample_store(
+        &self,
+        store: &store::Store,
+        supervisor: &Supervisor,
+    ) -> TelemetrySnapshot {
+        self.sample_with(supervisor, || async {
+            store
+                .list()
+                .await
+                .into_iter()
+                .filter_map(|p| profile_spec(&p))
+                .collect()
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    async fn sample(
         &self,
         profiles: &[store::Profile],
         supervisor: &Supervisor,
     ) -> TelemetrySnapshot {
+        self.sample_with(supervisor, || async {
+            profiles.iter().filter_map(profile_spec).collect()
+        })
+        .await
+    }
+
+    async fn sample_with<F, Fut>(&self, supervisor: &Supervisor, load_specs: F) -> TelemetrySnapshot
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<ProfileSpec>>,
+    {
         // Serialize observation/delta calculation, not the settings mutation lock.
         let mut obs = self.observation.lock().await;
-        let registry = self.registry.lock().await.clone();
-        if obs.revision == Some(registry.revision) {
+        let registry_guard = self.registry.lock().await;
+        if obs.revision == Some(registry_guard.revision) {
             if let Some((at, snapshot)) = &obs.cache {
                 if at.elapsed() < CACHE_TTL {
                     return snapshot.clone();
@@ -372,9 +403,13 @@ impl TelemetryManager {
             }
         } else {
             obs.previous.clear();
-            obs.revision = Some(registry.revision);
+            obs.revision = Some(registry_guard.revision);
         }
-        let specs: Vec<_> = profiles.iter().filter_map(profile_spec).collect();
+        // Retain only the registry snapshot and prederived specs while polling
+        // network endpoints. Never hold the store/settings locks during I/O.
+        let registry = registry_guard.clone();
+        drop(registry_guard);
+        let specs = load_specs().await;
         let status_before = supervisor.statuses().await;
         let used: BTreeSet<_> = specs
             .iter()
@@ -1523,5 +1558,42 @@ mod tests {
             ],
         );
         assert_eq!(overflow[0].observed_delta_in_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn concurrent_cache_hits_load_profile_specs_only_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let manager =
+            TelemetryManager::new(temp.path().join("private").join("telemetry.json")).unwrap();
+        let supervisor = Supervisor::new(temp.path().join("runtime"));
+        let calls = AtomicUsize::new(0);
+        let loader = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            // Ensure concurrent callers reach the observation gate while the
+            // cache-miss loader is still in progress.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Vec::<ProfileSpec>::new()
+        };
+        let (a, b, c) = tokio::join!(
+            manager.sample_with(&supervisor, loader),
+            manager.sample_with(&supervisor, loader),
+            manager.sample_with(&supervisor, loader),
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(a.sampled_at, b.sampled_at);
+        assert_eq!(a.sampled_at, c.sampled_at);
+        manager.sample_with(&supervisor, loader).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        manager
+            .create_source(input("http://127.0.0.1:10003"))
+            .await
+            .unwrap();
+        manager.sample_with(&supervisor, loader).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "settings revision must invalidate cache"
+        );
     }
 }

@@ -16,6 +16,9 @@ use tokio::sync::Mutex;
 
 const REPO: &str = "https://github.com/Xinghe-0203/FrpPilot";
 const LATEST_API: &str = "https://api.github.com/repos/Xinghe-0203/FrpPilot/releases/latest";
+const RECENT_API: &str = "https://api.github.com/repos/Xinghe-0203/FrpPilot/releases?per_page=20";
+const MAX_RECENT_METADATA: u64 = 2 * 1024 * 1024;
+const MAX_RECENT_RELEASES: usize = 20;
 const MAX_METADATA: u64 = 512 * 1024;
 const MAX_MANIFEST: u64 = 128 * 1024;
 const MAX_INSTALLER: u64 = 1024 * 1024 * 1024;
@@ -31,7 +34,10 @@ pub enum UpdateMode {
 #[derive(Clone, Debug, Serialize)]
 pub struct AppUpdate {
     pub current_version: String,
+    /// Newest official stable release (independent of the current platform).
     pub latest_version: Option<String>,
+    /// Exact newer compatible release offered for the current platform, if any.
+    pub compatible_version: Option<String>,
     /// True if a newer stable release exists, even if this target has no
     /// downloadable installer. Only a non-null asset offers direct download.
     pub update_available: bool,
@@ -110,8 +116,35 @@ async fn check_inner(mode: UpdateMode) -> Result<AppUpdate> {
         let release: Release =
             serde_json::from_slice(&metadata).context("Invalid official app release metadata")?;
         let expected = expected_asset(mode, std::env::consts::OS, std::env::consts::ARCH)?;
-        let (mut result, candidate, manifest) =
+        let (mut result, mut candidate, mut manifest) =
             evaluate_release(&current, &release, expected.as_deref())?;
+        let mut offered_version = result.latest_version.clone();
+        // If the newest stable release truly lacks this platform asset, inspect
+        // a bounded number of previous official releases. Never downgrade after
+        // a failed checksum or malformed candidate: those errors fail closed.
+        if candidate.is_none() && result.update_available {
+            if let Some(target) = expected.as_deref() {
+                let newest = stable_tag(&release.tag_name)?;
+                let request = client
+                    .get(RECENT_API)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28");
+                let data = fetch_bytes(request, MAX_RECENT_METADATA, false)
+                    .await?
+                    .context("Official recent app release metadata unavailable")?;
+                let releases: Vec<Release> = serde_json::from_slice(&data)
+                    .context("Invalid recent official application release metadata")?;
+                if let Some(compatible) = select_compatible(&current, &newest, target, &releases)? {
+                    let (selected, selected_asset, selected_manifest) =
+                        evaluate_release(&current, compatible, Some(target))?;
+                    offered_version = selected.latest_version;
+                    result.release_url = selected.release_url;
+                    result.published_at = selected.published_at;
+                    candidate = selected_asset;
+                    manifest = selected_manifest;
+                }
+            }
+        }
         if let Some(candidate) = candidate {
             let manifest_data = if let Some(manifest) = manifest {
                 ensure!(
@@ -131,6 +164,7 @@ async fn check_inner(mode: UpdateMode) -> Result<AppUpdate> {
             };
             if let Some(asset) = resolve_hash(candidate, manifest_data)? {
                 result.status = "available".into();
+                result.compatible_version = offered_version;
                 result.asset = Some(asset);
             }
         }
@@ -140,6 +174,7 @@ async fn check_inner(mode: UpdateMode) -> Result<AppUpdate> {
         AppUpdate {
             current_version: current.to_string(),
             latest_version: None,
+            compatible_version: None,
             update_available: false,
             release_url: None,
             published_at: None,
@@ -373,6 +408,7 @@ fn evaluate_release(
     let result = AppUpdate {
         current_version: current.to_string(),
         latest_version: Some(version.to_string()),
+        compatible_version: None,
         update_available: newer,
         release_url: Some(official_url),
         published_at: release.published_at.clone(),
@@ -399,6 +435,56 @@ fn evaluate_release(
         );
     }
     Ok((result, candidate, manifest))
+}
+
+/// Bounded earlier compatible release selection. A missing platform asset
+/// (or missing manifest on an earlier release) is not integrity failure.
+/// The highest qualifying earlier stable release is selected once; any malformed
+/// candidate, digest or manifest is an error, never permission to try a downgrade.
+fn select_compatible<'a>(
+    current: &Version,
+    newest: &Version,
+    target: &str,
+    releases: &'a [Release],
+) -> Result<Option<&'a Release>> {
+    ensure!(
+        releases.len() <= MAX_RECENT_RELEASES,
+        "Too many recent application releases"
+    );
+    let mut candidates = Vec::new();
+    for release in releases {
+        if release.draft || release.prerelease {
+            continue;
+        }
+        let Ok(version) = stable_tag(&release.tag_name) else {
+            continue;
+        };
+        if !version.cmp_precedence(current).is_gt() || !version.cmp_precedence(newest).is_lt() {
+            continue;
+        }
+        if !release.assets.iter().any(|a| a.name == target)
+            || !release.assets.iter().any(|a| a.name == "SHA256SUMS")
+        {
+            continue;
+        }
+        candidates.push((version, release));
+    }
+    candidates.sort_by(|a, b| b.0.cmp_precedence(&a.0));
+    ensure!(
+        !candidates.windows(2).any(|pair| pair[0].0 == pair[1].0),
+        "Duplicate earlier compatible release tag"
+    );
+    // Evaluate canonical URL, publication state, asset identity and manifest
+    // location before using the first result. Do not silently skip a bad candidate.
+    if let Some((_, release)) = candidates.first() {
+        let (_, candidate, manifest) = evaluate_release(current, release, Some(target))?;
+        ensure!(
+            candidate.is_some() && manifest.is_some(),
+            "Earlier compatible release lacks official asset or manifest"
+        );
+        return Ok(Some(*release));
+    }
+    Ok(None)
 }
 
 fn exact_asset(release: &Release, name: &str) -> Result<Option<Asset>> {
@@ -497,6 +583,87 @@ mod tests {
                     "browser_download_url":format!("{REPO}/releases/download/v1.2.3/SHA256SUMS")}
             ]
         })).unwrap()
+    }
+
+    fn release_at(version: &str, has_asset: bool, has_manifest: bool) -> Release {
+        let mut release = fixture();
+        release.tag_name = format!("v{version}");
+        release.html_url = format!("{REPO}/releases/tag/{}", release.tag_name);
+        release.assets.retain(|asset| {
+            if asset.name == "SHA256SUMS" {
+                has_manifest
+            } else {
+                has_asset
+            }
+        });
+        for asset in &mut release.assets {
+            asset.browser_download_url = format!(
+                "{REPO}/releases/download/{}/{}",
+                release.tag_name, asset.name
+            );
+        }
+        release
+    }
+
+    #[test]
+    fn selects_highest_earlier_newer_compatible_stable_without_integrity_downgrade() {
+        let current = Version::parse("1.0.0").unwrap();
+        let newest = Version::parse("1.5.0").unwrap();
+        let target = "FRP-Pilot-windows-x64.exe";
+        let mut prerelease = release_at("1.4.5", true, true);
+        prerelease.prerelease = true;
+        let releases = vec![
+            release_at("1.1.0", true, true),
+            release_at("1.4.0", false, true),
+            release_at("1.3.5", true, false),
+            release_at("1.3.0", true, true),
+            release_at("1.0.0", true, true),
+            release_at("1.6.0", true, true),
+            prerelease,
+        ];
+        assert_eq!(
+            select_compatible(&current, &newest, target, &releases)
+                .unwrap()
+                .unwrap()
+                .tag_name,
+            "v1.3.0"
+        );
+        let mut bad = release_at("1.4.0", true, true);
+        bad.assets[0].browser_download_url = "https://evil.test/fake.exe".into();
+        assert!(
+            select_compatible(
+                &current,
+                &newest,
+                target,
+                &[bad, release_at("1.3.0", true, true)]
+            )
+            .is_err()
+        );
+        assert!(
+            select_compatible(
+                &current,
+                &newest,
+                target,
+                &[
+                    release_at("1.0.0", true, true),
+                    release_at("1.4.0", false, true)
+                ]
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            select_compatible(
+                &current,
+                &newest,
+                target,
+                &[
+                    release_at("1.3.0", true, true),
+                    release_at("1.3.0", true, true)
+                ]
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -661,5 +828,622 @@ mod tests {
         let mut no_digest = candidate;
         no_digest.digest = None;
         assert!(resolve_hash(no_digest, None).unwrap().is_none());
+    }
+}
+
+// ---- Verified, user-initiated application package download -----------------
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::{RngCore, rngs::OsRng};
+use std::{
+    io::{self, SeekFrom},
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+    task::{Context as TaskContext, Poll},
+};
+use subtle::ConstantTimeEq;
+use tokio::{
+    io::{AsyncRead, AsyncSeekExt, AsyncWriteExt, ReadBuf},
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
+
+const DOWNLOAD_TTL: Duration = Duration::from_secs(300);
+const PREPARE_LIMIT: Duration = Duration::from_secs(300);
+const DISK_RESERVE: u64 = 64 * 1024 * 1024;
+
+#[derive(Clone, Serialize)]
+pub struct DownloadTicket {
+    pub ticket: String,
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+    pub expires_in_seconds: u64,
+}
+
+impl std::fmt::Debug for DownloadTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadTicket")
+            .field("ticket", &"[redacted]")
+            .field("name", &self.name)
+            .field("size", &self.size)
+            .field("sha256", &self.sha256)
+            .field("expires_in_seconds", &self.expires_in_seconds)
+            .finish()
+    }
+}
+
+/// A verified, unnamed private file. Its global transfer permit is held until
+/// the HTTP response body is finished or dropped, preventing unbounded stages.
+pub struct VerifiedDownload {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+    file: tokio::fs::File,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsyncRead for VerifiedDownload {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.file).poll_read(cx, buf)
+    }
+}
+
+struct Pending {
+    ticket: String,
+    session_hash: [u8; 32],
+    mode: UpdateMode,
+    version: String,
+    expires: Instant,
+    download: VerifiedDownload,
+}
+
+impl Pending {
+    fn view(&self) -> DownloadTicket {
+        DownloadTicket {
+            ticket: self.ticket.clone(),
+            name: self.download.name.clone(),
+            size: self.download.size,
+            sha256: self.download.sha256.clone(),
+            expires_in_seconds: self
+                .expires
+                .saturating_duration_since(Instant::now())
+                .as_secs(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct UpdateDownloads {
+    root: PathBuf,
+    active: Arc<Semaphore>,
+    pending: Arc<Mutex<Option<Pending>>>,
+}
+
+impl UpdateDownloads {
+    pub fn new(root: PathBuf) -> Result<Self> {
+        crate::store::private_dir(&root).context("Prepare private application update workspace")?;
+        Ok(Self {
+            root,
+            active: Arc::new(Semaphore::new(1)),
+            pending: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Session binding is the authenticated server-derived session secret
+    /// (never user-supplied). Store only its hash; no cookies/CSRF value are logged.
+    /// The version is the displayed stable update version, never a user URL/path.
+    pub async fn prepare(
+        &self,
+        mode: UpdateMode,
+        version: &str,
+        session_binding: &str,
+    ) -> Result<DownloadTicket> {
+        tokio::time::timeout(
+            PREPARE_LIMIT,
+            self.prepare_inner(mode, version, session_binding),
+        )
+        .await
+        .context("Application package preparation timed out; retry when network is available")?
+    }
+
+    async fn prepare_inner(
+        &self,
+        mode: UpdateMode,
+        version: &str,
+        session_binding: &str,
+    ) -> Result<DownloadTicket> {
+        ensure!(version.len() <= 40, "Unexpected application update version");
+        let version = stable_tag(&format!("v{version}"))?.to_string();
+        let session_hash = session_digest(session_binding)?;
+        let permit = {
+            let mut state = self.pending.lock().await;
+            if state.as_ref().is_some_and(|p| p.expires <= Instant::now()) {
+                state.take();
+            }
+            if let Some(p) = state.as_ref() {
+                if bool::from(p.session_hash.ct_eq(&session_hash)) {
+                    if p.mode == mode && p.version == version {
+                        // Refreshing the UI after a completed preparation returns
+                        // the same unexpired ticket, without redownloading.
+                        return Ok(p.view());
+                    }
+                    // The same authenticated session explicitly selected a
+                    // different version; discard its previous private stage.
+                    state.take();
+                } else {
+                    bail!(
+                        "Another authenticated session has an update package awaiting download; retry after it expires"
+                    );
+                }
+            }
+            self.active.clone().try_acquire_owned().map_err(|_| {
+                anyhow::anyhow!("An application update download is already in progress")
+            })?
+        };
+
+        let update = check(mode).await?;
+        ensure!(
+            update.update_available
+                && update.status == "available"
+                && update.compatible_version.as_deref() == Some(version.as_str()),
+            "No matching newer verified official application release is available; check updates again"
+        );
+        let asset = update
+            .asset
+            .context("No verified official installer for this platform")?;
+        validate_download_asset(mode, &version, &asset)?;
+
+        crate::store::private_dir(&self.root)?;
+        let free = fs2::available_space(&self.root).map_err(|_| {
+            anyhow::anyhow!("Could not determine free space for application update")
+        })?;
+        ensure!(
+            free >= asset.size.saturating_add(DISK_RESERVE),
+            "Not enough free space to safely prepare application update package"
+        );
+
+        let download = download_verified(&self.root, asset, permit).await?;
+        Ok(self.issue(mode, version, session_hash, download).await)
+    }
+
+    async fn issue(
+        &self,
+        mode: UpdateMode,
+        version: String,
+        session_hash: [u8; 32],
+        download: VerifiedDownload,
+    ) -> DownloadTicket {
+        let mut random = [0u8; 32];
+        OsRng.fill_bytes(&mut random);
+        let ticket = URL_SAFE_NO_PAD.encode(random);
+        let pending = Pending {
+            ticket: ticket.clone(),
+            session_hash,
+            mode,
+            version,
+            expires: Instant::now() + DOWNLOAD_TTL,
+            download,
+        };
+        let view = pending.view();
+        *self.pending.lock().await = Some(pending);
+        let weak = Arc::downgrade(&self.pending);
+        // Expire unused packages, releasing disk and the transfer permit even
+        // if the browser never opens the download link.
+        tokio::spawn(async move {
+            tokio::time::sleep(DOWNLOAD_TTL).await;
+            if let Some(state) = weak.upgrade() {
+                let mut state = state.lock().await;
+                if state
+                    .as_ref()
+                    .is_some_and(|p| p.ticket == ticket && p.expires <= Instant::now())
+                {
+                    state.take();
+                }
+            }
+        });
+        view
+    }
+
+    /// Called during service shutdown. Streaming responses retain their own
+    /// unnamed file handle until body drop; unused tickets are cleared now.
+    pub async fn discard_pending(&self) {
+        self.pending.lock().await.take();
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn issue_test_package(
+        &self,
+        binding: &str,
+        bytes: &[u8],
+    ) -> Result<DownloadTicket> {
+        // Direct synthetic bytes only in the test binary. Production routes
+        // always fetch and validate official release metadata and the manifest.
+        let permit = self.active.clone().try_acquire_owned()?;
+        let mut writer = VerifiedWriter::new(&self.root, bytes.len() as u64)?;
+        let checksum = sha256(bytes);
+        writer.write(bytes).await?;
+        let file = writer.finish(&checksum).await?;
+        let mode = UpdateMode::Desktop;
+        let name = expected_asset(mode, std::env::consts::OS, std::env::consts::ARCH)?
+            .context("Unsupported test platform")?;
+        let download = VerifiedDownload {
+            name,
+            size: bytes.len() as u64,
+            sha256: checksum,
+            file,
+            _permit: permit,
+        };
+        Ok(self
+            .issue(mode, "999.0.0".into(), session_digest(binding)?, download)
+            .await)
+    }
+
+    /// One-use ticket for the original authenticated session. HEAD requests
+    /// must be rejected by the HTTP route before calling this method.
+    pub async fn take(&self, ticket: &str, session_binding: &str) -> Result<VerifiedDownload> {
+        ensure!(
+            ticket.len() == 43
+                && ticket
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+            "Invalid or expired application update download ticket"
+        );
+        let hash = session_digest(session_binding)?;
+        let mut state = self.pending.lock().await;
+        if state.as_ref().is_some_and(|p| p.expires <= Instant::now()) {
+            state.take();
+        }
+        let valid = state.as_ref().is_some_and(|p| {
+            bool::from(p.ticket.as_bytes().ct_eq(ticket.as_bytes()))
+                && bool::from(p.session_hash.ct_eq(&hash))
+        });
+        ensure!(
+            valid,
+            "Invalid or expired application update download ticket"
+        );
+        Ok(state
+            .take()
+            .context("Application update package unavailable")?
+            .download)
+    }
+}
+
+fn session_digest(binding: &str) -> Result<[u8; 32]> {
+    ensure!(
+        !binding.is_empty() && binding.len() <= 256,
+        "Authentication session unavailable"
+    );
+    Ok(Sha256::digest(binding.as_bytes()).into())
+}
+
+fn validate_download_asset(mode: UpdateMode, version: &str, asset: &UpdateAsset) -> Result<()> {
+    let expected = expected_asset(mode, std::env::consts::OS, std::env::consts::ARCH)?
+        .context("No official stable installer for this platform")?;
+    let official = format!("{REPO}/releases/download/v{version}/{expected}");
+    ensure!(
+        asset.name == expected && asset.url == official && allowed_url(&Url::parse(&asset.url)?),
+        "Unexpected application update asset"
+    );
+    ensure!(
+        asset.size > 0 && asset.size <= MAX_INSTALLER && valid_hash(&asset.sha256),
+        "Invalid official application update checksum or size"
+    );
+    let manifest = format!("{REPO}/releases/download/v{version}/SHA256SUMS");
+    ensure!(
+        asset.checksums_url.as_deref() == Some(manifest.as_str()),
+        "Official SHA256SUMS unavailable; refusing managed package download"
+    );
+    Ok(())
+}
+
+/// Bounded incremental hash and secure disk writer. A mismatched, truncated,
+/// overlong, or interrupted download is never published as a ticket.
+struct VerifiedWriter {
+    file: tokio::fs::File,
+    expected_size: u64,
+    written: u64,
+    hash: Sha256,
+}
+
+impl VerifiedWriter {
+    fn new(root: &std::path::Path, expected_size: u64) -> Result<Self> {
+        ensure!(
+            expected_size > 0 && expected_size <= MAX_INSTALLER,
+            "Invalid application update package size"
+        );
+        let temp = tempfile::NamedTempFile::new_in(root)
+            .map_err(|_| anyhow::anyhow!("Could not create private application update file"))?;
+        crate::store::check_private_file(temp.path())
+            .context("Application update temporary file is not private")?;
+        // tempfile guarantees the path is removed while the same open file
+        // handle remains usable. A process crash cannot leave a named installer
+        // to be mistaken for a committed/verified download.
+        let file = tokio::fs::File::from_std(temp.into_file());
+        Ok(Self {
+            file,
+            expected_size,
+            written: 0,
+            hash: Sha256::new(),
+        })
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        let next = self
+            .written
+            .checked_add(bytes.len() as u64)
+            .context("Application update package length overflow")?;
+        ensure!(
+            next <= self.expected_size,
+            "Official application package exceeds expected size"
+        );
+        self.file
+            .write_all(bytes)
+            .await
+            .map_err(|_| anyhow::anyhow!("Could not write private application update file"))?;
+        self.hash.update(bytes);
+        self.written = next;
+        Ok(())
+    }
+
+    async fn finish(mut self, hash: &str) -> Result<tokio::fs::File> {
+        ensure!(
+            self.written == self.expected_size,
+            "Official application update package size mismatch"
+        );
+        let actual = format!("{:x}", self.hash.finalize());
+        ensure!(
+            valid_hash(hash) && actual == hash,
+            "Official application update package SHA-256 mismatch"
+        );
+        self.file.flush().await?;
+        self.file.sync_all().await?;
+        self.file.seek(SeekFrom::Start(0)).await?;
+        Ok(self.file)
+    }
+}
+
+async fn download_verified(
+    root: &std::path::Path,
+    asset: UpdateAsset,
+    permit: OwnedSemaphorePermit,
+) -> Result<VerifiedDownload> {
+    let url = Url::parse(&asset.url)?;
+    ensure!(allowed_url(&url), "Unsafe official application package URL");
+    let client = Client::builder()
+        .user_agent(concat!("frp-pilot/", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(210))
+        .redirect(redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || !allowed_url(attempt.url()) {
+                attempt.error("Unsafe application release redirect")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .map_err(|_| {
+            anyhow::anyhow!("Could not initialize verified application updater HTTPS client")
+        })?;
+
+    // Retry only a transient connection/gateway failure before writing any
+    // bytes; a partial or integrity-invalid response is discarded for retry
+    // by the user rather than resumed or silently accepted.
+    let mut response = None;
+    for attempt in 0..3 {
+        match client.get(url.clone()).send().await {
+            Ok(res) => {
+                ensure!(
+                    allowed_url(res.url()),
+                    "Unsafe application package response location"
+                );
+                let status = res.status().as_u16();
+                if attempt < 2
+                    && matches!(status, 408 | 500 | 502 | 503 | 504)
+                    && !res.headers().contains_key(reqwest::header::RETRY_AFTER)
+                {
+                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                    continue;
+                }
+                ensure!(
+                    res.status().is_success(),
+                    "Official application package download returned HTTP {status}"
+                );
+                response = Some(res);
+                break;
+            }
+            Err(error) if attempt < 2 && transient(&error) => {
+                tokio::time::sleep(Duration::from_secs(1 << attempt)).await
+            }
+            Err(error) => bail!("{}", network_failure(&error)),
+        }
+    }
+    let mut response =
+        response.context("Official application package download did not return an asset")?;
+    ensure!(
+        response.content_length().is_none_or(|n| n == asset.size),
+        "Official application package content length mismatch"
+    );
+
+    let mut writer = VerifiedWriter::new(root, asset.size)?;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", network_failure(&e)))?
+    {
+        writer.write(&chunk).await?;
+    }
+    let file = writer.finish(&asset.sha256).await?;
+    Ok(VerifiedDownload {
+        name: asset.name,
+        size: asset.size,
+        sha256: asset.sha256,
+        file,
+        _permit: permit,
+    })
+}
+
+#[cfg(test)]
+mod verified_download_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    fn manager() -> (tempfile::TempDir, UpdateDownloads) {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = UpdateDownloads::new(temp.path().join("updates")).unwrap();
+        (temp, manager)
+    }
+
+    async fn fixture(manager: &UpdateDownloads, bytes: &[u8]) -> VerifiedDownload {
+        let permit = manager.active.clone().try_acquire_owned().unwrap();
+        let mut writer = VerifiedWriter::new(&manager.root, bytes.len() as u64).unwrap();
+        for chunk in bytes.chunks(3) {
+            writer.write(chunk).await.unwrap();
+        }
+        let checksum = sha256(bytes);
+        let file = writer.finish(&checksum).await.unwrap();
+        VerifiedDownload {
+            name: "FRP-Pilot-test-fixture.exe".into(),
+            size: bytes.len() as u64,
+            sha256: checksum,
+            file,
+            _permit: permit,
+        }
+    }
+
+    #[tokio::test]
+    async fn verifies_actual_package_bytes_and_discards_invalid_size_hash() {
+        let (_temp, manager) = manager();
+        let bytes = b"synthetic verified package bytes; not an executable";
+        let mut download = fixture(&manager, bytes).await;
+        let mut observed = Vec::new();
+        download.read_to_end(&mut observed).await.unwrap();
+        assert_eq!(observed, bytes);
+        assert!(manager.active.clone().try_acquire_owned().is_err());
+        drop(download);
+        assert!(manager.active.clone().try_acquire_owned().is_ok());
+
+        let mut wrong_hash = VerifiedWriter::new(&manager.root, 3).unwrap();
+        wrong_hash.write(b"abc").await.unwrap();
+        assert!(wrong_hash.finish(&sha256(b"xyz")).await.is_err());
+        let mut truncated = VerifiedWriter::new(&manager.root, 3).unwrap();
+        truncated.write(b"ab").await.unwrap();
+        assert!(truncated.finish(&sha256(b"abc")).await.is_err());
+        let mut oversized = VerifiedWriter::new(&manager.root, 3).unwrap();
+        assert!(oversized.write(b"abcd").await.is_err());
+        drop(oversized);
+        assert_eq!(std::fs::read_dir(&manager.root).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn ticket_is_session_bound_one_use_and_holds_transfer_permit() {
+        let (_temp, manager) = manager();
+        let data = b"same session only";
+        let download = fixture(&manager, data).await;
+        let ticket = manager
+            .issue(
+                UpdateMode::Desktop,
+                "9.9.9".into(),
+                session_digest("session-a").unwrap(),
+                download,
+            )
+            .await;
+        assert_eq!(ticket.ticket.len(), 43);
+        assert!(!ticket.ticket.contains("session-a"));
+        assert!(!format!("{ticket:?}").contains(&ticket.ticket));
+        // Same session repeating preparation receives the same ready ticket.
+        let existing = manager
+            .prepare(UpdateMode::Desktop, "9.9.9", "session-a")
+            .await
+            .unwrap();
+        assert_eq!(existing.ticket, ticket.ticket);
+        assert!(
+            manager
+                .prepare(UpdateMode::Desktop, "9.9.9", "session-b")
+                .await
+                .is_err()
+        );
+        assert!(manager.take(&ticket.ticket, "session-b").await.is_err());
+        assert!(manager.take("bad-ticket", "session-a").await.is_err());
+        let mut download = manager.take(&ticket.ticket, "session-a").await.unwrap();
+        assert!(manager.take(&ticket.ticket, "session-a").await.is_err());
+        assert!(manager.active.clone().try_acquire_owned().is_err());
+        let mut received = Vec::new();
+        download.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, data);
+        drop(download);
+        assert!(manager.active.clone().try_acquire_owned().is_ok());
+    }
+
+    #[tokio::test]
+    async fn expired_ticket_releases_private_package() {
+        let (_temp, manager) = manager();
+        let download = fixture(&manager, b"expires").await;
+        let ticket = manager
+            .issue(
+                UpdateMode::Desktop,
+                "9.9.9".into(),
+                session_digest("same").unwrap(),
+                download,
+            )
+            .await;
+        manager.pending.lock().await.as_mut().unwrap().expires =
+            Instant::now() - Duration::from_millis(1);
+        assert!(manager.take(&ticket.ticket, "same").await.is_err());
+        assert!(manager.pending.lock().await.is_none());
+        assert!(manager.active.clone().try_acquire_owned().is_ok());
+        assert_eq!(std::fs::read_dir(&manager.root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn requires_exact_matching_official_asset_and_published_manifest() {
+        let mode = UpdateMode::Desktop;
+        let name = expected_asset(mode, std::env::consts::OS, std::env::consts::ARCH)
+            .unwrap()
+            .unwrap();
+        let asset = UpdateAsset {
+            name: name.clone(),
+            url: format!("{REPO}/releases/download/v1.2.3/{name}"),
+            size: 99,
+            sha256: sha256(b"fixture"),
+            checksums_url: Some(format!("{REPO}/releases/download/v1.2.3/SHA256SUMS")),
+        };
+        assert!(validate_download_asset(mode, "1.2.3", &asset).is_ok());
+        let mut wrong = asset.clone();
+        wrong.checksums_url = None;
+        assert!(validate_download_asset(mode, "1.2.3", &wrong).is_err());
+        let mut wrong = asset.clone();
+        wrong.url = "https://evil.test/file".into();
+        assert!(validate_download_asset(mode, "1.2.3", &wrong).is_err());
+        let mut wrong = asset;
+        wrong.name = "../file".into();
+        assert!(validate_download_asset(mode, "1.2.3", &wrong).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires actual official public GitHub release check"]
+    async fn actual_no_release_rejects_verified_download() {
+        let (_temp, manager) = manager();
+        let result = check(UpdateMode::Desktop).await.unwrap();
+        if result.status != "no_release" {
+            eprintln!("Official release now exists; no-release behavior no longer applicable");
+            return;
+        }
+        let error = manager
+            .prepare(UpdateMode::Desktop, "999.0.0", "session-a")
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("No matching newer verified official")
+        );
+        assert!(manager.pending.lock().await.is_none());
+        assert!(manager.active.clone().try_acquire_owned().is_ok());
     }
 }

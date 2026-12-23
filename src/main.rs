@@ -13,7 +13,7 @@ use auth::Auth;
 use axum::{
     Json, Router,
     extract::{Path as ApiPath, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
 };
@@ -67,8 +67,11 @@ struct App {
     versions: VersionManager,
     root: PathBuf,
     update_mode: app_updates::UpdateMode,
+    updates: app_updates::UpdateDownloads,
     shutdown: watch::Sender<bool>,
-    mutation: Arc<Mutex<()>>,
+    mutation: Arc<RwLock<()>>,
+    profile_ops: Arc<Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>>,
+    lifecycle_slots: Arc<tokio::sync::Semaphore>,
     download: watch::Sender<DownloadState>,
     metrics: Arc<RwLock<Option<metrics::MetricsConfig>>>,
     metrics_cache: Arc<Mutex<Option<(Instant, Value)>>>,
@@ -145,9 +148,14 @@ struct Bootstrap {
 struct Install {
     version: String,
 }
-async fn health() -> Json<Value> {
+async fn health(State(a): State<App>) -> Json<Value> {
+    let mode = match a.update_mode {
+        app_updates::UpdateMode::Desktop => "desktop",
+        app_updates::UpdateMode::Web => "web",
+        app_updates::UpdateMode::Nas => "nas",
+    };
     Json(
-        json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"setup_required":false}),
+        json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"setup_required":false,"mode":mode}),
     )
 }
 async fn session(State(app): State<App>, h: HeaderMap) -> Json<auth::SessionView> {
@@ -204,15 +212,34 @@ async fn get_profile(
     guard(&a, &h, false)?;
     response(a.store.get(&id).await?)
 }
+/// Await a manager-owned transaction without tying its lifetime to the HTTP
+/// waiter. Once accepted, the structural mutation keeps its exclusive gate
+/// through the durable store write and post-commit runtime cleanup.
+async fn owned_task<T, F>(future: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = ApiResult<T>> + Send + 'static,
+{
+    tokio::spawn(future).await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Manager task failed".into(),
+        )
+    })?
+}
+
 async fn create_profile(
     State(a): State<App>,
     h: HeaderMap,
     Json(i): Json<ProfileInput>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
-    let _g = a.mutation.lock().await;
-    ensure_running(&a)?;
-    response(a.store.create(i).await?)
+    owned_task(async move {
+        let _g = a.mutation.write().await;
+        ensure_running(&a)?;
+        response(a.store.create(i).await?)
+    })
+    .await
 }
 async fn update_profile(
     State(a): State<App>,
@@ -221,27 +248,34 @@ async fn update_profile(
     Json(i): Json<ProfileInput>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
-    let _g = a.mutation.lock().await;
-    ensure_running(&a)?;
-    i.validate()?;
-    let _ = a.store.get(&id).await?;
-    // Never change the on-disk config beneath an active instance. Disable may
-    // stop it explicitly; other edits require a deliberate stop before saving.
-    let live = a.supervisor.statuses().await.iter().any(|s| {
-        s.profile_id == id
-            && (s.pid.is_some() || matches!(s.state.as_str(), "running" | "starting" | "stopping"))
-    });
-    if live {
-        if !i.enabled {
-            a.supervisor.stop(&id).await?;
-        } else {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                "Stop the active profile before changing its configuration".into(),
-            ));
+    owned_task(async move {
+        let _g = a.mutation.write().await;
+        ensure_running(&a)?;
+        i.validate()?;
+        let _ = a.store.get(&id).await?;
+        // Never change the on-disk config beneath an active instance. Disable may
+        // stop it explicitly; other edits require a deliberate stop before saving.
+        let live = a.supervisor.statuses().await.iter().any(|s| {
+            s.profile_id == id
+                && (s.pid.is_some()
+                    || matches!(
+                        s.state.as_str(),
+                        "running" | "starting" | "stopping" | "restarting"
+                    ))
+        });
+        if live {
+            if !i.enabled {
+                a.supervisor.stop(&id).await?;
+            } else {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "Stop the active profile before changing its configuration".into(),
+                ));
+            }
         }
-    }
-    response(a.store.update(&id, i).await?)
+        response(a.store.update(&id, i).await?)
+    })
+    .await
 }
 async fn delete_profile(
     State(a): State<App>,
@@ -249,19 +283,22 @@ async fn delete_profile(
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
-    let _g = a.mutation.lock().await;
-    ensure_running(&a)?;
-    let _ = a.store.get(&id).await?;
-    a.supervisor.stop(&id).await?;
-    a.store.delete(&id).await?;
-    a.supervisor.forget(&id).await?;
-    let warning = a
-        .telemetry
-        .bind(&id, None)
-        .await
-        .err()
-        .map(|_| "Profile deleted; remove stale telemetry binding in settings");
-    response(json!({"ok":true,"warning":warning}))
+    owned_task(async move {
+        let _g = a.mutation.write().await;
+        ensure_running(&a)?;
+        let _ = a.store.get(&id).await?;
+        a.supervisor.stop(&id).await?;
+        a.store.delete(&id).await?;
+        a.supervisor.forget(&id).await?;
+        let warning = a
+            .telemetry
+            .bind(&id, None)
+            .await
+            .err()
+            .map(|_| "Profile deleted; remove stale telemetry binding in settings");
+        response(json!({"ok":true,"warning":warning}))
+    })
+    .await
 }
 async fn clone_profile(
     State(a): State<App>,
@@ -269,9 +306,12 @@ async fn clone_profile(
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
-    let _g = a.mutation.lock().await;
-    ensure_running(&a)?;
-    response(a.store.clone_profile(&id).await?)
+    owned_task(async move {
+        let _g = a.mutation.write().await;
+        ensure_running(&a)?;
+        response(a.store.clone_profile(&id).await?)
+    })
+    .await
 }
 async fn pinned_profile(a: &App, id: &str) -> Result<Profile> {
     let p = a.store.get(id).await?;
@@ -300,40 +340,225 @@ async fn pinned_profile(a: &App, id: &str) -> Result<Profile> {
         )
         .await
 }
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProfileAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchRequest {
+    action: ProfileAction,
+    ids: Vec<String>,
+}
+async fn profile_operation_lock(a: &App, id: &str) -> Arc<Mutex<()>> {
+    let mut locks = a.profile_ops.lock().await;
+    locks.retain(|_, v| v.strong_count() > 0);
+    if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(id.into(), Arc::downgrade(&lock));
+    lock
+}
+async fn run_profile_action(a: App, id: String, action: ProfileAction) -> Result<RuntimeStatus> {
+    let _slot = a
+        .lifecycle_slots
+        .try_acquire()
+        .map_err(|_| anyhow!("Lifecycle manager busy; retry this profile"))?;
+    let _gate = tokio::select! {biased;_=cancelled(&a.shutdown)=>bail!("Service is shutting down"),g=a.mutation.read()=>g};
+    ensure_running(&a)?;
+    let _ = a.store.get(&id).await?;
+    let lock = profile_operation_lock(&a, &id).await;
+    let _profile = tokio::select! {biased;_=cancelled(&a.shutdown)=>bail!("Service is shutting down"),g=lock.lock()=>g};
+    ensure_running(&a)?;
+    match action {
+        ProfileAction::Stop => a.supervisor.stop(&id).await,
+        ProfileAction::Start | ProfileAction::Restart => {
+            // Must not cancel pinned_profile mid durable store transaction:
+            // retain both gates until commit returns, then observe shutdown.
+            let p = pinned_profile(&a, &id).await?;
+            ensure_running(&a)?;
+            let exe = tokio::select! {biased;_=cancelled(&a.shutdown)=>bail!("Service is shutting down"),v=a.versions.executable(&p.version)=>v?};
+            ensure_running(&a)?;
+            tokio::select! {biased;_=cancelled(&a.shutdown)=>bail!("Service is shutting down"),result=async{
+                match action{
+                    ProfileAction::Start=>a.supervisor.start(&p,&exe).await,
+                    ProfileAction::Restart=>a.supervisor.restart(&p,&exe).await,
+                    ProfileAction::Stop=>unreachable!()
+                }
+            }=>result}
+        }
+    }
+}
+async fn single_profile_action(
+    a: App,
+    h: HeaderMap,
+    id: String,
+    action: ProfileAction,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, true)?;
+    let result = tokio::spawn(run_profile_action(a, id, action))
+        .await
+        .map_err(|_| anyhow!("Lifecycle task failed"))??;
+    response(result)
+}
 async fn start_profile(
     State(a): State<App>,
     h: HeaderMap,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<Value>> {
-    guard(&a, &h, true)?;
-    let _g = a.mutation.lock().await;
-    ensure_running(&a)?;
-    let p = pinned_profile(&a, &id).await?;
-    let exe = a.versions.executable(&p.version).await?;
-    response(a.supervisor.start(&p, &exe).await?)
+    single_profile_action(a, h, id, ProfileAction::Start).await
 }
 async fn stop_profile(
     State(a): State<App>,
     h: HeaderMap,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<Value>> {
-    guard(&a, &h, true)?;
-    let _g = a.mutation.lock().await;
-    ensure_running(&a)?;
-    let _ = a.store.get(&id).await?;
-    response(a.supervisor.stop(&id).await?)
+    single_profile_action(a, h, id, ProfileAction::Stop).await
 }
 async fn restart_profile(
     State(a): State<App>,
     h: HeaderMap,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<Value>> {
+    single_profile_action(a, h, id, ProfileAction::Restart).await
+}
+async fn batch_profiles(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(req): Json<BatchRequest>,
+) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
-    let _g = a.mutation.lock().await;
-    ensure_running(&a)?;
-    let p = pinned_profile(&a, &id).await?;
-    let exe = a.versions.executable(&p.version).await?;
-    response(a.supervisor.restart(&p, &exe).await?)
+    if req.ids.is_empty() || req.ids.len() > 32 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Batch requires 1–32 profile IDs".into(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for id in &req.ids {
+        store::validate_id(id)?;
+        if !seen.insert(id) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "Duplicate profile ID in batch".into(),
+            ));
+        }
+    }
+    let mut jobs = Vec::with_capacity(req.ids.len());
+    // Each owned task executes independently, with at most 32 per request.
+    // Dropped HTTP waiters do not abort commands already handed to the manager.
+    for id in req.ids {
+        jobs.push((
+            id.clone(),
+            tokio::spawn(run_profile_action(a.clone(), id, req.action)),
+        ));
+    }
+    let mut results = Vec::with_capacity(jobs.len());
+    for (id, job) in jobs {
+        results.push(match job.await {
+            Ok(Ok(status)) => json!({"id":id,"ok":true,"status":status}),
+            Ok(Err(e)) => json!({"id":id,"ok":false,"error":e.to_string()}),
+            Err(_) => json!({"id":id,"ok":false,"error":"Lifecycle task failed"}),
+        });
+    }
+    response(json!({"action":req.action,"results":results}))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProxyBatchRequest {
+    names: Vec<String>,
+    enabled: bool,
+    restart: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeRequest {
+    #[serde(default)]
+    proxy_name: Option<String>,
+}
+async fn list_proxies(
+    State(a): State<App>,
+    h: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, false)?;
+    let p = a.store.get(&id).await?;
+    response(json!({"proxies":config::proxy_summaries(&p.config_toml)?}))
+}
+async fn probe_profile(
+    State(a): State<App>,
+    h: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+    Json(req): Json<ProbeRequest>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, true)?;
+    static PROBE_SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let _slot = PROBE_SLOTS
+        .get_or_init(|| tokio::sync::Semaphore::new(4))
+        .try_acquire()
+        .map_err(|_| {
+            ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many simultaneous reachability checks".into(),
+            )
+        })?;
+    let p = a.store.get(&id).await?;
+    let (host, port) = match config::probe_target(&p.config_toml, req.proxy_name.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return response(json!({"ok":false,"latency_ms":null,"error":e.to_string()})),
+    };
+    let time = Instant::now();
+    let result = tokio::select! {biased;_=cancelled(&a.shutdown)=>return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"Service is shutting down".into())),v=tokio::time::timeout(Duration::from_secs(4),tokio::net::TcpStream::connect((host.as_str(),port)))=>v};
+    response(match result {
+        Ok(Ok(stream)) => {
+            drop(stream);
+            json!({"ok":true,"latency_ms":time.elapsed().as_millis() as u64,"error":null})
+        }
+        Ok(Err(_)) => json!({"ok":false,"latency_ms":null,"error":"TCP handshake failed"}),
+        Err(_) => json!({"ok":false,"latency_ms":null,"error":"TCP handshake timed out"}),
+    })
+}
+async fn batch_proxy_selection(
+    State(a): State<App>,
+    h: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+    Json(req): Json<ProxyBatchRequest>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, true)?;
+    owned_task(async move{
+        let _gate=a.mutation.write().await;
+        ensure_running(&a)?;
+        let mut p=a.store.get(&id).await?;
+        let next=config::select_proxies(&p.config_toml,&req.names,req.enabled)?;
+        let active=a.supervisor.statuses().await.iter().any(|s|s.profile_id==id&&(s.pid.is_some()||matches!(s.state.as_str(),"running"|"starting"|"stopping"|"restarting")));
+        if active&&!req.restart{return Err(ApiError(StatusCode::CONFLICT,"Stop this profile or explicitly confirm restart to apply proxy selection".into()));}
+        let executable=if active{
+            let exe=a.versions.executable(&p.version).await?;
+            a.supervisor.verify_config(&next,&exe).await?;
+            a.supervisor.stop(&id).await?;
+            Some(exe)
+        }else{None};
+        p.config_toml=next;
+        p=match a.store.update(&id,ProfileInput{name:p.name,enabled:p.enabled,auto_start:p.auto_start,version:p.version,config_toml:p.config_toml}).await{
+            Ok(p)=>p,
+            Err(e) if active=>return response(json!({"ok":false,"saved":false,"restarted":false,"error":format!("Profile stopped; durable save failed. Previous configuration retained; start it manually: {e}")})),
+            Err(e)=>return Err(e.into()),
+        };
+        let proxies=config::proxy_summaries(&p.config_toml)?;
+        if let Some(exe)=executable{
+            if *a.shutdown.borrow(){return response(json!({"ok":false,"saved":true,"restarted":false,"error":"Service is shutting down; configuration saved","proxies":proxies}));}
+            return response(match a.supervisor.start(&p,&exe).await{
+                Ok(status)=>json!({"ok":true,"saved":true,"restarted":true,"status":status,"proxies":proxies}),
+                Err(e)=>json!({"ok":false,"saved":true,"restarted":false,"error":e.to_string(),"proxies":proxies})
+            });
+        }
+        response(json!({"ok":true,"saved":true,"restarted":false,"proxies":proxies}))
+    }).await
 }
 async fn client_status(
     State(a): State<App>,
@@ -487,21 +712,24 @@ async fn remove_version(
     ApiPath(version): ApiPath<String>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
-    let _g = a.mutation.lock().await;
-    ensure_running(&a)?;
-    if a.store
-        .list_summaries()
-        .await
-        .iter()
-        .any(|p| p.version == version || p.version == "latest")
-    {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "Version referenced by a profile; select another version first".into(),
-        ));
-    }
-    a.versions.remove(&version).await?;
-    response(json!({"ok":true}))
+    owned_task(async move {
+        let _g = a.mutation.write().await;
+        ensure_running(&a)?;
+        if a.store
+            .list_summaries()
+            .await
+            .iter()
+            .any(|p| p.version == version || p.version == "latest")
+        {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "Version referenced by a profile; select another version first".into(),
+            ));
+        }
+        a.versions.remove(&version).await?;
+        response(json!({"ok":true}))
+    })
+    .await
 }
 async fn metrics_settings(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
     guard(&a, &h, false)?;
@@ -513,18 +741,21 @@ async fn set_metrics(
     Json(m): Json<Option<metrics::MetricsConfig>>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
-    let _g = a.mutation.lock().await;
-    ensure_running(&a)?;
-    if let Some(m) = &m {
-        m.validate()?;
-    }
-    write_private_atomic(
-        &a.root.join("metrics.json"),
-        &serde_json::to_vec(&m).map_err(anyhow::Error::from)?,
-    )?;
-    *a.metrics.write().await = m;
-    *a.metrics_cache.lock().await = None;
-    response(json!({"ok":true}))
+    owned_task(async move {
+        let _g = a.mutation.write().await;
+        ensure_running(&a)?;
+        if let Some(m) = &m {
+            m.validate()?;
+        }
+        write_private_atomic(
+            &a.root.join("metrics.json"),
+            &serde_json::to_vec(&m).map_err(anyhow::Error::from)?,
+        )?;
+        *a.metrics.write().await = m;
+        *a.metrics_cache.lock().await = None;
+        response(json!({"ok":true}))
+    })
+    .await
 }
 async fn sample_metrics(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
     guard(&a, &h, false)?;
@@ -571,9 +802,12 @@ async fn import_profiles(
     Json(req): Json<backup::ImportRequest>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
-    let _g = a.mutation.lock().await;
-    ensure_running(&a)?;
-    response(backup::import(&a.store, req).await?)
+    owned_task(async move {
+        let _g = a.mutation.write().await;
+        ensure_running(&a)?;
+        response(backup::import(&a.store, req).await?)
+    })
+    .await
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -590,9 +824,12 @@ async fn add_telemetry_source(
     Json(i): Json<telemetry::SourceInput>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
-    let _g = a.mutation.lock().await;
-    ensure_running(&a)?;
-    response(a.telemetry.create_source(i).await?)
+    owned_task(async move {
+        let _g = a.mutation.write().await;
+        ensure_running(&a)?;
+        response(a.telemetry.create_source(i).await?)
+    })
+    .await
 }
 async fn update_telemetry_source(
     State(a): State<App>,
@@ -601,9 +838,12 @@ async fn update_telemetry_source(
     Json(i): Json<telemetry::SourceInput>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
-    let _g = a.mutation.lock().await;
-    ensure_running(&a)?;
-    response(a.telemetry.update_source(&id, i).await?)
+    owned_task(async move {
+        let _g = a.mutation.write().await;
+        ensure_running(&a)?;
+        response(a.telemetry.update_source(&id, i).await?)
+    })
+    .await
 }
 async fn remove_telemetry_source(
     State(a): State<App>,
@@ -611,10 +851,13 @@ async fn remove_telemetry_source(
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
-    let _g = a.mutation.lock().await;
-    ensure_running(&a)?;
-    a.telemetry.remove_source(&id).await?;
-    response(json!({"ok":true}))
+    owned_task(async move {
+        let _g = a.mutation.write().await;
+        ensure_running(&a)?;
+        a.telemetry.remove_source(&id).await?;
+        response(json!({"ok":true}))
+    })
+    .await
 }
 async fn bind_telemetry(
     State(a): State<App>,
@@ -623,19 +866,21 @@ async fn bind_telemetry(
     Json(i): Json<TelemetryBinding>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
-    let _g = a.mutation.lock().await;
-    ensure_running(&a)?;
-    if i.source_id.is_some() {
-        let _ = a.store.get(&id).await?;
-    }
-    a.telemetry.bind(&id, i.source_id.as_deref()).await?;
-    response(json!({"ok":true}))
+    owned_task(async move {
+        let _g = a.mutation.write().await;
+        ensure_running(&a)?;
+        if i.source_id.is_some() {
+            let _ = a.store.get(&id).await?;
+        }
+        a.telemetry.bind(&id, i.source_id.as_deref()).await?;
+        response(json!({"ok":true}))
+    })
+    .await
 }
 async fn telemetry_sample(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
     guard(&a, &h, false)?;
-    let profiles = a.store.list().await;
     response(
-        tokio::select! {s=a.telemetry.sample(&profiles,&a.supervisor)=>s,_=cancelled(&a.shutdown)=>return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"Service is shutting down".into()))},
+        tokio::select! {s=a.telemetry.sample_store(&a.store,&a.supervisor)=>s,_=cancelled(&a.shutdown)=>return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"Service is shutting down".into()))},
     )
 }
 async fn app_update(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
@@ -644,6 +889,88 @@ async fn app_update(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>
         tokio::select! {v=app_updates::check(a.update_mode)=>v?,_=cancelled(&a.shutdown)=>return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"Service is shutting down".into()))},
     )
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrepareAppUpdate {
+    version: String,
+}
+
+fn update_session_binding(a: &App, h: &HeaderMap) -> ApiResult<String> {
+    a.auth
+        .view(h)
+        .csrf_token
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "Authentication required".into()))
+}
+
+async fn prepare_app_update(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(input): Json<PrepareAppUpdate>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, true)?;
+    let binding = update_session_binding(&a, &h)?;
+    let ticket = tokio::select! {
+        v=a.updates.prepare(a.update_mode,&input.version,&binding)=>v?,
+        _=cancelled(&a.shutdown)=>return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"Service is shutting down".into()))
+    };
+    // The long-running preparation may have finished after logout or expiry.
+    // The session-bound ticket remains unusable and automatically expires.
+    guard(&a, &h, false)?;
+    response(ticket)
+}
+
+async fn download_app_update(
+    State(a): State<App>,
+    method: Method,
+    h: HeaderMap,
+    ApiPath(ticket): ApiPath<String>,
+) -> ApiResult<Response> {
+    guard(&a, &h, false)?;
+    // Axum's GET routing supports automatic HEAD handling. HEAD must never
+    // consume a one-use authenticated download ticket.
+    if method != Method::GET {
+        return Err(ApiError(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Application update downloads require GET".into(),
+        ));
+    }
+    let binding = update_session_binding(&a, &h)?;
+    let download = a.updates.take(&ticket, &binding).await?;
+    // Defense in depth: only canonical, fixed release asset names become an
+    // attachment filename. Never use a client-supplied path or filename.
+    if download.name.len() > 128
+        || download.name.is_empty()
+        || !download
+            .name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Invalid verified application attachment name".into(),
+        ));
+    }
+    // The AsyncRead implementation retains the verified unnamed file and its
+    // transfer permit until the response body completes or is dropped.
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{}\"", download.name),
+        )
+        .header(header::CONTENT_LENGTH, download.size.to_string())
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from_stream(
+            tokio_util::io::ReaderStream::new(download),
+        ))
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not stream verified application package".into(),
+            )
+        })
+}
+
 fn router(a: App) -> Router {
     let api = Router::new()
         .route("/health", get(health))
@@ -652,6 +979,7 @@ fn router(a: App) -> Router {
         .route("/logout", post(logout))
         .route("/password", post(password))
         .route("/profiles", get(list_profiles).post(create_profile))
+        .route("/profiles/batch", post(batch_profiles))
         .route(
             "/profiles/{id}",
             get(get_profile)
@@ -664,6 +992,9 @@ fn router(a: App) -> Router {
         .route("/profiles/{id}/restart", post(restart_profile))
         .route("/profiles/{id}/logs", get(logs))
         .route("/profiles/{id}/client-status", get(client_status))
+        .route("/profiles/{id}/proxies", get(list_proxies))
+        .route("/profiles/{id}/proxies/batch", post(batch_proxy_selection))
+        .route("/profiles/{id}/probe", post(probe_profile))
         .route("/runtime", get(runtime))
         .route("/backup", get(export_profiles))
         .route(
@@ -671,6 +1002,8 @@ fn router(a: App) -> Router {
             post(import_profiles).layer(axum::extract::DefaultBodyLimit::max(17 * 1024 * 1024)),
         )
         .route("/app-update", get(app_update))
+        .route("/app-update/prepare", post(prepare_app_update))
+        .route("/app-update/download/{ticket}", get(download_app_update))
         .route("/telemetry/settings", get(telemetry_settings))
         .route("/telemetry/sources", post(add_telemetry_source))
         .route(
@@ -714,32 +1047,55 @@ async fn startup(a: App, auto_download: bool) {
             tokio::select! {_=wait_for_download(&a.download)=>{},_=cancelled(&a.shutdown)=>return}
         }
     }
-    for p in a
-        .store
-        .list_summaries()
-        .await
-        .into_iter()
-        .filter(|p| p.enabled && p.auto_start)
-    {
-        let _g = a.mutation.lock().await;
-        if ensure_running(&a).is_err() {
-            return;
+    let profiles = a.store.list().await;
+    let mut tasks = std::collections::VecDeque::new();
+    for p in profiles.into_iter().filter(|p| p.enabled && p.auto_start) {
+        if *a.shutdown.borrow() {
+            break;
         }
-        if !a
-            .store
-            .get(&p.id)
-            .await
-            .is_ok_and(|p| p.enabled && p.auto_start)
-        {
-            continue;
-        }
-        if let Ok(p) = pinned_profile(&a, &p.id).await {
-            if let Ok(exe) = a.versions.executable(&p.version).await {
-                if let Err(e) = a.supervisor.start(&p, &exe).await {
-                    tracing::warn!(profile=%p.id,error=%e,"automatic connection failed")
-                }
+        // Avoid a startup stampede; at most eight independent startups at once.
+        if tasks.len() >= 8 {
+            if let Some(task) = tasks.pop_front() {
+                let _: std::result::Result<(), _> = task.await;
             }
         }
+        let app = a.clone();
+        tasks.push_back(tokio::spawn(async move {
+            // Re-check saved auto-start intent under structural exclusion before
+            // taking ownership; ordinary user commands share the per-profile lock.
+            let Ok(_slot) = app.lifecycle_slots.acquire().await else {
+                return;
+            };
+            let _gate = app.mutation.read().await;
+            if ensure_running(&app).is_err() {
+                return;
+            }
+            let lock = profile_operation_lock(&app, &p.id).await;
+            let _profile = lock.lock().await;
+            // A manual start/stop/restart that won this profile's startup race
+            // takes precedence over the boot-time auto-start intent.
+            if app.supervisor.statuses().await.iter().any(|s|s.profile_id==p.id){return;}
+            if !app
+                .store
+                .get(&p.id)
+                .await
+                .is_ok_and(|p| p.enabled && p.auto_start)
+            {
+                return;
+            }
+            if let Ok(p) = pinned_profile(&app, &p.id).await {
+                if ensure_running(&app).is_err(){return;}
+                if let Ok(exe) = app.versions.executable(&p.version).await {
+                    if ensure_running(&app).is_err(){return;}
+                    if let Err(e) = tokio::select!{biased;_=cancelled(&app.shutdown)=>return,v=app.supervisor.start(&p,&exe)=>v} {
+                        tracing::warn!(profile=%p.id,error=%e,"automatic connection failed");
+                    }
+                }
+            }
+        }));
+    }
+    while let Some(task) = tasks.pop_front() {
+        let _ = task.await;
     }
 }
 fn data_path(p: Option<PathBuf>) -> Result<PathBuf> {
@@ -871,6 +1227,7 @@ async fn main() -> Result<()> {
         supervisor: Supervisor::new(root.join("runtime")),
         telemetry: telemetry::TelemetryManager::new(root.join("telemetry.json"))?,
         versions: VersionManager::new(root.join("versions"))?,
+        updates: app_updates::UpdateDownloads::new(root.join("updates"))?,
         root: root.clone(),
         update_mode: if args.desktop {
             app_updates::UpdateMode::Desktop
@@ -879,7 +1236,9 @@ async fn main() -> Result<()> {
         } else {
             app_updates::UpdateMode::Web
         },
-        mutation: Arc::new(Mutex::new(())),
+        mutation: Arc::new(RwLock::new(())),
+        profile_ops: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        lifecycle_slots: Arc::new(tokio::sync::Semaphore::new(32)),
         download: watch::channel(DownloadState {
             state: "idle".into(),
             message: None,
@@ -945,6 +1304,7 @@ async fn main() -> Result<()> {
     }
     background.abort();
     let _ = background.await;
+    a.updates.discard_pending().await;
     // The detached installer observes shutdown even if its HTTP waiter vanished.
     if tokio::time::timeout(Duration::from_secs(5), wait_for_download(&a.download))
         .await
@@ -952,14 +1312,67 @@ async fn main() -> Result<()> {
     {
         tracing::warn!("Download finalization deadline exceeded; continuing process cleanup");
     }
-    let _g = tokio::time::timeout(Duration::from_secs(8), a.mutation.lock())
-        .await
-        .context("mutation drain deadline exceeded")?;
-    tokio::time::timeout(Duration::from_secs(30), a.supervisor.stop_all())
-        .await
-        .context("process cleanup deadline exceeded")??;
-    drop(lock);
-    server_result
+    let mutation = tokio::time::timeout(Duration::from_secs(25), a.mutation.write()).await;
+    // Even if a slow durable write exceeds its budget, make a best effort to
+    // stop owned processes. Keep the instance handle until OS process exit on
+    // an uncertain shutdown: an outstanding blocking store write may still be
+    // finishing while Tokio tears down, and a replacement must not race it.
+    let cleanup = tokio::time::timeout(Duration::from_secs(30), a.supervisor.stop_all()).await;
+    match (mutation, cleanup) {
+        (Ok(_guard), Ok(Ok(()))) => {
+            drop(lock);
+            server_result
+        }
+        (Err(_), _) => {
+            std::mem::forget(lock);
+            bail!("mutation drain deadline exceeded; process cleanup attempted")
+        }
+        (Ok(_), Ok(Err(e))) => {
+            std::mem::forget(lock);
+            Err(e)
+        }
+        (Ok(_), Err(_)) => {
+            std::mem::forget(lock);
+            bail!("process cleanup deadline exceeded")
+        }
+    }
+}
+
+#[cfg(test)]
+mod structural_lifecycle_tests {
+    use super::*;
+    #[tokio::test]
+    async fn dropped_structural_waiter_retains_exclusive_gate_until_durable_commit() {
+        let gate = Arc::new(RwLock::new(()));
+        let g = gate.clone();
+        let (started, seen) = tokio::sync::oneshot::channel();
+        let (finish, release) = std::sync::mpsc::channel();
+        let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let c = committed.clone();
+        let waiter = tokio::spawn(owned_task(async move {
+            let _guard = g.write().await;
+            tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                release.recv().unwrap();
+                c.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+            Ok(())
+        }));
+        seen.await.unwrap();
+        waiter.abort();
+        let _ = waiter.await;
+        assert!(
+            gate.try_read().is_err(),
+            "HTTP disconnect released structural gate during commit"
+        );
+        finish.send(()).unwrap();
+        let _read = tokio::time::timeout(Duration::from_secs(2), gate.read())
+            .await
+            .unwrap();
+        assert!(committed.load(std::sync::atomic::Ordering::SeqCst));
+    }
 }
 
 #[cfg(test)]
@@ -1035,5 +1448,209 @@ mod download_tests {
                 .contains("shutdown")
         );
         assert!(launch_download(&state, &shutdown, async { Ok(installed()) }).is_none());
+    }
+}
+
+#[cfg(test)]
+mod app_update_route_tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    const HOST: &str = "127.0.0.1:8877";
+    const PASSWORD: &str = "fixture-test-password-only";
+    fn request(
+        method: Method,
+        path: &str,
+        cookie: Option<&str>,
+        csrf: Option<&str>,
+        json: Option<Value>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, format!("http://{HOST}"));
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, cookie);
+        }
+        if let Some(csrf) = csrf {
+            builder = builder.header("x-csrf-token", csrf);
+        }
+        let body = if let Some(value) = json {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        } else {
+            Body::empty()
+        };
+        builder.body(body).unwrap()
+    }
+    async fn session(router: &Router) -> (String, String) {
+        let response = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/v1/login",
+                None,
+                None,
+                Some(json!({"password":PASSWORD})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        let csrf = value["csrf_token"].as_str().unwrap().to_owned();
+        (cookie, csrf)
+    }
+
+    #[tokio::test]
+    async fn actual_router_verified_attachment_auth_session_and_head_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("private");
+        private_dir(&root).unwrap();
+        let app = App {
+            auth: Auth::open(&root, Some(PASSWORD.into()), None, "/".into(), false).unwrap(),
+            store: Store::open(root.join("profiles")).unwrap(),
+            supervisor: Supervisor::new(root.join("runtime")),
+            telemetry: telemetry::TelemetryManager::new(root.join("telemetry.json")).unwrap(),
+            versions: VersionManager::new(root.join("versions")).unwrap(),
+            updates: app_updates::UpdateDownloads::new(root.join("updates")).unwrap(),
+            root,
+            update_mode: app_updates::UpdateMode::Desktop,
+            shutdown: watch::channel(false).0,
+            mutation: Arc::new(RwLock::new(())),
+            profile_ops: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            lifecycle_slots: Arc::new(tokio::sync::Semaphore::new(32)),
+            download: watch::channel(DownloadState {
+                state: "idle".into(),
+                message: None,
+            })
+            .0,
+            metrics: Arc::new(RwLock::new(None)),
+            metrics_cache: Arc::new(Mutex::new(None)),
+        };
+        let router = router(app.clone());
+        let prep = "/api/v1/app-update/prepare";
+        let unauthorized = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                prep,
+                None,
+                None,
+                Some(json!({"version":"999.0.0"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let (cookie_a, csrf_a) = session(&router).await;
+        let (cookie_b, _csrf_b) = session(&router).await;
+        let forbidden = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                prep,
+                Some(&cookie_a),
+                None,
+                Some(json!({"version":"999.0.0"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        let invalid = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                prep,
+                Some(&cookie_a),
+                Some(&csrf_a),
+                Some(json!({"version":"invalid"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        // Synthetic data enters only via the cfg(test) package issuer, then is
+        // delivered through the actual production authenticated attachment route.
+        let bytes = b"FrpPilot test package bytes; not an executable";
+        let ticket = app
+            .updates
+            .issue_test_package(&csrf_a, bytes)
+            .await
+            .unwrap();
+        let url = format!("/api/v1/app-update/download/{}", ticket.ticket);
+        let anonymous = router
+            .clone()
+            .oneshot(request(Method::GET, &url, None, None, None))
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let head = router
+            .clone()
+            .oneshot(request(Method::HEAD, &url, Some(&cookie_a), None, None))
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let wrong = router
+            .clone()
+            .oneshot(request(Method::GET, &url, Some(&cookie_b), None, None))
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+        let response = router
+            .clone()
+            .oneshot(request(Method::GET, &url, Some(&cookie_a), None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            bytes.len().to_string()
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            format!("attachment; filename=\"{}\"", ticket.name)
+        );
+        let delivered = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(delivered.as_ref(), bytes);
+        let replay = router
+            .clone()
+            .oneshot(request(Method::GET, &url, Some(&cookie_a), None, None))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+        let unused = app
+            .updates
+            .issue_test_package(&csrf_a, b"unused")
+            .await
+            .unwrap();
+        app.updates.discard_pending().await;
+        let invalidated = router
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/api/v1/app-update/download/{}", unused.ticket),
+                Some(&cookie_a),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalidated.status(), StatusCode::BAD_REQUEST);
     }
 }

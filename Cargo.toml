@@ -8,6 +8,7 @@ description = "Native FRP control plane for Windows, Linux and NAS"
 anyhow = "1"
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
 tower-http = { version = "0.6", features = ["fs", "trace", "limit", "set-header"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

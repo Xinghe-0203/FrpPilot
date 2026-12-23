@@ -10,8 +10,17 @@ export type Profile = {
   auto_start: boolean;
   version: string;
   config_toml?: string;
+  server_addr?: string | null;
+  server_port?: number;
+  protocol?: string;
+  auth_method?: string;
+  proxy_count?: number;
+  proxy_types?: string[];
 };
-export type Input = Omit<Profile, "id" | "config_toml"> & {
+export type Input = Pick<
+  Profile,
+  "name" | "enabled" | "auto_start" | "version"
+> & {
   config_toml: string;
 };
 export type Runtime = {
@@ -28,6 +37,9 @@ export type Runtime = {
   connect_attempts?: number;
   login_fail_exit?: boolean;
   admin_ready?: boolean;
+  crash_restarts?: number;
+  last_crash_at?: number | null;
+  next_retry_at?: number | null;
 };
 export type Version = {
   version: string;
@@ -57,6 +69,7 @@ export type Health = {
   platform: string;
   arch: string;
   setup_required: boolean;
+  mode?: string;
 };
 export type MetricSettings = {
   server_url: string;
@@ -76,6 +89,9 @@ export class ApiError extends Error {
     super(message);
   }
 }
+export function apiUrl(path: string): URL {
+  return new URL("api/v1/" + path.replace(/^\//, ""), document.baseURI);
+}
 export async function api<T>(
   path: string,
   method = "GET",
@@ -86,16 +102,13 @@ export async function api<T>(
   if (data !== undefined) headers["Content-Type"] = "application/json";
   if (method !== "GET" && method !== "HEAD" && token)
     headers["X-CSRF-Token"] = token;
-  const r = await fetch(
-    new URL("api/v1/" + path.replace(/^\//, ""), document.baseURI),
-    {
-      method,
-      credentials: "same-origin",
-      headers,
-      signal,
-      ...(data === undefined ? {} : { body: JSON.stringify(data) }),
-    },
-  );
+  const r = await fetch(apiUrl(path), {
+    method,
+    credentials: "same-origin",
+    headers,
+    signal,
+    ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+  });
   const body = r.status === 204 ? null : await r.json().catch(() => null);
   if (!r.ok) throw new ApiError(r.status, body?.error ?? "HTTP " + r.status);
   return body as T;
@@ -134,6 +147,7 @@ export type BackupImport = {
 export type AppUpdate = {
   current_version: string;
   latest_version: string | null;
+  compatible_version?: string | null;
   update_available: boolean;
   release_url: string | null;
   published_at: string | null;
@@ -205,4 +219,23 @@ export type TelemetrySnapshot = {
   proxies: TelemetryProxy[];
   counter_scope: string;
   warning: string;
+};
+
+export type BatchAction = "start" | "stop" | "restart";
+export type BatchItem =
+  | { id: string; ok: true; status: Runtime }
+  | { id: string; ok: false; error: string };
+export type BatchResponse = { action: BatchAction; results: BatchItem[] };
+export type BatchReport = {
+  response: BatchResponse;
+  requested: string[];
+  finishedAt: number;
+};
+
+export type PreparedUpdate = {
+  ticket: string;
+  name: string;
+  size: number;
+  sha256: string;
+  expires_in_seconds: number;
 };

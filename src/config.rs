@@ -135,6 +135,9 @@ pub fn validate(raw: &str) -> Result<toml::Value> {
         validate_port(p, "serverPort", false)?;
     }
     for (key, value) in root {
+        if key.eq_ignore_ascii_case("start") && key != "start" {
+            bail!("start must use canonical spelling");
+        }
         if key.eq_ignore_ascii_case("loginFailExit")
             && (key != "loginFailExit" || value.as_bool().is_none())
         {
@@ -165,7 +168,10 @@ pub fn validate(raw: &str) -> Result<toml::Value> {
                     .get("name")
                     .and_then(toml::Value::as_str)
                     .ok_or_else(|| anyhow!("entry name required"))?;
-                if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control)
+                if name == NO_PROXY_SENTINEL
+                    || name.trim().is_empty()
+                    || name.len() > 128
+                    || name.chars().any(char::is_control)
                 {
                     bail!("invalid entry name");
                 }
@@ -196,7 +202,219 @@ pub fn validate(raw: &str) -> Result<toml::Value> {
             }
         }
     }
+    start_set(&v)?;
     Ok(v)
+}
+
+pub const NO_PROXY_SENTINEL: &str = "__frp_pilot_no_proxy__";
+#[derive(Serialize)]
+pub struct ProxySummary {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub enabled: bool,
+    pub local_ip: Option<String>,
+    pub local_port: Option<u16>,
+    pub remote_port: Option<u16>,
+}
+fn safe_host(value: &str) -> Option<String> {
+    if value
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+    {
+        return Some(value.trim_matches(['[', ']']).into());
+    }
+    if !value.is_empty()
+        && value.len() <= 253
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        Some(value.into())
+    } else {
+        None
+    }
+}
+fn start_set(v: &toml::Value) -> Result<Option<HashSet<String>>> {
+    match v.get("start") {
+        None => Ok(None),
+        Some(x) => {
+            let arr = x
+                .as_array()
+                .ok_or_else(|| anyhow!("start must be a string array"))?;
+            let mut set = HashSet::new();
+            for name in arr {
+                let n = name
+                    .as_str()
+                    .ok_or_else(|| anyhow!("start must contain only names"))?;
+                set.insert(n.to_owned());
+            }
+            Ok(if set.is_empty() { None } else { Some(set) })
+        }
+    }
+}
+fn proxy_enabled(p: &toml::Value, starts: &Option<HashSet<String>>) -> bool {
+    let name = p.get("name").and_then(toml::Value::as_str).unwrap_or("");
+    p.get("enabled")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true)
+        && starts.as_ref().is_none_or(|s| s.contains(name))
+}
+pub fn proxy_summaries(raw: &str) -> Result<Vec<ProxySummary>> {
+    let v = validate(raw)?;
+    let starts = start_set(&v)?;
+    Ok(v.get("proxies")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|p| ProxySummary {
+            name: p["name"].as_str().unwrap_or("").into(),
+            kind: p["type"].as_str().unwrap_or("").into(),
+            enabled: proxy_enabled(p, &starts),
+            local_ip: p
+                .get("localIP")
+                .and_then(toml::Value::as_str)
+                .and_then(safe_host),
+            local_port: p
+                .get("localPort")
+                .and_then(toml::Value::as_integer)
+                .map(|n| n as u16),
+            remote_port: p
+                .get("remotePort")
+                .and_then(toml::Value::as_integer)
+                .map(|n| n as u16),
+        })
+        .collect())
+}
+/// Use official root start selection (works across supported FRP releases).
+/// Preserve existing visitor selection and all unrelated TOML fields. A reserved
+/// nonmatching selection represents none because an empty FRP start means all.
+pub fn select_proxies(raw: &str, names: &[String], enabled: bool) -> Result<String> {
+    if names.is_empty() || names.len() > 512 {
+        bail!("select 1–512 configured proxies");
+    }
+    let mut requested = HashSet::new();
+    for name in names {
+        if !requested.insert(name.clone()) {
+            bail!("duplicate proxy name");
+        }
+    }
+    let mut v = validate(raw)?;
+    let prior = start_set(&v)?;
+    let root = v.as_table_mut().unwrap();
+    let mut selected = std::collections::BTreeSet::new();
+    // Preserve existing selection of visitors. A proxy and visitor sharing a
+    // name cannot be independently filtered by FRP's common start list.
+    let visitors: HashSet<String> = root
+        .get("visitors")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            p.get("name")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    if requested.iter().any(|n| visitors.contains(n)) {
+        bail!("proxy shares a name with a visitor; rename one before independent selection");
+    }
+    for name in &visitors {
+        if prior.as_ref().is_none_or(|s| s.contains(name)) {
+            selected.insert(name.clone());
+        }
+    }
+    let proxies = root
+        .get_mut("proxies")
+        .and_then(toml::Value::as_array_mut)
+        .ok_or_else(|| anyhow!("no configured proxies"))?;
+    let mut found = HashSet::new();
+    for p in proxies {
+        let name = p
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .unwrap()
+            .to_owned();
+        if requested.contains(&name) {
+            found.insert(name.clone());
+            if enabled {
+                // Explicitly enabling also clears newer FRP per-entry disabled
+                // field when present; older versions do not require it.
+                p.as_table_mut().unwrap().remove("enabled");
+                selected.insert(name);
+            }
+        } else if prior.as_ref().is_none_or(|s| s.contains(&name)) {
+            selected.insert(name);
+        }
+    }
+    if found != requested {
+        bail!("one or more selected proxies not found");
+    }
+    if selected.is_empty() {
+        selected.insert(NO_PROXY_SENTINEL.into());
+    }
+    root.insert(
+        "start".into(),
+        toml::Value::Array(selected.into_iter().map(toml::Value::String).collect()),
+    );
+    let output = toml::to_string(&v).map_err(|_| anyhow!("unable to serialize proxy selection"))?;
+    validate(&output)?;
+    Ok(output)
+}
+/// Saved endpoint only. No arbitrary request-supplied target, or direct check
+/// when the configured transport uses UDP or an upstream proxy.
+pub fn probe_target(raw: &str, proxy_name: Option<&str>) -> Result<(String, u16)> {
+    let v = validate(raw)?;
+    let host = v
+        .get("serverAddr")
+        .and_then(toml::Value::as_str)
+        .and_then(safe_host)
+        .ok_or_else(|| anyhow!("configured server address is not a supported hostname or IP"))?;
+    let transport = v.get("transport");
+    let protocol = transport
+        .and_then(|t| t.get("protocol"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("tcp");
+    if proxy_name.is_none() {
+        if !["tcp", "websocket", "wss"].contains(&protocol)
+            || transport.and_then(|t| t.get("proxyURL")).is_some()
+        {
+            bail!("TCP reachability is not representative of this configured transport");
+        }
+        return Ok((
+            host,
+            v.get("serverPort")
+                .and_then(toml::Value::as_integer)
+                .unwrap_or(7000) as u16,
+        ));
+    }
+    let name = proxy_name.unwrap();
+    let proxy = proxy_summaries(raw)?
+        .into_iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| anyhow!("configured proxy not found"))?;
+    if ["http", "https"].contains(&proxy.kind.as_str()) {
+        let config = v
+            .get("proxies")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|p| p.get("name").and_then(toml::Value::as_str) == Some(name))
+            .unwrap();
+        let domain=config.get("customDomains").and_then(toml::Value::as_array).into_iter().flatten()
+            .filter_map(toml::Value::as_str).find_map(safe_host)
+            .ok_or_else(||anyhow!("proxy has no explicit custom domain; subdomain base and wildcard targets are unknown"))?;
+        return Ok((domain, if proxy.kind == "https" { 443 } else { 80 }));
+    }
+    if proxy.kind != "tcp" {
+        bail!("only configured TCP port or HTTP/HTTPS explicit domain probes are supported");
+    }
+    let port = proxy
+        .remote_port
+        .filter(|p| *p > 0)
+        .ok_or_else(|| anyhow!("proxy has no fixed remote TCP port"))?;
+    Ok((host, port))
 }
 
 fn validate_port(v: &toml::Value, name: &str, zero_allowed: bool) -> Result<()> {
@@ -218,6 +436,7 @@ fn inspect_policy(v: &toml::Value, depth: usize) -> Result<()> {
                 // under the manager is not permitted by its safe import contract.
                 if [
                     "includes",
+                    "store",
                     "plugin",
                     "tokensource",
                     "webserver",
@@ -345,6 +564,7 @@ pub fn secrets(raw: &str) -> Vec<String> {
             "apikey",
             "proxyurl",
             "httpuser",
+            "groupkey",
         ]
         .iter()
         .any(|s| k.contains(s))
@@ -428,6 +648,53 @@ transport.useEncryption = true
         );
     }
     #[test]
+    fn proxy_selection_preserves_unknown_fields_visitors_and_none() {
+        let raw = "serverAddr='localhost'\ntransport.protocol='tcp'\n[[proxies]]\nname='a'\ntype='tcp'\nlocalPort=12\nremotePort=34\ntransport.bandwidthLimit='10MB'\n[[proxies]]\nname='b'\ntype='udp'\nlocalPort=23\nremotePort=45\n[[visitors]]\nname='visit'\ntype='stcp'\nserverName='other'\nbindPort=9999";
+        let off = select_proxies(raw, &["a".into(), "b".into()], false).unwrap();
+        let summary = proxy_summaries(&off).unwrap();
+        assert!(summary.iter().all(|x| !x.enabled));
+        let parsed = validate(&off).unwrap();
+        assert_eq!(
+            parsed["start"].as_array().unwrap(),
+            &vec![toml::Value::String("visit".into())]
+        );
+        assert_eq!(
+            parsed["proxies"][0]["transport"]["bandwidthLimit"].as_str(),
+            Some("10MB")
+        );
+        let on = select_proxies(&off, &["a".into()], true).unwrap();
+        assert!(
+            proxy_summaries(&on).unwrap()[0].enabled && !proxy_summaries(&on).unwrap()[1].enabled
+        );
+        let raw = "serverAddr='localhost'\n[[proxies]]\nname='a'\ntype='tcp'\nlocalPort=12\nremotePort=34";
+        let off = select_proxies(raw, &["a".into()], false).unwrap();
+        assert_eq!(
+            validate(&off).unwrap()["start"][0].as_str(),
+            Some(NO_PROXY_SENTINEL)
+        );
+        assert!(!proxy_summaries(&off).unwrap()[0].enabled);
+        assert!(
+            validate(&raw.replace("name='a'", &format!("name='{NO_PROXY_SENTINEL}'"))).is_err()
+        );
+        assert!(select_proxies(raw, &["unknown".into()], true).is_err());
+    }
+    #[test]
+    fn probe_targets_only_saved_configured_endpoints() {
+        let raw = "serverAddr='localhost'\nserverPort=7001\n[[proxies]]\nname='a'\ntype='tcp'\nlocalPort=12\nremotePort=34\n[[proxies]]\nname='web'\ntype='https'\nlocalPort=443\ncustomDomains=['example.org']";
+        assert_eq!(probe_target(raw, None).unwrap(), ("localhost".into(), 7001));
+        assert_eq!(
+            probe_target(raw, Some("a")).unwrap(),
+            ("localhost".into(), 34)
+        );
+        assert_eq!(
+            probe_target(raw, Some("web")).unwrap(),
+            ("example.org".into(), 443)
+        );
+        assert!(probe_target(raw, Some("unknown")).is_err());
+        assert!(probe_target("serverAddr='secret@example.org'", None).is_err());
+        assert!(probe_target("serverAddr='localhost'\ntransport.protocol='quic'", None).is_err());
+    }
+    #[test]
     fn login_fail_exit_default_and_explicit_opt_in() {
         assert!(login_fail_exit("serverAddr='localhost'").unwrap());
         assert!(!login_fail_exit("serverAddr='localhost'\nloginFailExit=false").unwrap());
@@ -441,9 +708,17 @@ transport.useEncryption = true
         );
     }
     #[test]
+    fn group_key_is_redacted_from_diagnostics() {
+        let raw = "serverAddr='localhost'\n[[proxies]]\nname='a'\ntype='tcp'\nlocalPort=12\nremotePort=34\nloadBalancer.group='example'\nloadBalancer.groupKey='PRIVATE_GROUP_KEY'";
+        assert!(
+            !redact("group key PRIVATE_GROUP_KEY", &secrets(raw)).contains("PRIVATE_GROUP_KEY")
+        );
+    }
+    #[test]
     fn dangerous_imports_refused() {
         for s in [
             "serverAddr='x'\nincludes=['/tmp/*.toml']",
+            "serverAddr='x'\nstore.path='/tmp/private.json'",
             "serverAddr='{{ .Envs.TOKEN }}'",
             "serverAddr='x'\nwebServer.port=1234",
             "serverAddr='x'\nlog.to='/etc/passwd'",
