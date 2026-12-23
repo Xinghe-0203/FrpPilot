@@ -28,6 +28,9 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(13);
 const STOP_ALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Initial retry is an explicit opt-in and bounded. Once connected, FRP may
+/// continue its own backed-off network recovery until the user stops it.
+const MAX_INITIAL_ATTEMPTS: u64 = 30;
 
 fn now() -> u64 {
     SystemTime::now()
@@ -48,9 +51,16 @@ pub struct RuntimeStatus {
     /// True only after a known frpc server-login log message, false after a
     /// recognized disconnect or process exit. Individual proxies may still fail.
     pub process_ready: bool,
+    pub connection_state: String,
+    pub last_connected_at: Option<u64>,
+    pub last_disconnected_at: Option<u64>,
+    pub last_connection_error: Option<String>,
+    pub connect_attempts: u64,
+    pub login_fail_exit: bool,
+    pub admin_ready: bool,
 }
 impl RuntimeStatus {
-    fn stopped(id: &str) -> Self {
+    pub fn stopped(id: &str) -> Self {
         Self {
             profile_id: id.into(),
             state: "stopped".into(),
@@ -58,7 +68,21 @@ impl RuntimeStatus {
             started_at: None,
             last_error: None,
             process_ready: false,
+            connection_state: "idle".into(),
+            last_connected_at: None,
+            last_disconnected_at: None,
+            last_connection_error: None,
+            connect_attempts: 0,
+            login_fail_exit: true,
+            admin_ready: false,
         }
+    }
+    fn disconnected(&mut self, state: &str) {
+        if self.process_ready {
+            self.last_disconnected_at = Some(now());
+        }
+        self.process_ready = false;
+        self.connection_state = state.into();
     }
 }
 #[derive(Clone, Debug, Serialize)]
@@ -75,6 +99,7 @@ struct Admin {
 }
 struct Record {
     admin: Option<Admin>,
+    fatal_connection_error: Option<String>,
     status: RuntimeStatus,
     logs: VecDeque<LogEntry>,
     log_bytes: usize,
@@ -82,6 +107,7 @@ struct Record {
 struct Entry {
     record: Mutex<Record>,
     control: tokio::sync::Mutex<Option<mpsc::Sender<Control>>>,
+    fatal_connection: tokio::sync::Notify,
 }
 struct Control {
     response: oneshot::Sender<Result<()>>,
@@ -91,11 +117,13 @@ impl Entry {
         Self {
             record: Mutex::new(Record {
                 admin: None,
+                fatal_connection_error: None,
                 status: RuntimeStatus::stopped(id),
                 logs: VecDeque::new(),
                 log_bytes: 0,
             }),
             control: tokio::sync::Mutex::new(None),
+            fatal_connection: tokio::sync::Notify::new(),
         }
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Record> {
@@ -125,7 +153,8 @@ impl Entry {
         let mut r = self.lock();
         r.status.state = "error".into();
         r.status.last_error = Some(msg.into());
-        r.status.process_ready = false;
+        r.status.disconnected("failed");
+        r.status.admin_ready = false;
     }
 }
 
@@ -165,7 +194,7 @@ impl Supervisor {
         let e = self.entries.lock().await.get(id).cloned()?;
         let r = e.lock();
         let admin = r.admin.as_ref()?;
-        if !admin.ready || r.status.pid.is_none() {
+        if !admin.ready || r.status.pid.is_none() || r.status.state != "running" {
             return None;
         }
         Some((
@@ -198,7 +227,11 @@ impl Supervisor {
             let mut r = e.lock();
             r.status = RuntimeStatus::stopped(&profile.id);
             r.admin = None;
+            r.fatal_connection_error = None;
+            r.status.login_fail_exit =
+                config::login_fail_exit(&profile.config_toml).unwrap_or(true);
             r.status.state = "starting".into();
+            r.status.connection_state = "connecting".into();
         }
         let result = self.spawn(profile, executable, e.clone()).await;
         match result {
@@ -346,6 +379,7 @@ impl Supervisor {
                 ready: false,
             });
             r.status.state = "running".into();
+            r.status.connection_state = "connecting".into();
             r.status.started_at = Some(now());
             r.status.pid = child.id();
         }
@@ -388,7 +422,8 @@ impl Supervisor {
                         let mut r = e.lock();
                         if r.status.pid.is_some() {
                             r.status.state = "stopping".into();
-                            r.status.process_ready = false;
+                            r.status.disconnected("idle");
+                            r.status.admin_ready = false;
                         }
                     }
                     match tokio::time::timeout_at(deadline, rx).await {
@@ -410,7 +445,8 @@ impl Supervisor {
         {
             let mut r = e.lock();
             r.status.state = "stopped".into();
-            r.status.process_ready = false;
+            r.status.disconnected("idle");
+            r.status.admin_ready = false;
             r.admin = None;
         }
         // A cancelled start may have written a private config but never spawned
@@ -574,6 +610,7 @@ async fn monitor(
     enum End {
         Exit(std::io::Result<std::process::ExitStatus>),
         Stop(Option<oneshot::Sender<Result<()>>>),
+        Fatal(String),
     }
     let end = loop {
         tokio::select! {
@@ -583,6 +620,15 @@ async fn monitor(
                     Err(_)=>{
                         e.fail("unable to confirm frpc process exit; maintaining ownership");
                         tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            },
+            _=e.fatal_connection.notified()=>{
+                let reason=e.lock().fatal_connection_error.clone();
+                if let Some(reason)=reason{
+                    match timeout(STOP_TIMEOUT,child.kill()).await{
+                        Ok(Ok(()))=>break End::Fatal(reason),
+                        _=>e.fail("unable to stop frpc after login rejection; manual stop required"),
                     }
                 }
             },
@@ -614,8 +660,23 @@ async fn monitor(
             let mut r = e.lock();
             r.status.state = "error".into();
             r.status.last_error = Some(msg);
-            r.status.process_ready = false;
+            r.status.disconnected("failed");
+            r.status.admin_ready = false;
             r.status.pid = None;
+            if let Some(reason) = r.fatal_connection_error.clone() {
+                r.status.last_error = Some(reason);
+            }
+            r.admin = None;
+            None
+        }
+        End::Fatal(reason) => {
+            e.push("error", reason.clone());
+            let mut r = e.lock();
+            r.status.state = "error".into();
+            r.status.pid = None;
+            r.status.disconnected("failed");
+            r.status.admin_ready = false;
+            r.status.last_error = Some(reason);
             r.admin = None;
             None
         }
@@ -623,7 +684,8 @@ async fn monitor(
             let mut r = e.lock();
             r.status.state = "stopped".into();
             r.status.pid = None;
-            r.status.process_ready = false;
+            r.status.disconnected("idle");
+            r.status.admin_ready = false;
             r.status.last_error = None;
             r.admin = None;
             response
@@ -682,45 +744,151 @@ async fn capture<R: AsyncRead + Unpin>(
         }
     }
 }
+/// Parse known FRP logger source and message. Proxy names or arbitrary work
+/// connection log lines must not masquerade as a control-session event.
+fn source_message<'a>(raw: &'a str, source: &str) -> Option<&'a str> {
+    let marker = format!("[{source}:");
+    let (prefix, rest) = raw.split_once(&marker)?;
+    // Accept the source only in the logger header, not a proxy name or
+    // arbitrary diagnostic that happens to embed a similar bracketed string.
+    let prefix = prefix.trim_end();
+    if !prefix.is_empty() {
+        let (_, tag) = prefix.split_once('[')?;
+        if !["I]", "W]", "E]", "D]", "T]"].contains(&tag) {
+            return None;
+        }
+    }
+    let (line, msg) = rest.split_once("] ")?;
+    if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // The official logger optionally adds one run-ID prefix after the source.
+    let msg = msg.trim_start();
+    if let Some((prefix, tail)) = msg.strip_prefix('[').and_then(|x| x.split_once("] ")) {
+        if !prefix.is_empty()
+            && prefix.len() <= 128
+            && prefix.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        {
+            return Some(tail);
+        }
+    }
+    Some(msg)
+}
+fn known_auth_rejection(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("token in login doesn't match token from configuration")
+        || m.contains("token in heartbeat doesn't match token from configuration")
+        || m.contains("invalid_client")
+        || m.contains("invalid_grant")
+        || m.contains("invalid oidc token in login")
+        || m.contains("invalid oidc token in ping")
+        || m.contains("received different oidc subject")
+        || (m.contains("oauth2") && (m.contains("401 unauthorized") || m.contains("403 forbidden")))
+}
 fn record_line(e: &Entry, secrets: &[String], level: &str, line: &[u8], oversize: bool) {
     if oversize {
         e.push("warn", "oversized FRP log line omitted".into());
         return;
     }
-    let text = String::from_utf8_lossy(line);
-    let raw = text.trim_end_matches('\r');
-    {
-        let mut r = e.lock();
-        if level != "verify" {
-            if let Some(admin) = r.admin.as_mut() {
-                let expected = format!("admin server listen on 127.0.0.1:{}", admin.port);
-                if raw.contains("client/") && raw.ends_with(&expected) {
-                    admin.ready = true;
-                }
-                if raw.contains("admin server exit with error") {
-                    admin.ready = false;
-                }
-            }
-        }
-        if level != "verify" && raw.contains("login to server success") && raw.contains("client/") {
-            r.status.process_ready = true;
-        }
-        if raw.contains("try to connect to server")
-            || raw.contains("login to server failed")
-            || raw.contains("connection closed")
-        {
-            r.status.process_ready = false;
-        }
-    }
-    // Remove untrusted terminal controls; render text (not markup) in clients.
-    let text = config::redact(raw, secrets)
+    let raw = String::from_utf8_lossy(line);
+    let raw = raw.trim_end_matches('\r');
+    let safe = config::redact(raw, secrets)
         .chars()
         .filter(|c| !c.is_control() || *c == '\t')
         .collect::<String>();
-    if text.len() > MAX_LOG_LINE_BYTES {
+    if level != "verify" {
+        let service = source_message(raw, "client/service.go");
+        let control = source_message(raw, "client/control.go");
+        let mut r = e.lock();
+        // A stop waiter may still coexist with final diagnostics. Do not let
+        // a delayed login log repaint a stopping/failed process as connected.
+        if r.status.state == "running" && r.fatal_connection_error.is_none() {
+            if let Some(admin) = r.admin.as_mut() {
+                let expected = format!("admin server listen on 127.0.0.1:{}", admin.port);
+                if service == Some(expected.as_str()) {
+                    admin.ready = true;
+                }
+                if service.is_some_and(|m| m.starts_with("admin server exit with error")) {
+                    admin.ready = false;
+                }
+                r.status.admin_ready = admin.ready;
+            }
+            if let Some(message) = service {
+                if message.starts_with("try to connect to server...") {
+                    r.status.connect_attempts = r.status.connect_attempts.saturating_add(1);
+                    let state =
+                        if r.status.last_connected_at.is_some() || r.status.connect_attempts > 1 {
+                            "reconnecting"
+                        } else {
+                            "connecting"
+                        };
+                    r.status.disconnected(state);
+                } else if message.starts_with("login to server success,")
+                    || message == "login to server success"
+                {
+                    if r.fatal_connection_error.is_none() {
+                        r.status.process_ready = true;
+                        r.status.connection_state = "connected".into();
+                        r.status.last_connected_at = Some(now());
+                    }
+                } else if message.starts_with("connect to server error:")
+                    || message.starts_with("new control error:")
+                {
+                    r.status.last_connection_error = Some(if safe.len() <= MAX_LOG_LINE_BYTES {
+                        safe.clone()
+                    } else {
+                        "FRP connection error (oversized diagnostic omitted)".into()
+                    });
+                    let fatal = if known_auth_rejection(message) {
+                        Some("FRP authentication rejected; correct credentials and start manually")
+                    } else if r.status.last_connected_at.is_none()
+                        && !r.status.login_fail_exit
+                        && r.status.connect_attempts >= MAX_INITIAL_ATTEMPTS
+                    {
+                        Some(
+                            "Initial FRP connection retry limit reached; review settings and start manually",
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = fatal {
+                        r.status.disconnected("failed");
+                        r.fatal_connection_error = Some(reason.into());
+                        e.fatal_connection.notify_one();
+                    } else {
+                        let state =
+                            if r.status.last_connected_at.is_none() && r.status.login_fail_exit {
+                                "failed"
+                            } else {
+                                "reconnecting"
+                            };
+                        r.status.disconnected(state);
+                    }
+                }
+            } else if control.is_some_and(|m| {
+                m.starts_with("heartbeat timeout") || m.starts_with("pong message contains error:")
+            }) {
+                r.status.last_connection_error = Some(if safe.len() <= MAX_LOG_LINE_BYTES {
+                    safe.clone()
+                } else {
+                    "FRP control error (oversized diagnostic omitted)".into()
+                });
+                r.status.disconnected("reconnecting");
+                if control.is_some_and(known_auth_rejection) {
+                    r.status.disconnected("failed");
+                    r.fatal_connection_error = Some(
+                        "FRP authentication rejected; correct credentials and start manually"
+                            .into(),
+                    );
+                    e.fatal_connection.notify_one();
+                }
+            }
+        }
+    }
+    if safe.len() > MAX_LOG_LINE_BYTES {
         e.push("warn", "oversized redacted FRP log line omitted".into());
-    } else if !text.is_empty() {
-        e.push(level, text);
+    } else if !safe.is_empty() {
+        e.push(level, safe);
     }
 }
 
@@ -728,6 +896,96 @@ fn record_line(e: &Entry, secrets: &[String], level: &str, line: &[u8], oversize
 mod tests {
     use super::*;
     use uuid::Uuid;
+    #[test]
+    fn connection_parser_tracks_only_real_control_events_and_redacts_errors() {
+        let e = Entry::new("fixture");
+        e.lock().status.state = "running".into();
+        e.lock().status.login_fail_exit = false;
+        let secret = vec!["my-private-token".into()];
+        let emit = |line: &str| record_line(&e, &secret, "info", line.as_bytes(), false);
+        emit("2026/12/23 [I] [client/service.go:369] try to connect to server...");
+        assert_eq!(e.status().connect_attempts, 1);
+        emit(
+            "2026/12/23 [I] [client/service.go:389] [abc123] login to server success, get run id [abc123]",
+        );
+        assert!(e.status().process_ready);
+        let connected = e.status().last_connected_at;
+        emit(
+            "2026/12/23 [W] [client/proxy_manager.go:42] [client/service.go:380] connect to server error: forged",
+        );
+        emit(
+            "2026/12/23 [W] [client/control.go:128] start new connection to server error: local work conn failure",
+        );
+        assert!(e.status().process_ready);
+        assert_eq!(e.status().last_connected_at, connected);
+        emit("2026/12/23 [W] [client/control.go:272] [abc123] heartbeat timeout");
+        assert_eq!(e.status().connection_state, "reconnecting");
+        assert!(!e.status().process_ready);
+        assert!(e.status().last_disconnected_at.is_some());
+        emit(
+            "2026/12/23 [W] [client/service.go:380] connect to server error: rejected my-private-token",
+        );
+        assert!(
+            e.status()
+                .last_connection_error
+                .unwrap()
+                .contains("[REDACTED]")
+        );
+        emit(
+            "2026/12/23 [W] [client/service.go:380] connect to server error: token in login doesn't match token from configuration",
+        );
+        assert_eq!(e.status().connection_state, "failed");
+        assert!(e.lock().fatal_connection_error.is_some());
+    }
+
+    #[test]
+    fn initial_retry_limit_is_bounded_but_recovery_remains_frp_owned() {
+        let e = Entry::new("fixture");
+        {
+            let mut r = e.lock();
+            r.status.state = "running".into();
+            r.status.login_fail_exit = false;
+            r.status.connect_attempts = MAX_INITIAL_ATTEMPTS - 1;
+        }
+        record_line(
+            &e,
+            &[],
+            "info",
+            b"[client/service.go:369] try to connect to server...",
+            false,
+        );
+        record_line(
+            &e,
+            &[],
+            "info",
+            b"[client/service.go:380] connect to server error: connection refused",
+            false,
+        );
+        assert_eq!(e.status().connect_attempts, MAX_INITIAL_ATTEMPTS);
+        assert!(e.lock().fatal_connection_error.is_some());
+        {
+            let mut r = e.lock();
+            r.fatal_connection_error = None;
+            r.status.last_connected_at = Some(now());
+        }
+        record_line(
+            &e,
+            &[],
+            "info",
+            b"[client/service.go:369] try to connect to server...",
+            false,
+        );
+        record_line(
+            &e,
+            &[],
+            "info",
+            b"[client/service.go:380] connect to server error: connection refused",
+            false,
+        );
+        assert_eq!(e.status().connection_state, "reconnecting");
+        assert!(e.lock().fatal_connection_error.is_none());
+    }
+
     #[tokio::test]
     async fn bounded_redacted_output() {
         let e = Arc::new(Entry::new(&Uuid::new_v4().to_string()));
@@ -954,13 +1212,160 @@ mod tests {
         server.kill().await?;
         Ok(())
     }
+    #[tokio::test]
+    #[ignore = "requires locally verified official FRP client and server binaries"]
+    async fn real_retry_reconnect_and_auth_fail_closed() -> Result<()> {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+        };
+        async fn check_admin_auth(s: &Supervisor, id: &str) -> Result<()> {
+            use base64::Engine;
+            let (url, user, password) = s
+                .client_admin(id)
+                .await
+                .context("private admin is not available")?;
+            let address = url
+                .strip_prefix("http://")
+                .context("unexpected admin scheme")?;
+            let credentials =
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+            let mut conn = TcpStream::connect(address).await?;
+            let request = format!(
+                "GET /api/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {credentials}\r\nConnection: close\r\n\r\n"
+            );
+            conn.write_all(request.as_bytes()).await?;
+            let mut response = String::new();
+            timeout(Duration::from_secs(5), conn.read_to_string(&mut response)).await??;
+            if !response.starts_with("HTTP/1.1 200") {
+                bail!("authenticated FRP admin did not return status while reconnecting");
+            }
+            Ok(())
+        }
+        async fn wait_for(
+            s: &Supervisor,
+            id: &str,
+            condition: impl Fn(&RuntimeStatus) -> bool,
+        ) -> Result<RuntimeStatus> {
+            timeout(Duration::from_secs(25), async {
+                loop {
+                    if let Some(r) = s.statuses().await.into_iter().find(|r| r.profile_id == id) {
+                        if condition(&r) {
+                            return r;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .context("FRP connection transition timed out")
+        }
+        async fn start_server(
+            frps: &Path,
+            dir: &Path,
+            config: &Path,
+        ) -> Result<(Child, ProcessGuard)> {
+            let child = command(frps, dir)
+                .arg("-c")
+                .arg(config)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let guard = attach_process_guard(&child)?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok((child, guard))
+        }
+        let frpc = PathBuf::from(std::env::var("FRP_TEST_CLIENT")?);
+        let frps = PathBuf::from(std::env::var("FRP_TEST_SERVER")?);
+        let d = tempfile::tempdir()?;
+        let reserve = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = reserve.local_addr()?.port();
+        let token = Uuid::new_v4().to_string();
+        let config = d.path().join("server.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "bindAddr='127.0.0.1'\nbindPort={port}\nproxyBindAddr='127.0.0.1'\ndetailedErrorsToClient=true\nauth.token='{token}'\n"
+            ),
+        )?;
+        drop(reserve);
+        let s = Supervisor::new(d.path().join("manager"));
+        let mut p = Profile {
+            id: Uuid::new_v4().to_string(),
+            name: "recovery".into(),
+            enabled: true,
+            auto_start: false,
+            version: "latest".into(),
+            config_toml: format!(
+                "serverAddr='127.0.0.1'\nserverPort={port}\nauth.token='{token}'\nloginFailExit=false\n"
+            ),
+        };
+        let pid = s.start(&p, &frpc).await?.pid;
+        let waiting = wait_for(&s, &p.id, |r| {
+            r.connection_state == "reconnecting" && r.admin_ready
+        })
+        .await?;
+        assert_eq!(waiting.pid, pid);
+        assert!(waiting.last_connection_error.is_some());
+        check_admin_auth(&s, &p.id).await?;
+        let (mut server, guard) = start_server(&frps, d.path(), &config).await?;
+        let first = wait_for(&s, &p.id, |r| r.process_ready).await?;
+        assert_eq!(first.pid, pid);
+        assert!(first.connect_attempts >= 2);
+        server.kill().await?;
+        drop(guard);
+        let disconnected = wait_for(&s, &p.id, |r| {
+            !r.process_ready && r.last_disconnected_at.is_some()
+        })
+        .await?;
+        assert_eq!(disconnected.pid, pid);
+        check_admin_auth(&s, &p.id).await?;
+        let (mut server, _guard) = start_server(&frps, d.path(), &config).await?;
+        let second = wait_for(&s, &p.id, |r| {
+            r.process_ready && r.last_connected_at > first.last_connected_at
+        })
+        .await?;
+        assert_eq!(second.pid, pid);
+        assert!(second.connect_attempts > first.connect_attempts);
+        assert!(second.last_disconnected_at.is_some());
+        s.stop(&p.id).await?;
+        p.config_toml = p.config_toml.replace(&token, "incorrect-token");
+        s.start(&p, &frpc).await?;
+        let failed = wait_for(&s, &p.id, |r| r.state == "error" && r.pid.is_none()).await?;
+        assert_eq!(failed.connection_state, "failed");
+        assert!(
+            failed
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("authentication rejected")
+        );
+        assert!(failed.connect_attempts <= 2);
+        assert!(
+            s.logs(&p.id)
+                .await
+                .iter()
+                .all(|l| !l.message.contains(&token) && !l.message.contains("incorrect-token"))
+        );
+        server.kill().await?;
+        // Default first-login failure must exit instead of hidden manager retries.
+        p.config_toml = p
+            .config_toml
+            .replace("loginFailExit=false", "loginFailExit=true");
+        s.start(&p, &frpc).await?;
+        let failed = wait_for(&s, &p.id, |r| r.state == "error" && r.pid.is_none()).await?;
+        assert_eq!(failed.connect_attempts, 1);
+        assert!(failed.login_fail_exit);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn lifecycle_uses_owned_child() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let exe = d.path().join("fixture-frpc");
-        std::fs::write(&exe,"#!/bin/sh\nif [ \"$1\" = verify ]; then exit 0; fi\nprintf '[client/service.go:123] login to server success mytoken\\n'\nexec sleep 60\n").unwrap();
+        std::fs::write(&exe,"#!/bin/sh\nif [ \"$1\" = verify ]; then exit 0; fi\nprintf '[client/service.go:123] login to server success, get run id [mytoken]\\n'\nexec sleep 60\n").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
         let s = Supervisor::new(d.path().join("data"));
         let p = Profile {

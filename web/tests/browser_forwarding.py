@@ -33,16 +33,32 @@ with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
       s.settimeout(4);s.sendall(payload);buf=b''
       while len(buf)<len(payload):buf+=s.recv(65536)
       return buf==payload
-    eventually(forward);eventually(lambda: api('/metrics').get('proxies'));expect(page.get_by_text('进程就绪',exact=True)).to_be_visible(timeout=20000)
+    eventually(forward);eventually(lambda: api('/metrics').get('proxies'));expect(page.get_by_text('已登录 FRPS',exact=True)).to_be_visible(timeout=20000)
     page.get_by_role('button',name='查看实时状态').click();expect(page.get_by_text('loopback-echo',exact=True)).to_be_visible(timeout=20000)
-    page.screenshot(path=str(dest/'connections.png'),full_page=True)
+    page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'connections.png'),full_page=True)
     page.get_by_role('button',name='总览',exact=True).click();expect(page.get_by_text('loopback-echo',exact=True)).to_be_visible(timeout=30000);page.wait_for_timeout(12000);forward();page.wait_for_timeout(12000)
-    stats=api('/metrics');assert any(x['traffic_in_bytes']>0 and x['traffic_out_bytes']>0 for x in stats['proxies']);page.screenshot(path=str(dest/'overview.png'),full_page=True)
-    page.get_by_role('button',name='切换明暗主题').click();page.wait_for_timeout(350);page.screenshot(path=str(dest/'overview-dark.png'),full_page=True)
-    page.get_by_role('button',name='切换明暗主题').click();page.get_by_role('button',name='FRP 版本').click();expect(page.get_by_text('0.72.1',exact=True).first).to_be_visible();page.wait_for_timeout(4000);page.screenshot(path=str(dest/'versions.png'),full_page=True)
-    page.get_by_role('button',name='运行日志').click();page.wait_for_timeout(2500);assert page.locator('.log-box').inner_text().find(tok)<0 and page.locator('.log-box').inner_text().find(pw)<0;page.screenshot(path=str(dest/'logs.png'))
+    stats=api('/metrics');assert any(x['traffic_in_bytes']>0 and x['traffic_out_bytes']>0 for x in stats['proxies']);page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'overview.png'),full_page=True)
+    page.get_by_role('button',name='切换明暗主题').click();page.wait_for_timeout(350);page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'overview-dark.png'),full_page=True)
+    page.get_by_role('button',name='切换明暗主题').click();page.get_by_role('button',name='FRP 版本').click();expect(page.get_by_text('0.72.1',exact=True).first).to_be_visible();page.wait_for_timeout(4000);page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'versions.png'),full_page=True)
+    page.get_by_role('button',name='运行日志').click();page.wait_for_timeout(2500);assert page.locator('.log-box').inner_text().find(tok)<0 and page.locator('.log-box').inner_text().find(pw)<0;page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'logs.png'))
+    page.get_by_role('button',name='设置 / 关于').click()
+    expect(page.get_by_role('heading',name='备份与恢复')).to_be_visible()
+    with page.expect_download() as download:
+     page.get_by_role('button',name='脱敏模板').click()
+    dl=download.value;assert dl.suggested_filename.endswith('template.json')
+    exported=json.loads(dl.path().read_text());assert exported['redacted'] and tok not in json.dumps(exported)
+    backup=api('/backup?redacted=false');assert backup['schema_version']==1 and len(backup['profiles'])==1 and not backup['redacted']
+    page.get_by_label('选择 JSON 备份').set_input_files({'name':'local-private-backup.json','mimeType':'application/json','buffer':json.dumps(backup).encode()})
+    page.get_by_label('重复名称处理').select_option('rename');page.get_by_role('button',name='检查 / 预演').click()
+    expect(page.get_by_text('1 个待新增，0 个跳过。')).to_be_visible();assert len(api('/profiles'))==1
+    page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='确认导入').click()
+    expect(page.get_by_text('导入完成：新增 1，跳过 0。')).to_be_visible()
+    clone=next(x for x in api('/profiles') if x['id']!=pid);assert not clone['enabled'] and not clone['auto_start'];api('/profiles/'+clone['id'],'DELETE')
+    page.get_by_role('button',name='检查软件更新').click();expect(page.get_by_role('button',name='检查软件更新')).to_be_visible(timeout=60000)
+    # The update status is real network response/error, not simulated. Capture either.
+    page.wait_for_timeout(600);page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'settings.png'),full_page=True)
     api('/profiles/'+pid+'/stop','POST');api('/profiles/'+pid,'DELETE');pid=None;assert not errs,errs;b.close()
-    print('PASS real browser auth / config / official frpc install / start / TCP echo / metrics / registry / screenshots / stop/delete')
+    print('PASS real browser auth / config / official frpc install / start / TCP echo / metrics / registry / backup export, preview and import / app-update UI / screenshots / stop/delete')
   finally:
    if pid and page:
     try:api('/profiles/'+pid+'/stop','POST')

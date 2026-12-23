@@ -224,11 +224,14 @@ impl Auth {
         if !ok {
             bail!("invalid credentials")
         }
+        self.issue_if_hash(&original)
+    }
+    fn issue_if_hash(&self, verified_hash: &str) -> Result<(HeaderValue, SessionView)> {
         let current = self
             .hash
             .lock()
             .map_err(|_| anyhow!("authentication unavailable"))?;
-        if *current != original {
+        if *current != verified_hash {
             bail!("password changed; sign in again")
         }
         self.attempts
@@ -375,5 +378,51 @@ mod tests {
         assert!(same_origin(&h).is_ok());
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(same_origin(&h).is_err())
+    }
+    #[tokio::test]
+    async fn password_change_revokes_sessions_even_when_legacy_file_cleanup_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("auth");
+        crate::store::private_dir(&root).unwrap();
+        let a = Auth::open(
+            &root,
+            Some("old-password-123".into()),
+            Some("x".repeat(48)),
+            "/".into(),
+            false,
+        )
+        .unwrap();
+        let previous = a.hash.lock().unwrap().clone();
+        let (cookie, view) = a
+            .login(&HeaderMap::new(), "old-password-123".into())
+            .await
+            .unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            HeaderValue::from_str(cookie.to_str().unwrap().split(';').next().unwrap()).unwrap(),
+        );
+        h.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(view.csrf_token.as_deref().unwrap()).unwrap(),
+        );
+        // A non-file inode at the old credential location must not prevent revocation.
+        fs::create_dir(&a.initial_path).unwrap();
+        a.change(&h, "old-password-123".into(), "new-password-456".into())
+            .await
+            .unwrap();
+        assert!(!a.view(&h).authenticated);
+        assert!(a.issue_if_hash(&previous).is_err());
+        assert!(a.bootstrap(&"x".repeat(48)).is_err());
+        assert!(
+            a.login(&HeaderMap::new(), "old-password-123".into())
+                .await
+                .is_err()
+        );
+        assert!(
+            a.login(&HeaderMap::new(), "new-password-456".into())
+                .await
+                .is_ok()
+        );
     }
 }

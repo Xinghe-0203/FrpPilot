@@ -668,6 +668,50 @@ impl Store {
         })
         .await
     }
+    /// Validate all inputs and commit them in a single durable store transaction.
+    /// Import callers supply disabled profiles so restored configs cannot start
+    /// unexpectedly; this method independently enforces that invariant.
+    pub async fn create_batch(&self, inputs: Vec<ProfileInput>) -> Result<Vec<Profile>> {
+        if inputs.len() > MAX_PROFILES {
+            bail!("profile limit reached");
+        }
+        for input in &inputs {
+            input.validate()?;
+            if input.enabled || input.auto_start {
+                bail!("batch imports must be disabled");
+            }
+        }
+        self.transaction(move |profiles| {
+            if profiles.len() + inputs.len() > MAX_PROFILES {
+                bail!("profile limit reached");
+            }
+            // The API's preview runs under the application mutation lock, but
+            // cancellation may leave a store transaction in flight. Re-check
+            // conflicts inside this transaction instead of silently importing
+            // a duplicate selected against an outdated snapshot.
+            let mut used: std::collections::HashSet<String> = profiles
+                .values()
+                .map(|p| p.name.trim().to_lowercase())
+                .collect();
+            for input in &inputs {
+                if !used.insert(input.name.trim().to_lowercase()) {
+                    bail!("profile name changed after import preview; preview again");
+                }
+            }
+            let mut created = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                let mut id = Uuid::new_v4().to_string();
+                while profiles.contains_key(&id) {
+                    id = Uuid::new_v4().to_string();
+                }
+                let profile = input.into_profile(id.clone());
+                profiles.insert(id, profile.clone());
+                created.push(profile);
+            }
+            Ok(created)
+        })
+        .await
+    }
     pub async fn update(&self, id: &str, input: ProfileInput) -> Result<Profile> {
         validate_id(id)?;
         input.validate()?;

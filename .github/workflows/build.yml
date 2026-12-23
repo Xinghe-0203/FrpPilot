@@ -53,7 +53,7 @@ jobs:
       - if: matrix.platform == 'linux'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb dbus-x11
       - working-directory: web
-        run: npm ci && npm run build
+        run: npm ci && npm run test && npm run build
       - shell: bash
         run: |
           cargo test --locked --all-targets
@@ -61,6 +61,17 @@ jobs:
           python packaging/check_runtime.py "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
           python tests/loopback_e2e.py --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
           python packaging/prepare.py "${{ github.ref_type == 'tag' && github.ref_name || '-' }}"
+      - name: Exercise real web dashboard with Chromium (Linux x64)
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        shell: bash
+        run: |
+          python -m pip install playwright==1.62.0
+          python -m playwright install --with-deps chromium
+          export CHROMIUM="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
+          export PILOT_BINARY="$PWD/target/release/frp-pilot"
+          export SCREENSHOT_DIR="$RUNNER_TEMP/frp-pilot-browser"
+          python web/tests/browser_fixture.py
+          python web/tests/browser_forwarding.py
       - name: Verify fnOS lifecycle wrapper on Linux (not actual gateway acceptance)
         if: matrix.platform == 'linux'
         run: packaging/fnos/test-lifecycle.sh target/release/frp-pilot
@@ -227,5 +238,6 @@ jobs:
           (cd release-assets; printf '%s\n' * | sort) > /tmp/expected-names
           diff /tmp/expected-names /tmp/published-names
           gh release download "$tag" --dir /tmp/release-verification
+          cmp release-assets/SHA256SUMS /tmp/release-verification/SHA256SUMS
           (cd /tmp/release-verification; sha256sum -c SHA256SUMS)
           gh release edit "$tag" --draft=false

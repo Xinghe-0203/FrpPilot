@@ -21,6 +21,8 @@ pub struct FrpConfig {
     pub server_addr: String,
     #[serde(default = "default_server_port")]
     pub server_port: u16,
+    #[serde(default = "default_true")]
+    pub login_fail_exit: bool,
     #[serde(default)]
     pub auth: AuthConfig,
     #[serde(default)]
@@ -131,6 +133,13 @@ pub fn validate(raw: &str) -> Result<toml::Value> {
     }
     if let Some(p) = root.get("serverPort") {
         validate_port(p, "serverPort", false)?;
+    }
+    for (key, value) in root {
+        if key.eq_ignore_ascii_case("loginFailExit")
+            && (key != "loginFailExit" || value.as_bool().is_none())
+        {
+            bail!("loginFailExit must be a boolean with canonical spelling");
+        }
     }
     if let Some(log) = root.get("log") {
         if let Some(to) = log.get("to") {
@@ -269,11 +278,22 @@ fn inspect_policy(v: &toml::Value, depth: usize) -> Result<()> {
     Ok(())
 }
 
+/// Official FRP default: exit on initial login failure. The user may opt in to
+/// FRP's own backed-off retry by explicitly setting loginFailExit=false.
+pub fn login_fail_exit(raw: &str) -> Result<bool> {
+    Ok(validate(raw)?
+        .get("loginFailExit")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true))
+}
+
 pub fn runtime_config(raw: &str) -> Result<String> {
     let mut value = validate(raw)?;
     let root = value
         .as_table_mut()
         .ok_or_else(|| anyhow!("configuration must be a table"))?;
+    root.entry("loginFailExit")
+        .or_insert(toml::Value::Boolean(true));
     if !root.contains_key("log") {
         root.insert("log".into(), toml::Value::Table(Default::default()));
     }
@@ -405,6 +425,19 @@ transport.useEncryption = true
         assert_eq!(
             redact("secret=my-private-token", &secrets(VALID)),
             "secret=[REDACTED]"
+        );
+    }
+    #[test]
+    fn login_fail_exit_default_and_explicit_opt_in() {
+        assert!(login_fail_exit("serverAddr='localhost'").unwrap());
+        assert!(!login_fail_exit("serverAddr='localhost'\nloginFailExit=false").unwrap());
+        assert!(validate("serverAddr='localhost'\nLOGINFAILEXIT=false").is_err());
+        assert!(validate("serverAddr='localhost'\nloginFailExit='false'").is_err());
+        let normalized = runtime_config("serverAddr='localhost'").unwrap();
+        assert!(
+            validate(&normalized).unwrap()["loginFailExit"]
+                .as_bool()
+                .unwrap()
         );
     }
     #[test]

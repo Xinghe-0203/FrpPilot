@@ -27,6 +27,11 @@ class Handler(SimpleHTTPRequestHandler):
         elif path=='/runtime':result=list(runtime.values())
         elif path=='/metrics':result={'source':'fixture','sampled_at':int(time.time()*1000),'proxies':[],'warning':'测试：未设置服务器统计'}
         elif path=='/metrics/settings':result={'server_url':'','username':''}
+        elif path=='/app-update':result={'current_version':'0.1.0','latest_version':'0.2.0','update_available':True,'release_url':'https://github.com/Xinghe-0203/FrpPilot/releases/tag/v0.2.0','published_at':None,'asset':{'name':'fixture.zip','url':'https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/fixture.zip','size':123,'sha256':'a'*64,'checksums_url':'https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/SHA256SUMS'},'status':'available'}
+        elif path.startswith('/backup?'):result={'schema_version':1,'redacted':path.endswith('true'),'profiles':[]}
+        elif path=='/backup/import':
+            draft=body['backup']['profiles'][0];result={'dry_run':body['dry_run'],'imported':[{'name':draft['name']}],'skipped':[],'warnings':[]}
+            if not body['dry_run']:profiles.append({**draft,'id':'backup-restore','enabled':False,'auto_start':False})
         elif path=='/versions/status':result={'state':'ready'}
         elif path.startswith('/versions/'):result=[{'version':'0.72.1','sha256':'fixture','installed_at':int(time.time()),'asset_size':500,'is_latest':True}]
         elif path=='/profiles':
@@ -41,8 +46,8 @@ class Handler(SimpleHTTPRequestHandler):
                 if self.command=='DELETE':profiles.remove(p)
                 result=p
             elif seg[3] in ('start','restart','stop'):
-                b=seg[3]!='stop';result={'profile_id':p['id'],'state':'running' if b else 'stopped','pid':1234 if b else None,'process_ready':b,'started_at':int(time.time())};runtime[p['id']]=result
-            elif seg[3]=='logs':result=[{'timestamp':int(time.time()*1000),'level':'INFO','message':'fixture log, not actual FRP'}]
+                b=seg[3]!='stop';result={'profile_id':p['id'],'state':'running' if b else 'stopped','pid':1234 if b else None,'process_ready':b,'connection_state':'connected' if b else 'idle','admin_ready':b,'started_at':int(time.time())};runtime[p['id']]=result
+            elif seg[3]=='logs':result=[{'timestamp':int(time.time()*1000),'level':'INFO','message':'fixture log, not actual FRP; token=fixture-secret'}]
         data=json.dumps(result).encode()
         self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
 def main():
@@ -67,21 +72,59 @@ def main():
         assert 'useCompression = true' in profiles[0]['config_toml']
         page.get_by_role('button',name='连接与隧道').click()
         page.get_by_role('button',name='启动',exact=True).click()
-        expect(page.get_by_text('进程就绪',exact=True)).to_be_visible()
+        expect(page.get_by_text('已登录 FRPS',exact=True)).to_be_visible()
         page.get_by_role('button',name='日志',exact=True).click()
         expect(page.get_by_text('fixture log, not actual FRP',exact=False)).to_be_visible()
+        assert 'fixture-secret' not in page.locator('.log-box').inner_text()
+        page.get_by_role('button',name='暂停轮询').click()
+        expect(page.get_by_text('已暂停自动轮询，当前日志快照保持不变。')).to_be_visible()
+        page.get_by_label('搜索日志').fill('不存在的日志')
+        expect(page.get_by_text('没有匹配的日志记录。')).to_be_visible()
+        page.get_by_label('搜索日志').fill('')
         page.get_by_role('button',name='FRP 版本').click()
         expect(page.get_by_role('heading',name='已安装版本')).to_be_visible()
         page.get_by_role('button',name='设置 / 关于').click()
         page.get_by_role('button',name='夜间模式').click()
+        page.get_by_role('button',name='检查软件更新').click()
+        expect(page.get_by_role('link',name='下载安装包')).to_have_attribute('href','https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/fixture.zip')
+        page.get_by_label('选择 JSON 备份').set_input_files({'name':'fixture.json','mimeType':'application/json','buffer':json.dumps({'schema_version':1,'redacted':False,'profiles':[{'name':'Fixture restore','version':'0.72.1','enabled':True,'auto_start':True,'config_toml':'serverAddr="127.0.0.1"'}]}).encode()})
+        expect(page.get_by_role('button',name='确认导入')).to_be_disabled()
+        page.get_by_role('button',name='检查 / 预演').click()
+        expect(page.get_by_text('1 个待新增，0 个跳过。')).to_be_visible()
+        assert not any(x['id']=='backup-restore' for x in profiles)
+        page.once('dialog',lambda d:d.accept())
+        page.get_by_role('button',name='确认导入').click()
+        expect(page.get_by_text('导入完成：新增 1，跳过 0。')).to_be_visible()
+        assert not next(x for x in profiles if x['id']=='backup-restore')['enabled']
+        with page.expect_download() as download:
+            page.get_by_role('button',name='脱敏模板').click()
+        assert download.value.suggested_filename=='frp-pilot-template.json'
+        profiles[:]=[x for x in profiles if x['id']!='backup-restore']
         assert page.locator('html').get_attribute('data-theme')=='dark'
         page.set_viewport_size({'width':390,'height':844})
         page.get_by_role('button',name='打开菜单').click()
         page.get_by_role('button',name='总览',exact=True).click()
         expect(page.get_by_role('heading',name='连接总览')).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+        # Fixture stress: 35 unique profiles and extremely long names. No actual network.
+        for i in range(35):
+            profiles.append({'id':f'profile-{i+2}', 'name':f'连接 {i} '+('extremely-long-unbroken-name-'*12 if i==34 else ''),'version':'0.72.1','enabled':i%2==0,'auto_start':False,'config_toml':'serverAddr="127.0.0.1"'})
+        page.get_by_role('button',name='刷新状态').click()
+        page.get_by_role('button',name='打开菜单').click();page.keyboard.press('Escape')
+        expect(page.get_by_role('button',name='打开菜单')).to_be_focused()
+        page.get_by_role('button',name='打开菜单').click();page.get_by_role('button',name='连接与隧道').click()
+        expect(page.get_by_text('显示 36 / 36 个连接')).to_be_visible()
+        expect(page.get_by_text('第 1 / 3 页')).to_be_visible()
+        page.get_by_role('button',name='下一页').click()
+        expect(page.get_by_text('第 2 / 3 页')).to_be_visible()
+        page.get_by_label('搜索连接').fill('extremely-long-unbroken-name')
+        expect(page.get_by_text('显示 1 / 36 个连接')).to_be_visible()
+        page.set_viewport_size({'width':320,'height':720})
+        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+        page.get_by_label('筛选连接状态').select_option('disabled')
+        expect(page.get_by_text('没有匹配的连接')).to_be_visible()
         assert not errors, errors
-        print('PASS: rendered dashboard, CRUD create/transport flags, start/logs, versions, theme, mobile navigation/no overflow')
+        print('PASS: rendered dashboard, CRUD create/transport flags, start/logs, versions, theme, backup preview+import, update link check, redacted export, log filtering/redaction/pause, 36-profile pagination/filter, mobile keyboard focus and 320px no overflow')
         browser.close()
     finally: server.shutdown()
 if __name__=='__main__':main()

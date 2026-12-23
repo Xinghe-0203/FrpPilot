@@ -1,6 +1,13 @@
-# FRP Pilot
-
-**轻量、可视化的 frpc 管理工具。让复杂的内网穿透配置、版本维护和连接运维更简单。**
+<p align="center">
+  <img src="desktop/icons/128x128.png" width="88" height="88" alt="FRP Pilot" />
+</p>
+<h1 align="center">FRP Pilot</h1>
+<p align="center"><strong>轻量、可视化的 frpc 管理工具。</strong><br>让复杂的内网穿透配置、版本维护和连接运维更简单。</p>
+<p align="center">
+  <a href="https://github.com/Xinghe-0203/FrpPilot/actions"><img alt="Native qualification" src="https://github.com/Xinghe-0203/FrpPilot/actions/workflows/build.yml/badge.svg" /></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-blue" /></a>
+  <a href="https://github.com/Xinghe-0203/FrpPilot/releases">正式发行版（验收中）</a> · <a href="docs/install.md">安装指南</a> · <a href="https://github.com/Xinghe-0203/FrpPilot/issues">反馈问题</a>
+</p>
 
 FRP Pilot 使用官方 [frpc](https://github.com/fatedier/frp) 执行穿透，由 Rust 后端负责配置、进程和版本管理，TypeScript 界面负责交互。无需另装 Node.js 或 Go 来运行正式软件包。
 
@@ -19,8 +26,8 @@ FRP Pilot 使用官方 [frpc](https://github.com/fatedier/frp) 执行穿透，�
 | ![夜间总览](docs/screenshots/overview-dark.png) | ![连接管理](docs/screenshots/connections.png) |
 | 配置编辑 | FRP 内核版本 |
 | ![配置编辑](docs/screenshots/editor.png) | ![内核版本管理](docs/screenshots/versions.png) |
-| 运行日志 | |
-| ![运行日志](docs/screenshots/logs.png) | |
+| 运行日志 | 设置与备份 |
+| ![运行日志](docs/screenshots/logs.png) | ![设置与备份](docs/screenshots/settings.png) |
 
 ## 从这里开始
 
@@ -35,11 +42,14 @@ FRP Pilot 使用官方 [frpc](https://github.com/fatedier/frp) 执行穿透，�
 
 ## 主要功能
 
-- 独立配置管理：保存多台 frps 配置、创建与复制、启停与重启。
+- 独立配置管理：保存多台 frps 配置、创建与复制、启停与重启；支持单份 TOML 导入导出、批量配置备份与安全恢复预览。
 - 官方 frpc 内核管理：首次启动检查并尝试下载最新正式版本，可安装指定版本并在配置中切换，保留旧版用于回退。
 - 支持 TOML 配置、TCP/UDP、HTTP/HTTPS、STCP/SUDP/XTCP 及 TCPMUX；不是另写网络协议。
 - 按代理配置压缩、加密、带宽限制；全局 TLS 独立配置。
-- 后台进程状态、frpc 代理注册状态、诊断日志、版本与配置管理；可连接 frps 获取真实监控数据。
+- 后台进程与服务器连接状态分离：记录连接次数、上下线时间、认证失败，支持可控首连重试及官方 frpc 的断线恢复。
+- frpc 代理注册状态、诊断日志（过滤、暂停、脱敏导出）、版本与配置管理；可连接 frps 获取真实监控数据。
+- 全量配置备份、脱敏模板、导入预览、原子恢复（不覆盖原配置、不自动启动）。
+- FRP Pilot 自身检测 GitHub 正式发行版，提供匹配架构的官方链接与 SHA-256；不自动运行安装程序。
 - 同一 Web 界面服务于桌面、Linux 浏览器及 NAS 应用部署。
 
 **流量不是估算值。** 需要配置 frps 监控端点后才能读取服务器真实统计；连接中的 TCP 流量可能延迟到连接关闭才入账，XTCP 直连数据通常不经过 frps。未配置或读取失败时应显示不可用，而不是伪造数值。详见[监控数据](docs/monitoring.md)。

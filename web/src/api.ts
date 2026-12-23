@@ -1,7 +1,7 @@
 export type Session={csrf_token?:string;authenticated:boolean;setup_required:boolean};
 export type Profile={id:string;name:string;enabled:boolean;auto_start:boolean;version:string;config_toml?:string};
 export type Input=Omit<Profile,'id'|'config_toml'>&{config_toml:string};
-export type Runtime={profile_id:string;state:string;pid?:number|null;started_at?:number|null;last_error?:string|null;process_ready:boolean};
+export type Runtime={profile_id:string;state:string;pid?:number|null;started_at?:number|null;last_error?:string|null;process_ready:boolean;connection_state?:string;last_connected_at?:number|null;last_disconnected_at?:number|null;last_connection_error?:string|null;connect_attempts?:number;login_fail_exit?:boolean;admin_ready?:boolean};
 export type Version={version:string;installed_at?:number;sha256?:string;published_at?:string;asset_size?:number;is_latest?:boolean};
 export type Log={timestamp:number;level:string;message:string};
 export type Metrics={source:string|null;sampled_at:number|string|null;proxies:{name:string;traffic_in_bytes:number|null;traffic_out_bytes:number|null;current_connections:number|null;status:string|null}[];warning?:string|null;counter_scope?:string;server_started_at?:number|null};
@@ -25,3 +25,7 @@ export function date(v:number|string|null|undefined){
  const d=new Date(typeof v==='number'&&v<100000000000?v*1000:v);return Number.isNaN(d.valueOf())?'—':d.toLocaleString('zh-CN',{hour12:false});
 }
 export function size(v:number|null|undefined){if(v===null||v===undefined||!Number.isFinite(v))return '—';const units=['B','KiB','MiB','GiB','TiB'];let i=0,n=v;while(n>=1024&&i<units.length-1){i++;n/=1024}return n.toFixed(i===0?0:1)+' '+units[i]}
+
+export type Backup={schema_version:number;redacted:boolean;profiles:Input[]};
+export type BackupImport={dry_run:boolean;imported:{id?:string;name:string}[];skipped:{name:string;reason:string}[];warnings:string[]};
+export type AppUpdate={current_version:string;latest_version:string|null;update_available:boolean;release_url:string|null;published_at:string|null;asset:{name:string;url:string;size:number;sha256:string;checksums_url:string|null}|null;status:string};

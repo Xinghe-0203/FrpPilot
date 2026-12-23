@@ -1,4 +1,6 @@
+mod app_updates;
 mod auth;
+mod backup;
 mod config;
 mod metrics;
 mod store;
@@ -9,10 +11,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use auth::Auth;
 use axum::{
     Json, Router,
-    extract::{Path as ApiPath, State},
+    extract::{Path as ApiPath, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
-    routing::{delete, get, patch, post, put},
+    routing::{delete, get, post},
 };
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -20,7 +22,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -62,6 +64,7 @@ struct App {
     supervisor: Supervisor,
     versions: VersionManager,
     root: PathBuf,
+    update_mode: app_updates::UpdateMode,
     shutdown: watch::Sender<bool>,
     mutation: Arc<Mutex<()>>,
     download: Arc<RwLock<DownloadState>>,
@@ -355,14 +358,9 @@ async fn runtime(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
     let mut all = current;
     for p in a.store.list().await {
         if !all.iter().any(|s| s.profile_id == p.id) {
-            all.push(RuntimeStatus {
-                profile_id: p.id,
-                state: "stopped".into(),
-                pid: None,
-                started_at: None,
-                last_error: None,
-                process_ready: false,
-            });
+            let mut status = RuntimeStatus::stopped(&p.id);
+            status.login_fail_exit = config::login_fail_exit(&p.config_toml).unwrap_or(true);
+            all.push(status);
         }
     }
     response(all)
@@ -490,6 +488,38 @@ async fn sample_metrics(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Va
     Ok(Json(v))
 }
 
+#[derive(Deserialize)]
+struct BackupQuery {
+    #[serde(default = "redacted_default")]
+    redacted: bool,
+}
+fn redacted_default() -> bool {
+    true
+}
+async fn export_profiles(
+    State(a): State<App>,
+    h: HeaderMap,
+    Query(q): Query<BackupQuery>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, false)?;
+    response(backup::export(&a.store, q.redacted).await?)
+}
+async fn import_profiles(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(req): Json<backup::ImportRequest>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, true)?;
+    let _g = a.mutation.lock().await;
+    ensure_running(&a)?;
+    response(backup::import(&a.store, req).await?)
+}
+async fn app_update(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
+    guard(&a, &h, false)?;
+    response(
+        tokio::select! {v=app_updates::check(a.update_mode)=>v?,_=cancelled(&a.shutdown)=>return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"Service is shutting down".into()))},
+    )
+}
 fn router(a: App) -> Router {
     let api = Router::new()
         .route("/health", get(health))
@@ -511,6 +541,12 @@ fn router(a: App) -> Router {
         .route("/profiles/{id}/logs", get(logs))
         .route("/profiles/{id}/client-status", get(client_status))
         .route("/runtime", get(runtime))
+        .route("/backup", get(export_profiles))
+        .route(
+            "/backup/import",
+            post(import_profiles).layer(axum::extract::DefaultBodyLimit::max(17 * 1024 * 1024)),
+        )
+        .route("/app-update", get(app_update))
         .route("/versions/installed", get(installed))
         .route("/versions/releases", get(releases))
         .route("/versions/status", get(versions_status))
@@ -572,6 +608,14 @@ async fn startup(a: App, auto_download: bool) {
         let _g = a.mutation.lock().await;
         if ensure_running(&a).is_err() {
             return;
+        }
+        if !a
+            .store
+            .get(&p.id)
+            .await
+            .is_ok_and(|p| p.enabled && p.auto_start)
+        {
+            continue;
         }
         if let Ok(p) = pinned_profile(&a, &p.id).await {
             if let Ok(exe) = a.versions.executable(&p.version).await {
@@ -644,7 +688,7 @@ where
     tokio::pin!(server);
     tokio::select! {r=&mut server=>{a.shutdown.send_replace(true);r?;},_=signal(desktop)=>{
      a.shutdown.send_replace(true);
-     if tokio::time::timeout(Duration::from_secs(18),&mut server).await.is_err(){tracing::warn!("HTTP drain deadline exceeded; proceeding with owned process cleanup");}
+     match tokio::time::timeout(Duration::from_secs(18),&mut server).await{Ok(r)=>r?,Err(_)=>tracing::warn!("HTTP drain deadline exceeded; proceeding with owned process cleanup")}
     }}
     Ok(())
 }
@@ -711,6 +755,13 @@ async fn main() -> Result<()> {
         supervisor: Supervisor::new(root.join("runtime")),
         versions: VersionManager::new(root.join("versions"))?,
         root: root.clone(),
+        update_mode: if args.desktop {
+            app_updates::UpdateMode::Desktop
+        } else if args.unix_socket.is_some() {
+            app_updates::UpdateMode::Nas
+        } else {
+            app_updates::UpdateMode::Web
+        },
         mutation: Arc::new(Mutex::new(())),
         download: Arc::new(RwLock::new(DownloadState {
             state: "idle".into(),
@@ -723,6 +774,7 @@ async fn main() -> Result<()> {
     // to the managed client (supervisor sanitizes its child environment).
     let api = router(a.clone());
     let background;
+    let server_result;
     if let Some(socket) = args.unix_socket {
         #[cfg(unix)]
         {
@@ -751,7 +803,7 @@ async fn main() -> Result<()> {
             {
                 let _ = fs::remove_file(socket);
             }
-            result?;
+            server_result = result;
         }
         #[cfg(not(unix))]
         {
@@ -765,13 +817,13 @@ async fn main() -> Result<()> {
             tracing::info!("initial credential file exists in private application directory")
         }
         background = tokio::spawn(startup(a.clone(), !args.no_auto_download));
-        serve_bounded(
+        server_result = serve_bounded(
             axum::serve(listener, api)
                 .with_graceful_shutdown(wait_shutdown(a.shutdown.subscribe())),
             &a,
             args.desktop,
         )
-        .await?;
+        .await;
     }
     background.abort();
     let _ = background.await;
@@ -782,5 +834,5 @@ async fn main() -> Result<()> {
         .await
         .context("process cleanup deadline exceeded")??;
     drop(lock);
-    Ok(())
+    server_result
 }

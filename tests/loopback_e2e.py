@@ -171,6 +171,7 @@ def main():
                 session = api("GET", "/session")
                 assert not session["authenticated"]
                 api("GET", "/profiles", expected=401)
+                api("GET", "/backup?redacted=false", expected=401)
                 api("POST", "/login", {"password": password})
                 session = api("GET", "/session")
                 assert session["authenticated"]
@@ -233,12 +234,34 @@ transport.useEncryption = true
                         return True
                     return False
                 eventually(stopped)
+                # Portable backup uses only user-owned profile configuration.
+                full = api("GET", "/backup?redacted=false")
+                assert full["schema_version"] == 1 and not full["redacted"]
+                assert token in json.dumps(full) and password not in json.dumps(full)
+                assert "id" not in full["profiles"][0]
+                redacted = api("GET", "/backup?redacted=true")
+                assert redacted["redacted"] and token not in json.dumps(redacted)
+                assert "example.invalid" in redacted["profiles"][0]["config_toml"]
+                request = {"backup":full,"dry_run":True,"duplicates":"rename"}
+                preview = api("POST", "/backup/import", request)
+                assert preview["dry_run"] and len(preview["imported"]) == 1
+                assert "id" not in preview["imported"][0]
+                assert len(api("GET", "/profiles")) == 1
+                request["dry_run"] = False
+                applied = api("POST", "/backup/import", request)
+                restored_id = applied["imported"][0]["id"]
+                assert restored_id != pid
+                restored = api("GET", f"/profiles/{restored_id}")
+                assert not restored["enabled"] and not restored["auto_start"]
+                assert restored["config_toml"] == config
+                assert len(api("GET", "/profiles")) == 2
+                api("DELETE", f"/profiles/{restored_id}")
                 api("DELETE", f"/profiles/{pid}")
                 profile_id = None
                 assert not api("GET", "/profiles")
                 api("POST", "/logout")
                 assert not api("GET", "/session")["authenticated"]
-                print("PASS: real frps/frpc TCP echo; TLS/compression/encryption; restart/stop; real frpc registration + frps Prometheus bytes; auth/CSRF; profile list privacy")
+                print("PASS: real frps/frpc TCP echo; TLS/compression/encryption; restart/stop; real frpc registration + frps Prometheus bytes; auth/CSRF; profile list privacy; backup export/import dry-run and disabled restoration")
             except BaseException:
                 # CI gets useful diagnostics without disclosing random credentials.
                 for name in ("frps.log", "pilot.log"):
