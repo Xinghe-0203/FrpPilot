@@ -1,0 +1,101 @@
+#!/bin/sh
+# fnOS executes lifecycle hooks using the package identity.
+set -eu
+umask 077
+: "${TRIM_APPDEST:?}" "${TRIM_PKGVAR:?}"
+[ "$(id -u)" -ne 0 ] || { echo "Refusing root execution" >&2; exit 1; }
+data="$TRIM_PKGVAR/pilot"
+bin="$(readlink -f "$TRIM_APPDEST/frp-pilot")"
+sock="$TRIM_APPDEST/app.sock"
+mkdir -p "$data"
+[ ! -L "$data" ] && [ "$(stat -c %u "$data")" = "$(id -u)" ] || exit 1
+chmod 700 "$data"
+pidfile="$data/service.pid"
+# Reject indirect lock paths; all service data is package-owned and private.
+lock="$data/lifecycle.lock"
+[ ! -L "$lock" ] || exit 1
+exec 9>"$lock"
+# Wait for concurrent lifecycle cleanup without overlapping operations.
+flock -w 105 9 || exit 1
+# Strip the comm field through the last ')' before indexing stat fields.
+proc_stat() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null; }
+read_identity() {
+  [ -f "$pidfile" ] && [ ! -L "$pidfile" ] || return 1
+  read -r pid stamp < "$pidfile" || return 1
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  case "$stamp" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$pid" -gt 1 ]
+}
+same_process() {
+  [ "$(stat -c %u "/proc/$pid" 2>/dev/null)" = "$(id -u)" ] || return 1
+  statline=$(proc_stat "$pid") || return 1
+  [ "$(printf '%s' "$statline" | cut -d ' ' -f 20)" = "$stamp" ] &&
+    [ "$(printf '%s' "$statline" | cut -d ' ' -f 1)" != Z ]
+}
+owned() {
+  read_identity && same_process && [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$bin" ]
+}
+wait_stopped() {
+  # 90 seconds, comfortably above the daemon's bounded drain/parallel cleanup contract.
+  for _ in $(seq 1 450); do
+    if ! same_process; then
+      [ ! -e "$sock" ] && [ ! -L "$sock" ] || {
+        echo "Original process exited but socket remains; manual inspection required." >&2
+        return 1
+      }
+      rm -f "$pidfile"
+      return 0
+    fi
+    sleep .2
+  done
+  echo "Service did not stop gracefully; refusing a forced kill or clearing ownership." >&2
+  return 1
+}
+case "${1:-}" in
+start)
+  if [ -e "$pidfile" ] || [ -L "$pidfile" ]; then
+    read_identity || { echo "Invalid ownership marker; manual inspection required." >&2; exit 1; }
+  fi
+  if read_identity && same_process; then
+    owned && [ -S "$sock" ] && exit 0
+    echo "Recorded process is still active or ownership is uncertain; refusing duplicate launch." >&2
+    exit 1
+  fi
+  # Refuse to guess a stale socket owner. Recovery is a local admin operation.
+  [ ! -e "$sock" ] && [ ! -L "$sock" ] || exit 1
+  [ -x "$bin" ] && [ ! -L "$TRIM_APPDEST/frp-pilot" ] || exit 1
+  [ ! -L "$data/service.log" ] && [ ! -L "$pidfile.new" ] || exit 1
+  # Do not inherit lifecycle lock into the service.
+  nohup "$bin" --unix-socket "$sock" --data-dir "$data" --cookie-path "/app/frppilot/" --secure-cookie </dev/null >>"$data/service.log" 2>&1 9>&- &
+  pid=$!
+  stamp=$(proc_stat "$pid" | cut -d ' ' -f 20)
+  [ -n "$stamp" ] || exit 1
+  printf '%s %s\n' "$pid" "$stamp" > "$pidfile.new"
+  mv -f "$pidfile.new" "$pidfile"
+  for _ in $(seq 1 150); do
+    if ! same_process; then break; fi
+    if owned && [ -S "$sock" ]; then exit 0; fi
+    sleep .2
+  done
+  if owned; then
+    kill -TERM "$pid"
+    wait_stopped || true
+  fi
+  exit 1
+  ;;
+stop)
+  if [ -e "$pidfile" ] || [ -L "$pidfile" ]; then
+    read_identity || { echo "Invalid ownership marker; manual inspection required." >&2; exit 1; }
+  fi
+  if read_identity && same_process; then
+    owned || { echo "Service executable identity changed; refusing to signal or clear ownership." >&2; exit 1; }
+    if ! kill -TERM "$pid"; then if same_process; then exit 1; fi; fi
+    wait_stopped
+    exit $?
+  fi
+  [ ! -e "$sock" ] && [ ! -L "$sock" ] || exit 1
+  rm -f "$pidfile"
+  ;;
+status) owned && [ -S "$sock" ] && exit 0; exit 3;;
+*) exit 1;;
+esac

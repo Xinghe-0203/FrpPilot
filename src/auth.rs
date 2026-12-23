@@ -1,0 +1,379 @@
+//! Local user authentication; no implicit trust of reverse proxy headers.
+use crate::store::{check_private_file, write_private_atomic};
+use anyhow::{Context, Result, anyhow, bail};
+use argon2::{
+    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
+    password_hash::{SaltString, rand_core::OsRng},
+};
+use axum::http::{HeaderMap, HeaderValue, header};
+use rand::{Rng, RngCore, distributions::Alphanumeric, rngs::OsRng as RandOs};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
+const MAX_SESSIONS: usize = 128;
+fn random() -> String {
+    let mut b = [0u8; 32];
+    RandOs.fill_bytes(&mut b);
+    hex::encode(b)
+}
+fn digest(s: &str) -> [u8; 32] {
+    Sha256::digest(s.as_bytes()).into()
+}
+fn eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+#[derive(Clone)]
+struct Session {
+    csrf: String,
+    expires: Instant,
+}
+#[derive(Clone)]
+pub struct Auth {
+    hash: Arc<Mutex<String>>,
+    path: PathBuf,
+    initial_path: PathBuf,
+    sessions: Arc<Mutex<HashMap<[u8; 32], Session>>>,
+    desktop: Arc<Mutex<Option<(String, Instant)>>>,
+    attempts: Arc<Mutex<Vec<Instant>>>,
+    cookie_path: String,
+    secure: bool,
+}
+#[derive(Serialize)]
+pub struct SessionView {
+    pub authenticated: bool,
+    pub csrf_token: Option<String>,
+    pub setup_required: bool,
+}
+impl Auth {
+    pub fn open(
+        root: &Path,
+        secret: Option<String>,
+        bootstrap: Option<String>,
+        cookie_path: String,
+        secure: bool,
+    ) -> Result<Self> {
+        if !cookie_path.starts_with('/') || cookie_path.contains([';', '\r', '\n']) {
+            bail!("invalid cookie path")
+        }
+        let path = root.join("admin-password.hash");
+        let initial_path = root.join("initial-admin-password.txt");
+        let hash = match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                check_private_file(&path)?;
+                let s = fs::read_to_string(&path)?;
+                PasswordHash::new(s.trim()).map_err(|_| anyhow!("invalid password hash"))?;
+                s.trim().to_owned()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let generated = secret.is_none();
+                let pw = secret.unwrap_or_else(|| {
+                    RandOs
+                        .sample_iter(&Alphanumeric)
+                        .take(32)
+                        .map(char::from)
+                        .collect()
+                });
+                if pw.len() < 12 || pw.len() > 256 {
+                    bail!("admin password must contain 12–256 bytes")
+                }
+                let salt = SaltString::generate(&mut OsRng);
+                let h = Argon2::default()
+                    .hash_password(pw.as_bytes(), &salt)
+                    .map_err(|_| anyhow!("password hashing failed"))?
+                    .to_string();
+                // A fresh headless installation gets a private one-time credential file.
+                if generated {
+                    write_private_atomic(&initial_path, pw.as_bytes())?;
+                }
+                write_private_atomic(&path, h.as_bytes())?;
+                h
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let bootstrap = bootstrap
+            .filter(|s| s.len() >= 32 && s.len() <= 256)
+            .map(|s| (s, Instant::now() + Duration::from_secs(120)));
+        Ok(Self {
+            hash: Arc::new(Mutex::new(hash)),
+            path,
+            initial_path,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            desktop: Arc::new(Mutex::new(bootstrap)),
+            attempts: Arc::new(Mutex::new(Vec::new())),
+            cookie_path,
+            secure,
+        })
+    }
+    fn cookie(headers: &HeaderMap) -> Option<String> {
+        headers
+            .get(header::COOKIE)?
+            .to_str()
+            .ok()?
+            .split(';')
+            .find_map(|x| {
+                let (k, v) = x.trim().split_once('=')?;
+                (k == "frppilot_session"
+                    && v.len() == 64
+                    && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| v.to_owned())
+            })
+    }
+    fn get(&self, headers: &HeaderMap) -> Option<Session> {
+        let k = digest(&Self::cookie(headers)?);
+        let mut m = self.sessions.lock().ok()?;
+        let t = Instant::now();
+        m.retain(|_, s| s.expires > t);
+        m.get(&k).cloned()
+    }
+    pub fn view(&self, h: &HeaderMap) -> SessionView {
+        let s = self.get(h);
+        SessionView {
+            authenticated: s.is_some(),
+            csrf_token: s.map(|s| s.csrf),
+            setup_required: false,
+        }
+    }
+    pub fn authorize(&self, headers: &HeaderMap, mutation: bool) -> Result<()> {
+        let s = self.get(headers).context("authentication required")?;
+        if mutation {
+            same_origin(headers)?;
+            let value = headers
+                .get("x-csrf-token")
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("");
+            if !eq(value, &s.csrf) {
+                bail!("invalid CSRF token")
+            }
+        }
+        Ok(())
+    }
+    fn issue(&self) -> Result<(HeaderValue, SessionView)> {
+        let token = random();
+        let csrf = random();
+        let mut m = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow!("session store busy"))?;
+        let now = Instant::now();
+        m.retain(|_, s| s.expires > now);
+        if m.len() >= MAX_SESSIONS {
+            bail!("too many active sessions")
+        }
+        m.insert(
+            digest(&token),
+            Session {
+                csrf: csrf.clone(),
+                expires: now + SESSION_TTL,
+            },
+        );
+        let suffix = if self.secure { "; Secure" } else { "" };
+        let cookie = HeaderValue::from_str(&format!(
+            "frppilot_session={token}; Path={}; HttpOnly; SameSite=Strict; Max-Age=43200{suffix}",
+            self.cookie_path
+        ))?;
+        Ok((
+            cookie,
+            SessionView {
+                authenticated: true,
+                csrf_token: Some(csrf),
+                setup_required: false,
+            },
+        ))
+    }
+    pub async fn login(
+        &self,
+        headers: &HeaderMap,
+        pw: String,
+    ) -> Result<(HeaderValue, SessionView)> {
+        same_origin(headers)?;
+        if pw.len() > 256 || pw.is_empty() {
+            bail!("invalid credentials")
+        }
+        {
+            let mut a = self
+                .attempts
+                .lock()
+                .map_err(|_| anyhow!("authentication unavailable"))?;
+            let now = Instant::now();
+            a.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+            if a.len() >= 12 {
+                bail!("too many attempts; wait one minute")
+            }
+            a.push(now);
+        }
+        let h = self
+            .hash
+            .lock()
+            .map_err(|_| anyhow!("authentication unavailable"))?
+            .clone();
+        let original = h.clone();
+        let ok = tokio::task::spawn_blocking(move || {
+            PasswordHash::new(&h)
+                .ok()
+                .is_some_and(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
+        })
+        .await?;
+        if !ok {
+            bail!("invalid credentials")
+        }
+        let current = self
+            .hash
+            .lock()
+            .map_err(|_| anyhow!("authentication unavailable"))?;
+        if *current != original {
+            bail!("password changed; sign in again")
+        }
+        self.attempts
+            .lock()
+            .map_err(|_| anyhow!("authentication unavailable"))?
+            .clear();
+        self.issue()
+    }
+    pub fn bootstrap(&self, t: &str) -> Result<HeaderValue> {
+        let _hash = self
+            .hash
+            .lock()
+            .map_err(|_| anyhow!("authentication unavailable"))?;
+        let mut b = self
+            .desktop
+            .lock()
+            .map_err(|_| anyhow!("bootstrap unavailable"))?;
+        if !b
+            .as_ref()
+            .is_some_and(|(x, expires)| *expires > Instant::now() && eq(x, t))
+        {
+            bail!("invalid or consumed desktop launch token")
+        }
+        *b = None;
+        let (c, _) = self.issue()?;
+        Ok(c)
+    }
+    pub fn logout(&self, headers: &HeaderMap) -> Result<HeaderValue> {
+        self.authorize(headers, true)?;
+        if let Some(v) = Self::cookie(headers) {
+            self.sessions
+                .lock()
+                .map_err(|_| anyhow!("session store busy"))?
+                .remove(&digest(&v));
+        }
+        let suffix = if self.secure { "; Secure" } else { "" };
+        Ok(HeaderValue::from_str(&format!(
+            "frppilot_session=; Path={}; HttpOnly; SameSite=Strict; Max-Age=0{suffix}",
+            self.cookie_path
+        ))?)
+    }
+    pub async fn change(&self, h: &HeaderMap, old: String, new: String) -> Result<()> {
+        self.authorize(h, true)?;
+        if old.is_empty() || old.len() > 256 {
+            bail!("invalid credentials")
+        }
+        if !(12..=256).contains(&new.len()) {
+            bail!("new password must contain 12–256 bytes")
+        }
+        let hash = self
+            .hash
+            .lock()
+            .map_err(|_| anyhow!("authentication unavailable"))?
+            .clone();
+        let previous = hash.clone();
+        let next = tokio::task::spawn_blocking(move || -> Result<String> {
+            let parsed = PasswordHash::new(&hash).map_err(|_| anyhow!("invalid password hash"))?;
+            Argon2::default()
+                .verify_password(old.as_bytes(), &parsed)
+                .map_err(|_| anyhow!("invalid credentials"))?;
+            Argon2::default()
+                .hash_password(new.as_bytes(), &SaltString::generate(&mut OsRng))
+                .map(|h| h.to_string())
+                .map_err(|_| anyhow!("password hashing failed"))
+        })
+        .await??;
+        let mut h = self
+            .hash
+            .lock()
+            .map_err(|_| anyhow!("authentication unavailable"))?;
+        if *h != previous {
+            bail!("password changed by another session; sign in again")
+        }
+        write_private_atomic(&self.path, next.as_bytes())?;
+        *h = next;
+        self.sessions
+            .lock()
+            .map_err(|_| anyhow!("session store busy"))?
+            .clear();
+        *self
+            .desktop
+            .lock()
+            .map_err(|_| anyhow!("bootstrap unavailable"))? = None;
+        if self.initial_path.exists() {
+            if let Err(e) = check_private_file(&self.initial_path)
+                .and_then(|_| fs::remove_file(&self.initial_path).map_err(Into::into))
+            {
+                tracing::warn!(error=%e,"old initial password file cleanup failed; credential is invalid")
+            }
+        }
+        Ok(())
+    }
+}
+// Browser-origin requests must be same host; no cross-origin browser access.
+// SameSite cookies, unguessable session/CSRF and no public setup route are
+// additional independent protections. Reverse proxies must preserve Host.
+pub fn same_origin(h: &HeaderMap) -> Result<()> {
+    if h.get("sec-fetch-site")
+        .and_then(|s| s.to_str().ok())
+        .is_some_and(|s| s == "cross-site")
+    {
+        bail!("cross-site request refused")
+    }
+    if let Some(o) = h.get(header::ORIGIN) {
+        let u = url::Url::parse(o.to_str()?).context("invalid request origin")?;
+        if !matches!(u.scheme(), "http" | "https")
+            || !u.username().is_empty()
+            || u.password().is_some()
+        {
+            bail!("invalid request origin")
+        }
+        let host = h
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("");
+        let expected = url::Url::parse(&format!("{}://{}", u.scheme(), host))
+            .context("invalid request host")?;
+        if expected.host() != u.host()
+            || expected.port_or_known_default() != u.port_or_known_default()
+            || !expected.username().is_empty()
+            || expected.password().is_some()
+        {
+            bail!("request origin mismatch")
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_cross_site_and_other_host() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://evil.invalid"),
+        );
+        assert!(same_origin(&h).is_err());
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8080"),
+        );
+        assert!(same_origin(&h).is_ok());
+        h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(same_origin(&h).is_err())
+    }
+}

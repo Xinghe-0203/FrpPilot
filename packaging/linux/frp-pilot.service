@@ -1,0 +1,21 @@
+[Unit]
+Description=FRP Pilot Web Management (per-user)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/frp-pilot --bind 127.0.0.1:8765 --data-dir %S/frp-pilot
+StateDirectory=frp-pilot
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=100
+KillMode=mixed
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=default.target

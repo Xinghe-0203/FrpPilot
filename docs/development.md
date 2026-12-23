@@ -1,0 +1,47 @@
+# 开发、构建与测试
+
+FRP Pilot 是独立实现的客户端管理器。Rust 负责持久化、认证、版本校验、官方 frpc 进程生命周期及监控；React/TypeScript/Vite 提供共享 Web UI；Tauri 启动本地管理器并呈现桌面界面。官方 frpc 负责实际数据面，管理服务不代理业务流量。
+
+## 数据流与控制面
+
+桌面 WebView、浏览器或 NAS 网关 → Rust Axum 管理 API → 私有配置、官方内核版本缓存、frpc 托管进程。
+
+业务访问端 → frps 映射端口 ↔ frpc ↔ 授权本地服务。FRP Pilot 仅从 frps 监控接口读取指标，不参与转发业务数据。
+
+## 开发顺序
+
+安装 Rust 稳定版（cargo）、Node.js LTS/npm、相应系统的 Tauri 构建依赖。参阅 [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)。以当前仓库的锁文件与 CI 配置为依赖版本依据。
+
+```sh
+cd web
+npm ci
+npm run build
+cd ..
+cargo test
+cargo build --release
+```
+
+进入 `desktop/` 使用该目录的构建配置生成桌面安装包；Linux Web 与 FPK 的构建及服务管理由 `packaging/` 中的脚本和 GitHub Actions 完成。发行平台、处理器架构、产物名称以同一 commit 的 CI 结果为准。
+
+## 真实集成测试
+
+```sh
+python3 tests/loopback_e2e.py --pilot target/release/frp-pilot
+```
+
+脚本在独立临时目录运行正式版本 `v0.72.1` 官方 frps（校验固定 SHA-256），通过 Pilot API 安装对应 frpc，在仅回环网络进行测试，不访问公网业务、不更改宿主网络配置。使用随机测试凭据和 TCP echo 验证实际转发，覆盖身份认证/CSRF、配置列表隐私、加密与压缩设置、启动/重启/停止、实际 frpc Admin 代理注册状态、实际 frps Prometheus 字节统计及日志脱敏。下载需要访问 GitHub，也可提供已下载的官方归档 `--archive`；脚本仍验证哈希。测试结束清理服务进程和临时数据。
+
+本地阶段验收：Linux x64 云端 debug 构建已实际执行 `python3 tests/loopback_e2e.py --pilot target/debug/frp-pilot --archive /tmp/frp-pilot-qa/frp_0.72.1_linux_amd64.tar.gz`（其中归档为官方 v0.72.1 下载文件），官方 v0.72.1 frps 固定归档校验、管理器真实下载官方 frpc、64 KiB TCP 二进制回显、TLS/压缩/代理加密设置、实际 frpc Admin 代理注册运行状态、真实 Prometheus 流入与流出统计、会话与 CSRF、复制/启停/重启/退出均通过。此结果并非 Windows、Linux ARM64、fnOS 或正式安装包验收证明。
+
+各平台额外验收：Windows 原生安装与 WebView2、登录与后台退出行为；Linux 桌面实际 WebKitGTK、包安装/卸载；Linux Web 权限、反代和中断恢复；fnOS 真机应用入口、服务管理、账号权限与备份恢复。运行单元测试不等于生产部署验收。
+
+## 发行要求
+
+1. 对同一提交运行后端、前端测试和真实回环网络 E2E。
+2. 原生目标平台分别构建并验收安装包、启停及退出，核对 SHA-256 与下载链接；不把交叉编译等同于原生运行。
+3. 发行版本号及 Git tag 对应实际源码。发布后不得覆盖同版本资产；修复通过新版本发布。
+4. README 截图应来自实际运行界面，脱敏；未配置的真实监控显示为不可用，不填假数据。
+
+## 技术文档
+
+[Rust](https://doc.rust-lang.org/book/) · [Tokio](https://tokio.rs/) · [Axum](https://docs.rs/axum/) · [React](https://react.dev/) · [TypeScript](https://www.typescriptlang.org/docs/) · [Vite](https://vite.dev/guide/) · [Tauri](https://v2.tauri.app/) · [GitHub Actions](https://docs.github.com/actions) · [GitHub Releases](https://docs.github.com/repositories/releasing-projects-on-github/about-releases) · [官方 FRP](https://github.com/fatedier/frp)。

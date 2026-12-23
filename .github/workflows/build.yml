@@ -1,0 +1,231 @@
+name: Native qualification
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows
+            arch: x64
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            platform: windows
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+          - runner: ubuntu-24.04
+            platform: linux
+            arch: x64
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # official v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # official v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            desktop/package-lock.json
+      - shell: bash
+        run: |
+          rustup toolchain install "1.100.1-${{ matrix.target }}" --profile minimal
+          rustup default "1.100.1-${{ matrix.target }}"
+          test "$(rustc --print host-tuple)" = "${{ matrix.target }}"
+      - if: matrix.platform == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb dbus-x11
+      - working-directory: web
+        run: npm ci && npm run build
+      - shell: bash
+        run: |
+          cargo test --locked --all-targets
+          cargo build --locked --release
+          python packaging/check_runtime.py "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
+          python tests/loopback_e2e.py --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
+          python packaging/prepare.py "${{ github.ref_type == 'tag' && github.ref_name || '-' }}"
+      - name: Verify fnOS lifecycle wrapper on Linux (not actual gateway acceptance)
+        if: matrix.platform == 'linux'
+        run: packaging/fnos/test-lifecycle.sh target/release/frp-pilot
+      - working-directory: desktop
+        run: cargo test --locked
+      - working-directory: desktop
+        run: npm ci --ignore-scripts
+      - if: matrix.platform == 'linux'
+        working-directory: desktop
+        run: npm run build:linux
+      - if: matrix.platform == 'windows'
+        working-directory: desktop
+        run: npm run build:windows
+      - if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p out/web
+          deb="$(find desktop/target/release/bundle/deb -name '*.deb' -type f)"
+          test -f "$deb"
+          test "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)"
+          sudo apt-get install -y "$PWD/$deb"
+          timeout 180s dbus-run-session -- xvfb-run -a frp-pilot-desktop --smoke-test
+          timeout 180s dbus-run-session -- xvfb-run -a frp-pilot-desktop --autostart-test
+          sudo apt-get install -y --reinstall "$PWD/$deb"
+          timeout 180s dbus-run-session -- xvfb-run -a frp-pilot-desktop --smoke-test
+          package="$(dpkg-deb -f "$deb" Package)"
+          sudo apt-get remove -y "$package"
+          if command -v frp-pilot-desktop; then echo "desktop executable left after uninstall"; exit 1; fi
+          cp "$deb" "out/FRP-Pilot-linux-${{ matrix.arch }}.deb"
+          cp target/release/frp-pilot packaging/linux/*.sh packaging/linux/frp-pilot.service packaging/linux/README.md out/web/
+          tar -C out/web -czf "out/FRP-Pilot-web-linux-${{ matrix.arch }}.tar.gz" .
+          rm -rf out/web
+      - name: Qualify installed Linux Web service (actual systemd user manager)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          for _ in $(seq 1 30); do
+            if systemctl --user show-environment >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          systemctl --user show-environment >/dev/null
+          testdir="$(mktemp -d)"
+          trap 'systemctl --user disable --now frp-pilot.service >/dev/null 2>&1 || true; rm -rf "$testdir"' EXIT
+          tar -C "$testdir" -xzf "out/FRP-Pilot-web-linux-${{ matrix.arch }}.tar.gz"
+          "$testdir/install-web.sh"
+          systemctl --user enable --now frp-pilot.service
+          for _ in $(seq 1 50); do
+            if curl --fail --silent --max-time 2 http://127.0.0.1:8765/api/v1/health > "$testdir/health.json"; then break; fi
+            sleep 1
+          done
+          systemctl --user is-active --quiet frp-pilot.service
+          python -c 'import json, sys; assert isinstance(json.load(open(sys.argv[1])), dict)' "$testdir/health.json"
+          state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/frp-pilot"
+          test "$(stat -c %a "$state_dir")" = 700
+          systemctl --user stop frp-pilot.service
+          "$testdir/install-web.sh"
+          systemctl --user enable --now frp-pilot.service
+          systemctl --user is-active --quiet frp-pilot.service
+          "$testdir/uninstall-web.sh"
+          test ! -e "$HOME/.local/bin/frp-pilot"
+          test -d "$state_dir"
+      - if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $setup=@(Get-ChildItem desktop/target/release/bundle/nsis/*.exe)
+          if($setup.Count -ne 1){throw "Expected one installer"}
+          $dest=Join-Path $env:LOCALAPPDATA 'FRP Pilot'
+          $p=Start-Process $setup[0].FullName -ArgumentList @('/S',"/D=$dest") -Wait -PassThru
+          if($p.ExitCode -ne 0){throw "Install failed"}
+          $exe=Join-Path $dest 'frp-pilot-desktop.exe'
+          if(-not(Test-Path $exe)){throw "Launcher not installed"}
+          $machineBytes=[IO.File]::ReadAllBytes($exe)
+          $peOffset=[BitConverter]::ToInt32($machineBytes,0x3c)
+          $machine=[BitConverter]::ToUInt16($machineBytes,$peOffset+4)
+          $expectedMachine=if ('${{ matrix.arch }}' -eq 'arm64') {0xaa64} else {0x8664}
+          if($machine -ne $expectedMachine){throw "Native PE machine mismatch"}
+          $smoke=Start-Process $exe -ArgumentList '--smoke-test' -PassThru
+          if(-not $smoke.WaitForExit(180000)){$smoke.Kill();throw "GUI smoke timed out"}
+          if($smoke.ExitCode -ne 0){throw "GUI smoke failed"}
+          $auto=Start-Process $exe -ArgumentList '--autostart-test' -PassThru
+          if(-not $auto.WaitForExit(180000)){$auto.Kill();throw "Autostart test timed out"}
+          if($auto.ExitCode -ne 0){throw "Autostart test failed"}
+          $again=Start-Process $setup[0].FullName -ArgumentList @('/S',"/D=$dest") -Wait -PassThru
+          if($again.ExitCode -ne 0){throw "Reinstall failed"}
+          $smoke2=Start-Process $exe -ArgumentList '--smoke-test' -PassThru
+          if(-not $smoke2.WaitForExit(180000)){$smoke2.Kill();throw "Reinstalled GUI smoke timed out"}
+          if($smoke2.ExitCode -ne 0){throw "Reinstalled GUI smoke failed"}
+          $uninstall=Join-Path $dest 'uninstall.exe' 
+          $u=Start-Process $uninstall -ArgumentList '/S' -Wait -PassThru
+          if($u.ExitCode -ne 0 -or (Test-Path $exe)){throw "Uninstall failed"}
+          New-Item out -ItemType Directory -Force
+          Copy-Item $setup[0].FullName "out/FRP-Pilot-windows-${{ matrix.arch }}.exe"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # official v4
+        with:
+          name: qualified-${{ matrix.platform }}-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: native
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # official v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # official v4
+        with:
+          pattern: qualified-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify immutable release inputs and package manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse "$tag^{commit}")" = "$(git rev-parse HEAD)"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo 'Release already exists; never replace published bytes.' >&2; exit 1
+          fi
+          cd release-assets
+          python - <<'PY'
+          import pathlib
+          expected = {f"FRP-Pilot-windows-{a}.exe" for a in ("x64","arm64")}
+          expected |= {f"FRP-Pilot-linux-{a}.deb" for a in ("x64","arm64")}
+          expected |= {f"FRP-Pilot-web-linux-{a}.tar.gz" for a in ("x64","arm64")}
+          actual = {p.name for p in pathlib.Path(".").iterdir() if p.is_file() and p.stat().st_size > 0}
+          assert actual == expected, (actual, expected)
+          PY
+          sha256sum * > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Publish exact verified assets (no FPK until separate NAS qualification)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          python - <<'PY'
+          import os, pathlib
+          tag=os.environ["GITHUB_REF_NAME"]
+          base=f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}"
+          lines=["## Downloads / 下载", "", "| Platform | x64 | ARM64 |", "| --- | --- | --- |"]
+          for platform, stem, suffix in (("Windows", "windows", ".exe"), ("Linux Desktop (DEB)", "linux", ".deb"), ("Linux Web", "web-linux", ".tar.gz")):
+              links=[f"[{arch}]({base}/FRP-Pilot-{stem}-{arch}{suffix})" for arch in ("x64","arm64")]
+              lines.append(f"| {platform} | {' | '.join(links)} |")
+          lines += ["", f"[SHA-256 checksum manifest]({base}/SHA256SUMS)", "",
+                    "Native Windows/Linux tests, installation and real loopback forwarding qualification passed for this commit.",
+                    "Installers are not claimed to be code signed. fnOS is not distributed in this release."]
+          pathlib.Path("release-notes.md").write_text("\n".join(lines)+"\n")
+          PY
+          gh release create "$tag" --verify-tag --draft --title "FRP Pilot $tag" --notes-file release-notes.md release-assets/*
+          gh release view "$tag" --json assets --jq '.assets[].name' | sort > /tmp/published-names
+          (cd release-assets; printf '%s\n' * | sort) > /tmp/expected-names
+          diff /tmp/expected-names /tmp/published-names
+          gh release download "$tag" --dir /tmp/release-verification
+          (cd /tmp/release-verification; sha256sum -c SHA256SUMS)
+          gh release edit "$tag" --draft=false

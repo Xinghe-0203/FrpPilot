@@ -1,0 +1,27 @@
+export type Session={csrf_token?:string;authenticated:boolean;setup_required:boolean};
+export type Profile={id:string;name:string;enabled:boolean;auto_start:boolean;version:string;config_toml?:string};
+export type Input=Omit<Profile,'id'|'config_toml'>&{config_toml:string};
+export type Runtime={profile_id:string;state:string;pid?:number|null;started_at?:number|null;last_error?:string|null;process_ready:boolean};
+export type Version={version:string;installed_at?:number;sha256?:string;published_at?:string;asset_size?:number;is_latest?:boolean};
+export type Log={timestamp:number;level:string;message:string};
+export type Metrics={source:string|null;sampled_at:number|string|null;proxies:{name:string;traffic_in_bytes:number|null;traffic_out_bytes:number|null;current_connections:number|null;status:string|null}[];warning?:string|null;counter_scope?:string;server_started_at?:number|null};
+export type Health={version:string;platform:string;arch:string;setup_required:boolean};
+export type MetricSettings={server_url:string;username:string;password?:string;has_password?:boolean};
+let token='';
+export function setToken(t?:string){token=t??''}
+export class ApiError extends Error{constructor(public status:number,message:string){super(message)}}
+export async function api<T>(path:string,method='GET',data?:unknown,signal?:AbortSignal):Promise<T>{
+ const headers:Record<string,string>={Accept:'application/json'};
+ if(data!==undefined)headers['Content-Type']='application/json';
+ if(method!=='GET'&&method!=='HEAD'&&token)headers['X-CSRF-Token']=token;
+ const r=await fetch(new URL('api/v1/'+path.replace(/^\//,''),document.baseURI),{method,credentials:'same-origin',headers,signal,...(data===undefined?{}:{body:JSON.stringify(data)})});
+ const body=r.status===204?null:await r.json().catch(()=>null);
+ if(!r.ok)throw new ApiError(r.status,body?.error??('HTTP '+r.status));
+ return body as T;
+}
+export const enc=encodeURIComponent;
+export function date(v:number|string|null|undefined){
+ if(v===null||v===undefined)return '—';
+ const d=new Date(typeof v==='number'&&v<100000000000?v*1000:v);return Number.isNaN(d.valueOf())?'—':d.toLocaleString('zh-CN',{hour12:false});
+}
+export function size(v:number|null|undefined){if(v===null||v===undefined||!Number.isFinite(v))return '—';const units=['B','KiB','MiB','GiB','TiB'];let i=0,n=v;while(n>=1024&&i<units.length-1){i++;n/=1024}return n.toFixed(i===0?0:1)+' '+units[i]}

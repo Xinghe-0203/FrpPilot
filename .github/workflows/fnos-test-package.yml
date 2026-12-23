@@ -1,0 +1,77 @@
+name: Build unsigned fnOS acceptance packages
+on:
+  workflow_dispatch:
+    inputs:
+      fnpack_version:
+        description: Official fnpack version (verify vendor download first)
+        required: true
+        type: string
+      fnpack_amd64_sha256:
+        description: Verified vendor fnpack Linux amd64 SHA256
+        required: true
+        type: string
+      fnpack_arm64_sha256:
+        description: Verified vendor fnpack Linux arm64 SHA256
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  candidate:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: x86
+            arch: amd64
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            platform: arm
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # official v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # official v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - working-directory: web
+        run: npm ci && npm run build
+      - run: |
+          rustup toolchain install "1.100.1-${{ matrix.target }}" --profile minimal
+          rustup default "1.100.1-${{ matrix.target }}"
+          test "$(rustc --print host-tuple)" = "${{ matrix.target }}"
+          cargo build --locked --release
+          python packaging/check_runtime.py target/release/frp-pilot
+          python tests/loopback_e2e.py --pilot target/release/frp-pilot
+          packaging/fnos/test-lifecycle.sh target/release/frp-pilot
+      - name: Download explicitly verified official fnpack
+        env:
+          PACK_VERSION: ${{ inputs.fnpack_version }}
+          PACK_DIGEST: ${{ matrix.arch == 'amd64' && inputs.fnpack_amd64_sha256 || inputs.fnpack_arm64_sha256 }}
+          PACK_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          [[ "$PACK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$PACK_DIGEST" =~ ^[a-fA-F0-9]{64}$ ]]
+          mkdir -p "$RUNNER_TEMP/frp-pilot-tools"
+          tool="$RUNNER_TEMP/frp-pilot-tools/fnpack"
+          curl --fail --silent --show-error --proto '=https' --max-time 120 "https://static2.fnnas.com/fnpack/fnpack-$PACK_VERSION-linux-$PACK_ARCH" -o "$tool"
+          printf '%s  %s\n' "$PACK_DIGEST" "$tool" | sha256sum -c -
+          chmod 700 "$tool"
+          echo "$RUNNER_TEMP/frp-pilot-tools" >> "$GITHUB_PATH"
+      - name: Build unsigned FPK for isolated NAS testing (not a stable release)
+        run: |
+          set -eu
+          version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          packaging/fnos/build.sh target/release/frp-pilot "${{ matrix.platform }}" "$version" out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # official v4
+        with:
+          name: fnos-unsigned-test-${{ matrix.platform }}
+          path: out/*
+          if-no-files-found: error

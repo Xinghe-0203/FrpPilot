@@ -1,0 +1,783 @@
+//! Small, durable private profile store. Writes are transactional and never expose
+//! partially serialized configurations. A profile's UUID is manager-owned.
+use crate::config;
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use uuid::Uuid;
+
+const MAX_PROFILES: usize = 128;
+const MAX_DB_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub auto_start: bool,
+    pub version: String,
+    pub config_toml: String,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileInput {
+    pub name: String,
+    pub enabled: bool,
+    pub auto_start: bool,
+    pub version: String,
+    pub config_toml: String,
+}
+
+impl Profile {
+    fn input(&self) -> ProfileInput {
+        ProfileInput {
+            name: self.name.clone(),
+            enabled: self.enabled,
+            auto_start: self.auto_start,
+            version: self.version.clone(),
+            config_toml: self.config_toml.clone(),
+        }
+    }
+}
+impl ProfileInput {
+    pub fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty()
+            || self.name.len() > 128
+            || self.name.chars().any(char::is_control)
+        {
+            bail!("profile name must be 1–128 characters without control characters");
+        }
+        if self.version != "latest" {
+            let parts: Vec<&str> = self.version.split('.').collect();
+            if parts.len() != 3
+                || parts.iter().any(|p| {
+                    p.is_empty()
+                        || p.len() > 6
+                        || !p.bytes().all(|b| b.is_ascii_digit())
+                        || (p.len() > 1 && p.starts_with('0'))
+                })
+            {
+                bail!("FRP version must be latest or a stable numeric version such as 0.72.1");
+            }
+        }
+        if self.auto_start && !self.enabled {
+            bail!("disabled profile cannot start automatically");
+        }
+        config::validate(&self.config_toml)?;
+        Ok(())
+    }
+    fn into_profile(self, id: String) -> Profile {
+        Profile {
+            id,
+            name: self.name.trim().into(),
+            enabled: self.enabled,
+            auto_start: self.auto_start,
+            version: self.version,
+            config_toml: self.config_toml,
+        }
+    }
+}
+
+pub fn validate_id(id: &str) -> Result<()> {
+    if Uuid::parse_str(id)
+        .map(|u| u.to_string() == id)
+        .unwrap_or(false)
+    {
+        Ok(())
+    } else {
+        bail!("invalid profile ID")
+    }
+}
+
+/// Prepare a manager-owned directory. Existing insecure directories are rejected,
+/// never chmodded or ACL-rewritten. New directories are private at creation.
+/// The caller must supply an app-owned root under a trusted parent.
+pub fn private_dir(path: &Path) -> Result<()> {
+    #[cfg(not(windows))]
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(path)
+            .context("create private data directory")?;
+    }
+    #[cfg(windows)]
+    win_privacy::create_private_dir(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        bail!("data path is not a regular directory");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            bail!("managed directory must not be a Windows reparse point");
+        }
+        win_privacy::check_path(path, true)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            bail!(
+                "managed directory must be owned by the current service user and mode 0700; will not chmod existing directories"
+            );
+        }
+    }
+    Ok(())
+}
+pub fn check_regular(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        bail!("not a regular managed file");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+        };
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            bail!("managed file must not be a Windows reparse point");
+        }
+        let file = fs::File::open(path)?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if info.nNumberOfLinks != 1 {
+            bail!("hardlinked managed file is not permitted");
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            bail!("hardlinked managed file is not permitted");
+        }
+    }
+    Ok(())
+}
+pub fn check_private_file(path: &Path) -> Result<()> {
+    check_regular(path)?;
+    #[cfg(windows)]
+    win_privacy::check_path(path, false)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            bail!("managed file must be owned by service user and mode 0600");
+        }
+    }
+    Ok(())
+}
+pub fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| anyhow!("file has no parent"))?;
+    private_dir(parent)?;
+    match fs::symlink_metadata(path) {
+        Ok(_) => check_private_file(path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    win_privacy::secure_new_file(temp.path())?;
+    temp.write_all(content)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    // The atomic replacement is already committed. On filesystems implementing
+    // directory fsync, also flush the directory entry. A post-commit failure must
+    // not cause the in-memory state to diverge from the replacement on disk.
+    #[cfg(unix)]
+    {
+        let _ = fs::File::open(parent).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
+/// Windows private storage check; no shell commands or interactive elevation.
+/// Administrators and SYSTEM are inherently privileged on Windows and remain
+/// allowed alongside the current process token's user SID.
+#[cfg(windows)]
+mod win_privacy {
+    use super::*;
+    use std::{
+        ffi::c_void,
+        os::windows::ffi::OsStrExt,
+        ptr::{null, null_mut},
+    };
+    use windows_sys::Win32::{
+        Foundation::{
+            CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_INSUFFICIENT_BUFFER,
+            HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        },
+        Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+            Authorization::{
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+            },
+            DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
+            GetSecurityDescriptorDacl, GetTokenInformation, INHERIT_ONLY_ACE, IsValidAcl,
+            IsValidSid, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+            TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerSid,
+            WinLocalSystemSid,
+        },
+        Storage::FileSystem::{
+            CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    struct Handle(HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    struct LocalAllocation(*mut c_void);
+    impl Drop for LocalAllocation {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+    fn last_error() -> anyhow::Error {
+        std::io::Error::last_os_error().into()
+    }
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain([0]).collect()
+    }
+    fn wide_str(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+    fn win_result(rc: u32) -> Result<()> {
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(rc as i32).into())
+        }
+    }
+    struct CurrentSid {
+        buf: Vec<usize>,
+    }
+    impl CurrentSid {
+        fn new() -> Result<Self> {
+            let mut raw = null_mut();
+            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+                return Err(last_error());
+            }
+            let token = Handle(raw);
+            let mut required = 0u32;
+            if unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut required) } != 0
+                || std::io::Error::last_os_error().raw_os_error()
+                    != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+                || required < std::mem::size_of::<TOKEN_USER>() as u32
+                || required > 64 * 1024
+            {
+                bail!("unable to retrieve current Windows user SID");
+            }
+            let mut buf = vec![0usize; (required as usize).div_ceil(std::mem::size_of::<usize>())];
+            if unsafe {
+                GetTokenInformation(
+                    token.0,
+                    TokenUser,
+                    buf.as_mut_ptr().cast(),
+                    required,
+                    &mut required,
+                )
+            } == 0
+            {
+                return Err(last_error());
+            }
+            let current = Self { buf };
+            if unsafe { IsValidSid(current.sid()) } == 0 {
+                bail!("invalid current Windows user SID");
+            }
+            Ok(current)
+        }
+        fn sid(&self) -> PSID {
+            unsafe { (*(self.buf.as_ptr() as *const TOKEN_USER)).User.Sid }
+        }
+        fn string(&self) -> Result<String> {
+            let mut raw = null_mut();
+            if unsafe { ConvertSidToStringSidW(self.sid(), &mut raw) } == 0 {
+                return Err(last_error());
+            }
+            let _allocation = LocalAllocation(raw.cast());
+            // SID text is a short Windows-generated, NUL-terminated identifier.
+            let mut n = 0;
+            while n < 256 && unsafe { *raw.add(n) } != 0 {
+                n += 1;
+            }
+            if n == 256 {
+                bail!("invalid Windows SID text");
+            }
+            String::from_utf16(unsafe { std::slice::from_raw_parts(raw, n) })
+                .context("invalid Windows SID text")
+        }
+        fn trusted(&self, sid: PSID) -> bool {
+            !sid.is_null()
+                && unsafe {
+                    IsValidSid(sid) != 0
+                        && (EqualSid(sid, self.sid()) != 0
+                            || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                            || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0)
+                }
+        }
+    }
+    fn new_descriptor(sddl: &str) -> Result<LocalAllocation> {
+        let mut raw: PSECURITY_DESCRIPTOR = null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide_str(sddl).as_ptr(),
+                SDDL_REVISION_1,
+                &mut raw,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(last_error());
+        }
+        Ok(LocalAllocation(raw))
+    }
+    fn private_descriptor(directory: bool) -> Result<LocalAllocation> {
+        let sid = CurrentSid::new()?.string()?;
+        let flags = if directory { "OICI" } else { "" };
+        new_descriptor(&format!(
+            "D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};FA;;;{sid})"
+        ))
+    }
+    pub(super) fn create_private_dir(path: &Path) -> Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if let Some(parent) = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && !p.exists())
+        {
+            create_private_dir(parent)?;
+        }
+        let descriptor = private_descriptor(true)?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        if unsafe { CreateDirectoryW(wide(path).as_ptr(), &attributes) } == 0 {
+            let e = std::io::Error::last_os_error();
+            if !matches!(e.raw_os_error(),Some(x) if x==ERROR_ALREADY_EXISTS as i32||x==ERROR_FILE_EXISTS as i32)
+            {
+                return Err(e).context("create private Windows data directory");
+            }
+        }
+        Ok(())
+    }
+    fn open_security(path: &Path, directory: bool, access: u32) -> Result<Handle> {
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT
+            | if directory {
+                FILE_FLAG_BACKUP_SEMANTICS
+            } else {
+                0
+            };
+        let raw = unsafe {
+            CreateFileW(
+                wide(path).as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                flags,
+                null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        Ok(Handle(raw))
+    }
+    fn check_handle(handle: &Handle, directory: bool) -> Result<()> {
+        let current = CurrentSid::new()?;
+        let mut owner: PSID = null_mut();
+        let mut acl: *mut ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        let result = unsafe {
+            GetSecurityInfo(
+                handle.0,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut acl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        let _allocation = LocalAllocation(descriptor);
+        win_result(result).context("read Windows storage owner and DACL")?;
+        if !current.trusted(owner) {
+            bail!(
+                "Windows managed storage owner is not the service user, SYSTEM or Administrators"
+            );
+        }
+        // NULL or absent DACL permits unrestricted access. Check actual ACL, not
+        // just whether the descriptor has a DACL-present flag.
+        if acl.is_null() || unsafe { IsValidAcl(acl) } == 0 {
+            bail!("Windows managed storage lacks a valid restrictive DACL");
+        }
+        let mut info: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe {
+            GetAclInformation(
+                acl,
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of_val(&info) as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return Err(last_error());
+        }
+        for index in 0..info.AceCount {
+            let mut raw = null_mut();
+            if unsafe { GetAce(acl, index, &mut raw) } == 0 || raw.is_null() {
+                return Err(last_error());
+            }
+            let header = unsafe { &*raw.cast::<ACE_HEADER>() };
+            match header.AceType {
+                0 => {
+                    // ACCESS_ALLOWED_ACE_TYPE
+                    let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+                    // A SID has an 8-byte header followed by 32-bit subauthorities.
+                    // Validate its full extent before passing it to native SID APIs.
+                    if (header.AceSize as usize) < sid_offset + 8 {
+                        bail!("malformed allow ACE");
+                    }
+                    let sid_raw = unsafe { raw.cast::<u8>().add(sid_offset) };
+                    let count = unsafe { *sid_raw.add(1) } as usize;
+                    if sid_offset + 8 + count * 4 > header.AceSize as usize {
+                        bail!("malformed allow ACE SID");
+                    }
+                    let sid = sid_raw.cast();
+                    let creator_inherit = directory
+                        && (header.AceFlags as u32 & INHERIT_ONLY_ACE != 0)
+                        && unsafe {
+                            IsValidSid(sid) != 0 && IsWellKnownSid(sid, WinCreatorOwnerSid) != 0
+                        };
+                    // Even inherited access on future files is forbidden for
+                    // broad principals; CREATOR OWNER inherit-only is safe here.
+                    if !current.trusted(sid) && !creator_inherit {
+                        bail!(
+                            "Windows managed storage grants access to an untrusted SID; choose a private directory"
+                        );
+                    }
+                }
+                1 => {} // ACCESS_DENIED_ACE_TYPE does not grant access
+                _ => bail!("unsupported Windows storage ACL entry; use a simple private DACL"),
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn check_path(path: &Path, directory: bool) -> Result<()> {
+        let handle = open_security(path, directory, READ_CONTROL)?;
+        check_handle(&handle, directory)
+    }
+    fn apply_descriptor(handle: &Handle, descriptor: &LocalAllocation) -> Result<()> {
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut acl = null_mut();
+        if unsafe {
+            GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut acl, &mut defaulted)
+        } == 0
+            || present == 0
+            || acl.is_null()
+        {
+            bail!("unable to construct private Windows DACL");
+        }
+        win_result(unsafe {
+            SetSecurityInfo(
+                handle.0,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                acl,
+                null(),
+            )
+        })
+        .context("secure newly created Windows file")
+    }
+    /// Only call for a brand-new file created by the current manager, before any
+    /// content is written; never use this to silently rewrite existing ACLs.
+    pub(super) fn secure_new_file(path: &Path) -> Result<()> {
+        let handle = open_security(path, false, READ_CONTROL | WRITE_DAC)?;
+        let descriptor = private_descriptor(false)?;
+        apply_descriptor(&handle, &descriptor)?;
+        check_handle(&handle, false)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn new_private_files_reject_broad_dacl() {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("private");
+            private_dir(&dir).unwrap();
+            let file = dir.join("settings");
+            write_private_atomic(&file, b"test secret").unwrap();
+            check_private_file(&file).unwrap();
+            let handle = open_security(&file, false, READ_CONTROL | WRITE_DAC).unwrap();
+            let broad = new_descriptor("D:P(A;;FA;;;WD)").unwrap();
+            apply_descriptor(&handle, &broad).unwrap();
+            assert!(check_private_file(&file).is_err());
+            // Restore test fixture ACL for clean temporary directory teardown.
+            apply_descriptor(&handle, &private_descriptor(false).unwrap()).unwrap();
+            assert!(check_private_file(&file).is_ok());
+        }
+        #[test]
+        fn existing_directory_with_broad_ace_rejected_not_repaired() {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("broad");
+            private_dir(&dir).unwrap();
+            let handle = open_security(&dir, true, READ_CONTROL | WRITE_DAC).unwrap();
+            apply_descriptor(&handle, &new_descriptor("D:P(A;OICI;FA;;;WD)").unwrap()).unwrap();
+            assert!(private_dir(&dir).is_err());
+            assert!(check_handle(&handle, true).is_err());
+            apply_descriptor(&handle, &private_descriptor(true).unwrap()).unwrap();
+            assert!(private_dir(&dir).is_ok());
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Store {
+    path: PathBuf,
+    profiles: Arc<Mutex<BTreeMap<String, Profile>>>,
+}
+impl Store {
+    pub fn open(root: PathBuf) -> Result<Self> {
+        private_dir(&root)?;
+        let path = root.join("profiles.json");
+        let mut profiles = BTreeMap::new();
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => {
+                check_private_file(&path)?;
+                let file = fs::File::open(&path)?;
+                let mut data = Vec::new();
+                file.take(MAX_DB_BYTES + 1).read_to_end(&mut data)?;
+                if data.len() as u64 > MAX_DB_BYTES {
+                    bail!("profile database exceeds storage limit");
+                }
+                let records: Vec<Profile> = serde_json::from_slice(&data)
+                    .map_err(|_| anyhow!("profile database invalid; not overwriting"))?;
+                if records.len() > MAX_PROFILES {
+                    bail!("too many stored profiles");
+                }
+                for profile in records {
+                    validate_id(&profile.id)?;
+                    profile.input().validate()?;
+                    if profiles.insert(profile.id.clone(), profile).is_some() {
+                        bail!("duplicate stored profile ID");
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            path,
+            profiles: Arc::new(Mutex::new(profiles)),
+        })
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Profile>> {
+        self.profiles.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub async fn list(&self) -> Vec<Profile> {
+        self.lock().values().cloned().collect()
+    }
+    pub async fn get(&self, id: &str) -> Result<Profile> {
+        validate_id(id)?;
+        self.lock()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow!("profile not found"))
+    }
+    async fn transaction<T: Send + 'static>(
+        &self,
+        mutate: impl FnOnce(&mut BTreeMap<String, Profile>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let s = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut current = s.lock();
+            let mut next = current.clone();
+            let result = mutate(&mut next)?;
+            if next.len() > MAX_PROFILES {
+                bail!("profile limit reached");
+            }
+            let records: Vec<_> = next.values().collect();
+            let data = serde_json::to_vec(&records)
+                .map_err(|_| anyhow!("unable to serialize profiles"))?;
+            if data.len() as u64 > MAX_DB_BYTES {
+                bail!("profile storage limit reached");
+            }
+            write_private_atomic(&s.path, &data).context("save private profiles")?;
+            *current = next;
+            Ok(result)
+        })
+        .await
+        .context("profile storage task failed")?
+    }
+    pub async fn create(&self, input: ProfileInput) -> Result<Profile> {
+        input.validate()?;
+        self.transaction(move |profiles| {
+            let mut id = Uuid::new_v4().to_string();
+            while profiles.contains_key(&id) {
+                id = Uuid::new_v4().to_string();
+            }
+            let p = input.into_profile(id.clone());
+            profiles.insert(id, p.clone());
+            Ok(p)
+        })
+        .await
+    }
+    pub async fn update(&self, id: &str, input: ProfileInput) -> Result<Profile> {
+        validate_id(id)?;
+        input.validate()?;
+        let id = id.to_owned();
+        self.transaction(move |profiles| {
+            if !profiles.contains_key(&id) {
+                bail!("profile not found");
+            }
+            let p = input.into_profile(id.clone());
+            profiles.insert(id, p.clone());
+            Ok(p)
+        })
+        .await
+    }
+    pub async fn delete(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        let id = id.to_owned();
+        self.transaction(move |profiles| {
+            profiles
+                .remove(&id)
+                .ok_or_else(|| anyhow!("profile not found"))?;
+            Ok(())
+        })
+        .await
+    }
+    pub async fn clone_profile(&self, id: &str) -> Result<Profile> {
+        let p = self.get(id).await?;
+        let mut input = p.input();
+        // A clone is safely disabled until reviewed; duplicate remote proxy names
+        // or ports would otherwise conflict with the still-running source.
+        input.name = format!("{} (copy)", input.name.chars().take(36).collect::<String>());
+        while input.name.len() > 128 {
+            input.name.pop();
+        }
+        input.enabled = false;
+        input.auto_start = false;
+        self.create(input).await
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn input() -> ProfileInput {
+        ProfileInput {
+            name: "test".into(),
+            enabled: true,
+            auto_start: false,
+            version: "latest".into(),
+            config_toml: "serverAddr='localhost'\n".into(),
+        }
+    }
+    #[tokio::test]
+    async fn durable_crud_and_clone() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path().join("store")).unwrap();
+        let a = s.create(input()).await.unwrap();
+        let c = s.clone_profile(&a.id).await.unwrap();
+        assert_ne!(a.id, c.id);
+        assert!(!c.enabled);
+        let mut update = input();
+        update.name = "new".into();
+        s.update(&a.id, update).await.unwrap();
+        let s = Store::open(d.path().join("store")).unwrap();
+        assert_eq!(s.get(&a.id).await.unwrap().name, "new");
+        s.delete(&a.id).await.unwrap();
+        assert!(s.get(&a.id).await.is_err());
+        assert_eq!(
+            Store::open(d.path().join("store"))
+                .unwrap()
+                .list()
+                .await
+                .len(),
+            1
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(d.path().join("store").join("profiles.json"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_existing_dir_not_chmodded() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("shared");
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_dir(&path).is_err());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+    #[tokio::test]
+    async fn invalid_update_does_not_modify_storage() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path().join("store")).unwrap();
+        let a = s.create(input()).await.unwrap();
+        let mut bad = input();
+        bad.version = "../evil".into();
+        assert!(s.update(&a.id, bad).await.is_err());
+        assert_eq!(s.get(&a.id).await.unwrap().version, "latest");
+        assert!(s.delete("../profiles.json").await.is_err());
+    }
+}

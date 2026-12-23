@@ -1,0 +1,12 @@
+/target/
+/web/node_modules/
+/web/dist/
+/desktop/target/
+/desktop/node_modules/
+.env
+*.log
+*.local
+*.db
+/data/
+/dist/
+/artifacts/

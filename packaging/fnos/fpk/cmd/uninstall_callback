@@ -1,0 +1,3 @@
+#!/bin/sh
+# Persistent data is deliberately preserved and managed by the service.
+exit 0

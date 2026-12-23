@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Real official frps/frpc integration, TCP local echo, authenticated Pilot API, isolated tempdir."""
+import argparse
+import hashlib
+import http.cookiejar
+import json
+import os
+import pathlib
+import platform
+import secrets
+import socket
+import socketserver
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.request
+import urllib.error
+import zipfile
+
+VERSION = "0.72.1"
+DIGESTS = {
+    ("Linux", "amd64"): "2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394",
+    ("Linux", "arm64"): "3e871c34999cc25a20078fe3ccd3e58c6bdd339abe7a07320c5431cb08f0ce2d",
+    ("Windows", "amd64"): "a84999c49c57a6a984b294b569b4432529a526d3772e213da21eb8a2802f4e25",
+    ("Windows", "arm64"): "3f32faa3c893a044372fd028f4fd52458d5b048337692d92bad812525e41a758",
+}
+
+
+def get_fixture(dst, archive=None):
+    system = platform.system()
+    arch = {"x86_64": "amd64", "AMD64": "amd64", "aarch64": "arm64", "ARM64": "arm64"}.get(platform.machine())
+    digest = DIGESTS[(system, arch)]
+    stem = f"frp_{VERSION}_{system.lower()}_{arch}"
+    suffix = ".zip" if system == "Windows" else ".tar.gz"
+    filename = stem + suffix
+    if archive is None:
+        archive = pathlib.Path(dst, filename)
+        url = f"https://github.com/fatedier/frp/releases/download/v{VERSION}/{filename}"
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "frp-pilot-e2e"}), timeout=120) as res:
+            body = res.read(100 * 1024 * 1024 + 1)
+        if len(body) > 100 * 1024 * 1024:
+            raise RuntimeError("Oversized upstream fixture")
+        archive.write_bytes(body)
+    with archive.open("rb") as stream:
+        actual_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if actual_digest != digest:
+        raise RuntimeError("Official pinned archive SHA-256 mismatch")
+    binary = "frps.exe" if system == "Windows" else "frps"
+    target = pathlib.Path(dst, binary)
+    if suffix == ".zip":
+        with zipfile.ZipFile(archive) as z:
+            target.write_bytes(z.read(f"{stem}/{binary}"))
+    else:
+        with tarfile.open(archive) as t:
+            member = t.getmember(f"{stem}/{binary}")
+            assert member.isfile(), "Expected regular binary"
+            with t.extractfile(member) as f:
+                target.write_bytes(f.read())
+    target.chmod(0o700)
+    assert VERSION in subprocess.check_output([str(target), "--version"], text=True)
+    return target
+
+
+def unused_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        while data := self.request.recv(65536):
+            self.request.sendall(data)
+
+
+def eventually(check, timeout=45):
+    end = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < end:
+        try:
+            if val := check():
+                return val
+        except (OSError, urllib.error.URLError, RuntimeError) as exc:
+            last = exc
+        time.sleep(0.25)
+    raise AssertionError(f"Condition not satisfied after {timeout}s: {last}")
+
+
+def terminate(p):
+    if p is None:
+        return
+    if p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(timeout=10)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pilot", type=pathlib.Path, default=pathlib.Path("target/release/frp-pilot") if os.name != "nt" else pathlib.Path("target/release/frp-pilot.exe"))
+    parser.add_argument("--archive", type=pathlib.Path, help="Optional cached official pinned archive; hash still verified")
+    args = parser.parse_args()
+    pilot = args.pilot.resolve(strict=True)
+    password = secrets.token_urlsafe(24)
+    token = secrets.token_urlsafe(24)
+    with tempfile.TemporaryDirectory(prefix="frp-pilot-e2e-") as tmp:
+        base = pathlib.Path(tmp)
+        frps = get_fixture(base, args.archive)
+        echo = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo)
+        echo.daemon_threads = True
+        thread = threading.Thread(target=echo.serve_forever, daemon=True)
+        thread.start()
+        server_port, remote_port, api_port, metrics_port = [unused_port() for _ in range(4)]
+        assert len({server_port, remote_port, api_port, metrics_port, echo.server_address[1]}) == 5
+        server_config = base / "frps.toml"
+        server_config.write_text(f'bindAddr = "127.0.0.1"\nproxyBindAddr = "127.0.0.1"\nbindPort = {server_port}\nauth.token = "{token}"\ntransport.tls.force = true\nwebServer.addr = "127.0.0.1"\nwebServer.port = {metrics_port}\nwebServer.user = "monitor"\nwebServer.password = "{password}"\nenablePrometheus = true\n', encoding="utf-8")
+        env = dict(os.environ, FRP_PILOT_PASSWORD=password)
+        manager, frps_proc = None, None
+        profile_id = None
+        url = f"http://127.0.0.1:{api_port}/api/v1"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        csrf = None
+
+        def api(method, path, payload=None, expected=None):
+            data = json.dumps(payload).encode() if payload is not None else None
+            req = urllib.request.Request(url+path, data=data, method=method)
+            req.add_header("Content-Type", "application/json")
+            req.add_header("Origin", f"http://127.0.0.1:{api_port}")
+            if csrf:
+                req.add_header("X-CSRF-Token", csrf)
+            try:
+                with opener.open(req, timeout=180) as res:
+                    if expected is not None:
+                        assert res.status == expected
+                    body = res.read()
+                    return json.loads(body) if body else None
+            except urllib.error.HTTPError as err:
+                if expected is not None and err.code == expected:
+                    return None
+                raise RuntimeError(f"{method} {path} returned HTTP {err.code}") from err
+
+        def connect(port):
+            with socket.create_connection(("127.0.0.1", port), 2):
+                return True
+
+        def forward():
+            payload = b"FRP Pilot official loopback test\x00" + secrets.token_bytes(65536)
+            with socket.create_connection(("127.0.0.1", remote_port), 2) as sock:
+                sock.settimeout(5)
+                sock.sendall(payload)
+                received = bytearray()
+                while len(received) < len(payload):
+                    data = sock.recv(65536)
+                    if not data:
+                        break
+                    received.extend(data)
+                return bytes(received) == payload
+
+        with (base/"frps.log").open("wb") as log1, (base/"pilot.log").open("wb") as log2:
+            try:
+                frps_proc = subprocess.Popen([str(frps), "-c", str(server_config)], stdout=log1, stderr=subprocess.STDOUT, cwd=base)
+                eventually(lambda: connect(server_port))
+                manager = subprocess.Popen([str(pilot), "--bind", f"127.0.0.1:{api_port}", "--data-dir", str(base/"pilot-data"), "--no-auto-download"], env=env, stdout=log2, stderr=subprocess.STDOUT)
+                eventually(lambda: api("GET", "/health"))
+                session = api("GET", "/session")
+                assert not session["authenticated"]
+                api("GET", "/profiles", expected=401)
+                api("POST", "/login", {"password": password})
+                session = api("GET", "/session")
+                assert session["authenticated"]
+                csrf = session["csrf_token"]
+                assert csrf
+                assert api("GET", "/metrics")["source"] == "unconfigured"
+                api("PUT", "/metrics/settings", {"server_url": f"http://127.0.0.1:{metrics_port}/metrics", "username": "monitor", "password": password})
+                assert password not in json.dumps(api("GET", "/metrics/settings"))
+                previous_csrf, csrf = csrf, None
+                api("POST", "/profiles", {"name":"blocked","enabled":False,"auto_start":False,"version":VERSION,"config_toml":"serverAddr = \"127.0.0.1\""}, expected=403)
+                csrf = previous_csrf
+                if not any(x["version"] == VERSION for x in api("GET", "/versions/installed")):
+                    api("POST", "/versions/install", {"version": VERSION})
+                    eventually(lambda: any(x["version"] == VERSION for x in api("GET", "/versions/installed")), timeout=180)
+                config = f'''serverAddr = "127.0.0.1"
+serverPort = {server_port}
+auth.token = "{token}"
+transport.tls.enable = true
+[[proxies]]
+name = "echo"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = {echo.server_address[1]}
+remotePort = {remote_port}
+transport.useCompression = true
+transport.useEncryption = true
+'''
+                profile = api("POST", "/profiles", {"name":"Loopback echo","enabled":True,"auto_start":False,"version":VERSION,"config_toml":config})
+                pid = profile_id = profile["id"]
+                assert "config_toml" not in api("GET", "/profiles")[0], "List must not expose secrets"
+                assert api("GET", "/profiles/"+pid)["config_toml"] == config
+                cloned = api("POST", f"/profiles/{pid}/clone")
+                assert cloned["id"] != pid and cloned["config_toml"] == config and not cloned["enabled"] and not cloned["auto_start"]
+                api("DELETE", f"/profiles/{cloned['id']}")
+                api("POST", f"/profiles/{pid}/start")
+                eventually(forward, timeout=30)
+                def registered_proxy():
+                    snapshot = api("GET", f"/profiles/{pid}/client-status")
+                    return snapshot["source"] == "frpc_admin_status" and any(
+                        p["name"] == "echo" and p["proxy_type"] == "tcp" and p["status"].lower() == "running"
+                        for p in snapshot["proxies"]
+                    )
+                eventually(registered_proxy, timeout=30)
+                def has_metrics():
+                    stats = api("GET", "/metrics")
+                    for proxy in stats["proxies"]:
+                        if proxy["name"] == "echo" and isinstance(proxy.get("traffic_in_bytes"), int) and proxy["traffic_in_bytes"] > 0 and isinstance(proxy.get("traffic_out_bytes"), int) and proxy["traffic_out_bytes"] > 0:
+                            return True
+                    return False
+                eventually(has_metrics, timeout=30)
+                assert any(s["profile_id"] == pid and s["state"] == "running" for s in api("GET", "/runtime"))
+                assert token not in json.dumps(api("GET", f"/profiles/{pid}/logs")), "Secret leaked in logs"
+                api("POST", f"/profiles/{pid}/restart")
+                eventually(forward, timeout=30)
+                api("POST", f"/profiles/{pid}/stop")
+                def stopped():
+                    try:
+                        connect(remote_port)
+                    except OSError:
+                        return True
+                    return False
+                eventually(stopped)
+                api("DELETE", f"/profiles/{pid}")
+                profile_id = None
+                assert not api("GET", "/profiles")
+                api("POST", "/logout")
+                assert not api("GET", "/session")["authenticated"]
+                print("PASS: real frps/frpc TCP echo; TLS/compression/encryption; restart/stop; real frpc registration + frps Prometheus bytes; auth/CSRF; profile list privacy")
+            except BaseException:
+                # CI gets useful diagnostics without disclosing random credentials.
+                for name in ("frps.log", "pilot.log"):
+                    diagnostic = (base/name).read_bytes()[-16000:].decode("utf-8", "replace")
+                    print(f"--- {name} (tail) ---", file=sys.stderr)
+                    print(diagnostic.replace(password, "[REDACTED]").replace(token, "[REDACTED]"), file=sys.stderr)
+                raise
+            finally:
+                # Stop through the control plane before terminating it, including
+                # on Windows where forced process termination is not graceful.
+                if profile_id is not None and csrf and manager and manager.poll() is None:
+                    try:
+                        api("POST", f"/profiles/{profile_id}/stop")
+                    except Exception:
+                        pass
+                terminate(manager)
+                terminate(frps_proc)
+                echo.shutdown()
+                echo.server_close()
+
+if __name__ == "__main__":
+    main()

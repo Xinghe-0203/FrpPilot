@@ -1,0 +1,12 @@
+{
+  "name": "frp-pilot-desktop-build",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build:linux": "tauri build --bundles deb -- --locked",
+    "build:windows": "tauri build --bundles nsis -- --locked"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
+  }
+}

@@ -1,0 +1,13 @@
+appname=frppilot
+version=0.1.0
+display_name=FRP Pilot
+desc=FRP client management and monitoring
+source=thirdparty
+platform=x86
+maintainer=FRP Pilot contributors
+os_min_version=1.2.0401
+desktop_uidir=ui
+desktop_applaunchname=frppilot.main
+ctl_stop=true
+checkport=false
+micro_app=true
