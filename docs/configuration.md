@@ -44,6 +44,18 @@ customDomains = ["web.example.com"]
 
 详细参数：[客户端配置](https://gofrp.org/zh-cn/docs/reference/client-configures/)、[代理配置](https://gofrp.org/zh-cn/docs/reference/proxy/)、[访问者配置](https://gofrp.org/zh-cn/docs/reference/visitor/)。
 
+### 已实际验证的协议
+
+Linux x64 云端 debug 构建使用官方 SHA-256 固定的 frps/frpc 0.72.1，在仅回环网络完成实际 TCP 回显、UDP 二进制回显、HTTP vhost 精确 Host 与路径响应（错误 Host 不转发）、STCP 独立客户端访问者的双向 TCP 数据，以及停止并删除配置后转发不可用的清理验证。以上测试均使用真实官方内核，其中 UDP、HTTP、STCP 测试配置启用了 frpc/frps TLS 及代理/访问者压缩、加密选项；不代表已独立测量加密强度或压缩率。
+
+协议回归命令（Linux 示例，官方归档可省略并由脚本下载，仍然验证固定 SHA-256）：
+
+```sh
+python3 tests/protocol_e2e.py --pilot target/debug/frp-pilot --archive /path/to/frp_0.72.1_linux_amd64.tar.gz
+```
+
+HTTPS vhost、SUDP、TCPMUX、XTCP/P2P 穿透及真实 NAT 网络环境尚未由这项测试验证；配置选项存在不等同于原生平台或复杂网络的生产验收。
+
 ## 传输与安全
 
 - `transport.tls.enable = true` 加密 frpc/frps 间链路（官方较新版本默认启用）；默认不等于验证服务器身份。frpc 0.72.0+ 可设置 `transport.tls.useSystemCa = true`，要求服务端配置系统信任的证书，并核对域名。

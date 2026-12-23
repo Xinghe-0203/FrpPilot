@@ -1,26 +1,115 @@
-# 状态与流量
+# 状态与流量监控
 
-## 数据来源与边界
+FRP Pilot 将本地客户端运行状态、FRPS 监控原始数据和经过归属校验的配置流量分开，避免把进程正常误认为业务可达，也避免将同名代理的历史流量错误归给当前配置。
 
-进程与日志由 FRP Pilot 本地采集。进程存活、服务器登录连接/重连和每个代理实际注册分别显示。进程 running 表示托管子进程仍在运行，不自动证明 frps 登录成功、所有代理成功或远端业务正常。FRP Pilot 自行生成并管理仅回环监听、随机凭据保护的 frpc Admin 接口，读取上游 `/api/status` 获取代理实际注册状态；此接口仅供管理器访问，用户配置中仍不允许自行开启 frpc Admin WebServer。如果 Admin 状态未就绪或读取失败则明确显示不可用。结合日志和真实业务请求检查；即便代理状态为 running，也不代表端到端业务访问已经验收。
+## 1. 运行与注册状态
 
-可在自己控制的 frps 上打开监控接口后填入监控设置。使用独立高强度密码，并使管理 API 只在受控网络可达。例如官方 Dashboard 的 Prometheus 模式：
+- **进程**：由管理器实际拥有的 frpc 子进程提供。
+- **连接**：根据 frpc 登录、断开、自动重连等事件判断。
+- **代理注册**：管理器使用仅监听回环地址、随机凭据保护的 frpc Admin 接口读取上游 `/api/status`。用户不得自行在托管配置中开启另一个 frpc Admin WebServer。
+- **业务可达**：需要实际访问映射服务判断。代理显示 running 并不证明公网、防火墙或应用业务可用。
+
+Admin 接口尚未就绪、失联或认证失败时，状态为未知或不可用，而不是凭进程 PID 推测成功。
+
+## 2. 开启 FRPS 监控
+
+在自己控制的服务器上按实际环境配置 Dashboard 和 Prometheus，例如：
 
 ```toml
 webServer.addr = "127.0.0.1"
 webServer.port = 7500
 webServer.user = "monitor"
-webServer.password = "替换为随机密码"
+webServer.password = "替换为独立随机密码"
 enablePrometheus = true
 ```
 
-通过受保护 HTTPS 反向代理或专用管理链路访问端点，不建议直接公开 Dashboard。服务器与管理器位于同一设备时可访问本地 HTTP 端点。若实际版本支持独立 `metricsServer`，应按[通用配置](https://gofrp.org/en/docs/reference/common/) 配置独立监控权限。监控凭据与客户端 Token 是不同认证信息。
+- Dashboard 凭据与 frpc 的 `auth.token` 无关，不应复用。
+- 管理器与 FRPS 同设备时，可以使用 `http://127.0.0.1:7500` 或 `http://127.0.0.1:7500/metrics`。
+- 远程服务器应通过可信 HTTPS 反向代理或受保护的管理链接访问。FRP Pilot 不允许向非回环地址发送明文 HTTP Dashboard 凭据，也不会跟随重定向或关闭 HTTPS 证书校验。
+- URL 不允许包含账号密码、查询字符串或片段；管理凭据保存在本地私有配置中，不通过设置接口回传密码。不要公开暴露 Dashboard 到互联网。
+- 单独的 Prometheus 端点如果没有 FRPS V2 Dashboard API，只能用于读取独立的原始指标，不能核实配置归属。多服务器模式要求同一受控 Dashboard origin 同时提供 `/metrics` 和 `/api/v2/proxies`。归属接口以 FRP v0.72.1 实际实现为基准；其他版本是否兼容需以实际结果为准。
 
-服务器统计一般按代理名称区分；不同客户端可能具有相同映射名或用户前缀，必须避免误将其他客户端数据归给当前配置。流入/流出方向以服务端指标语义为准，与网卡流量或运营商计费无法直接等价。TCP 字节统计通常在复制结束后更新，所以长期连接可能直到关闭才增加；不能把间隔差直接标成瞬时 WAN 吞吐。重启/重置 frps 后历史累计值可能变小。XTCP 直接连接数据不经过 frps，因此服务器侧未必观察得到。
+## 3. 多服务器监控源与配置绑定
 
-- 无监控设置：未知，不是 0。
-- 访问失败或认证失败：显示读取失败，修复后重试。
-- 流量数值：以服务器反馈的统计为准，不补造数值。
-- 现有连接数：服务器在采样时的状态，不是系统全局 TCP 数。
+为每一台要监控的 FRPS 建立独立监控源，填写便于识别的名称、Dashboard 地址及可选的 Dashboard 用户名和密码；然后将相应 FRP 配置**显式绑定**到该监控源。未绑定的配置显示未配置，不会根据服务器地址或代理短名称自动猜测。
 
-参考 [官方监控](https://gofrp.org/en/docs/features/common/monitor/) · [XTCP](https://gofrp.org/en/docs/features/xtcp/)。
+建议每份需要统计的客户端配置设置独立的 `clientID`。例如：
+
+```toml
+serverAddr = "frps.example.net"
+serverPort = 7000
+user = "home"
+clientID = "home-nas-01"
+
+[[proxies]]
+name = "web"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8080
+remotePort = 18080
+```
+
+- FRPC 的本地 Admin 接口报告原始名称 `web`，FRPS 注册名称为 `home.web`。管理器分别精确校验两侧名称和代理类型，不使用名称后缀匹配。
+- FRPS Prometheus 指标仅以 `name`、`type` 标识代理序列，不包含客户端所有者。FRP Pilot 额外读取 FRPS V2 接口的 `user`、`clientID`、注册状态和注册时间，并核对托管 frpc 的真实注册状态。
+- 同一监控源下，如果多份配置声明相同有效代理名，或复用同一个用户及客户端 ID，则视为归属冲突，不计算配置流量。不同独立监控源中的同名代理可分别统计。
+- 未填写明确的 `clientID`、代理未运行、身份不匹配、FRPS V2 不可用、监控读取失败、来源冲突时，当前配置归属无法验证，不显示伪造的流量。
+- 不要为同一台物理 FRPS 建立多个别名监控源。规范化后的重复 URL 会被拒绝，但不同域名或端口指向同一实际服务的情况无法自动识别，也不会据此给出所谓全网唯一流量总计。
+- 修改监控源 URL 后，如此前存有密码，必须明确填写新凭据或清除认证，避免将旧服务器密码误发给新服务器。删除监控源之前须解绑所有配置；删除配置时会同时清除其绑定。
+
+老的全局 `/metrics` 视图仍作为单一 FRPS 的原始代理序列监控，不等于多服务器配置归属统计。
+
+## 4. 流量数值分别代表什么
+
+| 指标 | 含义 |
+| --- | --- |
+| 服务器代理序列累计流量 | FRPS 当前进程按完整代理名和类型维护的累计字节数；同名代理被其他客户端重新注册时，可能包含旧所有者的历史流量。 |
+| 本配置观测流量增量 | 两次连续采样期间，在本地客户端、FRPS 当前所有者和注册代次均验证一致时，服务器计数的增加量。不是配置的历史总量。 |
+| 当前连接数 | FRPS 在采样时上报的该代理连接数，不是主机全部 TCP 套接字或用户数。 |
+| 未知 / 不完整 | 无监控源、不可验证身份、上游未报告指标、读取失败、直连绕过及其它无法完整观测的情况。未知不等于 0。 |
+
+首次采样只建立基线，不生成增量。监控源或绑定发生变化、FRPS 重启、代理重新注册、客户端重连、配置编辑、计数下降、注册身份变更、采样失败或相邻采样间隔超过 30 秒时，旧基线不再用于计算。连续成功采样时也只有可观察到的新增计数能够归属；不把应用未运行期间、历史流量或不可测流量补算给配置。
+
+只有一份配置内全部代理的增量都已确认且采样区间相同时，才显示该配置的完整区间汇总；否则显示覆盖情况而不是填零。不同来源、不同采样时间的值不可随意混加。
+
+### 重要限制
+
+- 流入和流出以 FRPS 指标的语义为准；数据统计通常处于 FRP 应用转发层，不是物理网卡字节数、运营商计费流量或压缩加密后的真实网络开销。
+- TCP 和 HTTP 字节统计可能在连接关闭后才更新；UDP 可按数据包更新。区间增量不能当作准确的实时 WAN 网速。
+- XTCP 的直接连接可能绕过 FRPS，FRPS 无法完整计量；因此不显示 XTCP 的假定总流量或连接数。
+- V2 所有者信息用于核对当前所有权，不证明某个同名代理从未被其他客户端用过。统计不是计费级审计；请勿将本地观测值用于结算。
+
+## 5. 接口和测试
+
+多服务器监控 API 均处于管理器登录认证保护下：
+
+| 操作 | API |
+| --- | --- |
+| 查看监控源、绑定（不返回密码） | `GET /api/v1/telemetry/settings` |
+| 新建监控源 | `POST /api/v1/telemetry/sources` |
+| 修改 / 删除监控源 | `PUT /api/v1/telemetry/sources/{id}` / `DELETE /api/v1/telemetry/sources/{id}` |
+| 绑定 / 解绑配置 | `PUT /api/v1/telemetry/bindings/{profile_id}`，JSON `{"source_id":"监控源 ID"}` / `{"source_id":null}` |
+| 获取监控快照 | `GET /api/v1/telemetry` |
+
+修改接口需要有效会话及 CSRF Token。修改监控源时可以不发送密码以保留同一地址的现有凭据；发送 `clear_password: true` 且不提供用户名和密码可清除认证。监控凭据不包含在便携配置备份中。
+
+真实端到端测试使用固定校验值的官方 FRP v0.72.1、随机认证凭据和本机回环网络，不操作外部 FRPS 或用户真实配置：
+
+```bash
+python tests/loopback_e2e.py --pilot target/release/frp-pilot
+```
+
+该测试覆盖登录权限、代理实际转发、原始计数、监控源管理和绑定、已验证增量及凭据隐私。模块还提供需要真实已校验官方 frpc/frps 二进制的两个独立 FRPS 隔离与所有者切换专项测试（不随普通离线单元测试运行）：
+
+```bash
+FRP_TEST_FRPC=/path/to/verified/frpc FRP_TEST_FRPS=/path/to/verified/frps \
+  cargo test telemetry::tests::two_frps_real_isolated_deltas -- --ignored --nocapture
+```
+
+## 上游参考
+
+- [FRP 官方监控文档](https://gofrp.org/en/docs/features/common/monitor/)
+- [FRP v0.72.1 Prometheus 指标实现](https://github.com/fatedier/frp/blob/v0.72.1/pkg/metrics/prometheus/server.go)
+- [FRP v0.72.1 内存统计与历史计数实现](https://github.com/fatedier/frp/blob/v0.72.1/pkg/metrics/mem/server.go)
+- [FRP v0.72.1 FRPS V2 归属接口](https://github.com/fatedier/frp/blob/v0.72.1/server/http/controller_v2.go)
+- [FRP v0.72.1 FRPC 注册状态接口](https://github.com/fatedier/frp/blob/v0.72.1/client/http/controller.go)
+- [FRP XTCP](https://gofrp.org/en/docs/features/xtcp/)

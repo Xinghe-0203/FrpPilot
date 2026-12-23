@@ -146,3 +146,63 @@ export type AppUpdate = {
   } | null;
   status: string;
 };
+
+export type TelemetrySource = {
+  id: string;
+  name: string;
+  server_url: string;
+  username: string | null;
+  has_password: boolean;
+};
+export type TelemetrySettings = {
+  sources: TelemetrySource[];
+  bindings: Record<string, string>;
+};
+export type TelemetrySourceInput = {
+  name: string;
+  server_url: string;
+  username?: string;
+  password?: string;
+  clear_password: boolean;
+};
+export type TelemetrySourceStatus = {
+  source_id: string;
+  name: string;
+  status: string;
+  sampled_at: number | null;
+  server_started_at: number | null;
+  warning: string | null;
+};
+export type TelemetryProfile = {
+  profile_id: string;
+  expected_proxies: number;
+  verified_proxies: number;
+  delta_coverage: number;
+  observed_delta_in_bytes: number | null;
+  observed_delta_out_bytes: number | null;
+};
+export type TelemetryProxy = {
+  profile_id: string;
+  source_id: string | null;
+  name: string;
+  effective_name: string;
+  proxy_type: string;
+  attribution: string;
+  warning: string | null;
+  status: string | null;
+  current_connections: number | null;
+  server_series_in_bytes: number | null;
+  server_series_out_bytes: number | null;
+  observed_delta_in_bytes: number | null;
+  observed_delta_out_bytes: number | null;
+  sampled_at: number | null;
+  interval_start_at: number | null;
+};
+export type TelemetrySnapshot = {
+  sampled_at: number;
+  sources: TelemetrySourceStatus[];
+  profiles: TelemetryProfile[];
+  proxies: TelemetryProxy[];
+  counter_scope: string;
+  warning: string;
+};

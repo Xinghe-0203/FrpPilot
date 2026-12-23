@@ -60,6 +60,8 @@ jobs:
           cargo build --locked --release
           python packaging/check_runtime.py "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
           python tests/loopback_e2e.py --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
+          python tests/protocol_e2e.py --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
+          python tests/first_launch_e2e.py --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
           python packaging/prepare.py "${{ github.ref_type == 'tag' && github.ref_name || '-' }}"
       - name: Exercise real web dashboard with Chromium (Linux x64)
         if: matrix.platform == 'linux' && matrix.arch == 'x64'
@@ -72,6 +74,7 @@ jobs:
           export SCREENSHOT_DIR="$RUNNER_TEMP/frp-pilot-browser"
           python web/tests/browser_fixture.py
           python web/tests/browser_forwarding.py
+          python web/tests/browser_telemetry.py
       - name: Verify fnOS lifecycle wrapper on Linux (not actual gateway acceptance)
         if: matrix.platform == 'linux'
         run: packaging/fnos/test-lifecycle.sh target/release/frp-pilot

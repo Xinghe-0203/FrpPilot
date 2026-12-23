@@ -108,6 +108,7 @@ def main():
     args = parser.parse_args()
     pilot = args.pilot.resolve(strict=True)
     password = secrets.token_urlsafe(24)
+    dashboard_password = secrets.token_urlsafe(24)
     token = secrets.token_urlsafe(24)
     with tempfile.TemporaryDirectory(prefix="frp-pilot-e2e-") as tmp:
         base = pathlib.Path(tmp)
@@ -119,7 +120,7 @@ def main():
         server_port, remote_port, api_port, metrics_port = [unused_port() for _ in range(4)]
         assert len({server_port, remote_port, api_port, metrics_port, echo.server_address[1]}) == 5
         server_config = base / "frps.toml"
-        server_config.write_text(f'bindAddr = "127.0.0.1"\nproxyBindAddr = "127.0.0.1"\nbindPort = {server_port}\nauth.token = "{token}"\ntransport.tls.force = true\nwebServer.addr = "127.0.0.1"\nwebServer.port = {metrics_port}\nwebServer.user = "monitor"\nwebServer.password = "{password}"\nenablePrometheus = true\n', encoding="utf-8")
+        server_config.write_text(f'bindAddr = "127.0.0.1"\nproxyBindAddr = "127.0.0.1"\nbindPort = {server_port}\nauth.token = "{token}"\ntransport.tls.force = true\nwebServer.addr = "127.0.0.1"\nwebServer.port = {metrics_port}\nwebServer.user = "monitor"\nwebServer.password = "{dashboard_password}"\nenablePrometheus = true\n', encoding="utf-8")
         env = dict(os.environ, FRP_PILOT_PASSWORD=password)
         manager, frps_proc = None, None
         profile_id = None
@@ -149,8 +150,9 @@ def main():
             with socket.create_connection(("127.0.0.1", port), 2):
                 return True
 
-        def forward():
-            payload = b"FRP Pilot official loopback test\x00" + secrets.token_bytes(65536)
+        def forward(payload=None):
+            if payload is None:
+                payload = b"FRP Pilot official loopback test\x00" + secrets.token_bytes(65536)
             with socket.create_connection(("127.0.0.1", remote_port), 2) as sock:
                 sock.settimeout(5)
                 sock.sendall(payload)
@@ -172,14 +174,17 @@ def main():
                 assert not session["authenticated"]
                 api("GET", "/profiles", expected=401)
                 api("GET", "/backup?redacted=false", expected=401)
+                api("GET", "/telemetry", expected=401)
+                api("GET", "/telemetry/settings", expected=401)
+                api("POST", "/telemetry/sources", {"name":"Unauthorized", "server_url":"http://127.0.0.1:1"}, expected=401)
                 api("POST", "/login", {"password": password})
                 session = api("GET", "/session")
                 assert session["authenticated"]
                 csrf = session["csrf_token"]
                 assert csrf
                 assert api("GET", "/metrics")["source"] == "unconfigured"
-                api("PUT", "/metrics/settings", {"server_url": f"http://127.0.0.1:{metrics_port}/metrics", "username": "monitor", "password": password})
-                assert password not in json.dumps(api("GET", "/metrics/settings"))
+                api("PUT", "/metrics/settings", {"server_url": f"http://127.0.0.1:{metrics_port}/metrics", "username": "monitor", "password": dashboard_password})
+                assert dashboard_password not in json.dumps(api("GET", "/metrics/settings"))
                 previous_csrf, csrf = csrf, None
                 api("POST", "/profiles", {"name":"blocked","enabled":False,"auto_start":False,"version":VERSION,"config_toml":"serverAddr = \"127.0.0.1\""}, expected=403)
                 csrf = previous_csrf
@@ -188,6 +193,7 @@ def main():
                     eventually(lambda: any(x["version"] == VERSION for x in api("GET", "/versions/installed")), timeout=180)
                 config = f'''serverAddr = "127.0.0.1"
 serverPort = {server_port}
+clientID = "frp-pilot-e2e-client"
 auth.token = "{token}"
 transport.tls.enable = true
 [[proxies]]
@@ -222,6 +228,47 @@ transport.useEncryption = true
                             return True
                     return False
                 eventually(has_metrics, timeout=30)
+                # Multi-server telemetry API: verify explicit source registration,
+                # real ownership, auth/privacy and exact observed traffic deltas.
+                source_payload = {"name":"Loopback dashboard","server_url":f"http://127.0.0.1:{metrics_port}/metrics",
+                                  "username":"monitor","password":dashboard_password}
+                previous_csrf, csrf = csrf, None
+                api("POST", "/telemetry/sources", source_payload, expected=403)
+                csrf = previous_csrf
+                source = api("POST", "/telemetry/sources", source_payload)
+                source_id = source["id"]
+                assert source["has_password"] and dashboard_password not in json.dumps(source)
+                source_settings = api("GET", "/telemetry/settings")
+                assert dashboard_password not in json.dumps(source_settings) and token not in json.dumps(source_settings)
+                updated = api("PUT", f"/telemetry/sources/{source_id}",
+                              {"name":"Renamed dashboard","server_url":source_payload["server_url"],"username":"monitor"})
+                assert updated["has_password"] and dashboard_password not in json.dumps(updated)
+                api("PUT", f"/telemetry/bindings/{pid}", {"source_id":source_id})
+                api("DELETE", f"/telemetry/sources/{source_id}", expected=400)
+                def telemetry_row():
+                    snap = api("GET", "/telemetry")
+                    assert dashboard_password not in json.dumps(snap) and token not in json.dumps(snap)
+                    rows = [r for r in snap["proxies"] if r["profile_id"] == pid and r["name"] == "echo"]
+                    return rows[0] if len(rows) == 1 else None
+                def verified_baseline():
+                    row = telemetry_row()
+                    return row if row and row["attribution"] == "verified_current_owner" and isinstance(row["server_series_in_bytes"], int) and isinstance(row["server_series_out_bytes"], int) else False
+                baseline = eventually(verified_baseline, timeout=30)
+                assert baseline["observed_delta_in_bytes"] is None and baseline["observed_delta_out_bytes"] is None
+                # Idempotent bind/unbind must not invalidate the established baseline.
+                api("PUT", f"/telemetry/bindings/{pid}", {"source_id":source_id})
+                api("PUT", f"/telemetry/bindings/{cloned['id']}", {"source_id":None})
+                payload = b"FRP Pilot telemetry exact test\x00" + secrets.token_bytes(32768)
+                assert forward(payload)
+                def observed_transfer():
+                    row = telemetry_row()
+                    return row if row and row["observed_delta_in_bytes"] == len(payload) and row["observed_delta_out_bytes"] == len(payload) else False
+                observed = eventually(observed_transfer, timeout=25)
+                assert observed["server_series_in_bytes"] >= baseline["server_series_in_bytes"] + len(payload)
+                api("PUT", f"/telemetry/bindings/{pid}", {"source_id":None})
+                api("DELETE", f"/telemetry/sources/{source_id}")
+                assert not api("GET", "/telemetry/settings")["sources"]
+                assert telemetry_row()["attribution"] == "unconfigured"
                 assert any(s["profile_id"] == pid and s["state"] == "running" for s in api("GET", "/runtime"))
                 assert token not in json.dumps(api("GET", f"/profiles/{pid}/logs")), "Secret leaked in logs"
                 api("POST", f"/profiles/{pid}/restart")
@@ -237,7 +284,7 @@ transport.useEncryption = true
                 # Portable backup uses only user-owned profile configuration.
                 full = api("GET", "/backup?redacted=false")
                 assert full["schema_version"] == 1 and not full["redacted"]
-                assert token in json.dumps(full) and password not in json.dumps(full)
+                assert token in json.dumps(full) and password not in json.dumps(full) and dashboard_password not in json.dumps(full)
                 assert "id" not in full["profiles"][0]
                 redacted = api("GET", "/backup?redacted=true")
                 assert redacted["redacted"] and token not in json.dumps(redacted)
@@ -256,18 +303,23 @@ transport.useEncryption = true
                 assert restored["config_toml"] == config
                 assert len(api("GET", "/profiles")) == 2
                 api("DELETE", f"/profiles/{restored_id}")
+                # Deleting a bound profile must also clear its source binding.
+                cleanup_source = api("POST", "/telemetry/sources", source_payload)["id"]
+                api("PUT", f"/telemetry/bindings/{pid}", {"source_id":cleanup_source})
                 api("DELETE", f"/profiles/{pid}")
                 profile_id = None
+                assert pid not in api("GET", "/telemetry/settings")["bindings"]
+                api("DELETE", f"/telemetry/sources/{cleanup_source}")
                 assert not api("GET", "/profiles")
                 api("POST", "/logout")
                 assert not api("GET", "/session")["authenticated"]
-                print("PASS: real frps/frpc TCP echo; TLS/compression/encryption; restart/stop; real frpc registration + frps Prometheus bytes; auth/CSRF; profile list privacy; backup export/import dry-run and disabled restoration")
+                print("PASS: real frps/frpc TCP echo; TLS/compression/encryption; restart/stop; real frpc registration + frps Prometheus bytes; ownership-verified telemetry exact deltas, source lifecycle and privacy; auth/CSRF; profile list privacy; backup export/import dry-run and disabled restoration")
             except BaseException:
                 # CI gets useful diagnostics without disclosing random credentials.
                 for name in ("frps.log", "pilot.log"):
                     diagnostic = (base/name).read_bytes()[-16000:].decode("utf-8", "replace")
                     print(f"--- {name} (tail) ---", file=sys.stderr)
-                    print(diagnostic.replace(password, "[REDACTED]").replace(token, "[REDACTED]"), file=sys.stderr)
+                    print(diagnostic.replace(password, "[REDACTED]").replace(dashboard_password, "[REDACTED]").replace(token, "[REDACTED]"), file=sys.stderr)
                 raise
             finally:
                 # Stop through the control plane before terminating it, including

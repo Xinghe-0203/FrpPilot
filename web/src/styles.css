@@ -1708,3 +1708,143 @@ body {
     right: 12px;
   }
 }
+/* Per-connection attribution uses the existing material palette and compact spacing. */
+.profile-telemetry {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-top: 12px;
+}
+.profile-telemetry .card-top {
+  border: 0;
+  margin: 0 0 8px;
+  padding: 0;
+  align-items: center;
+}
+.profile-telemetry .card-top h3 {
+  font-size: 13px;
+}
+.telemetry-bind {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.telemetry-bind .field {
+  flex: 1;
+}
+.telemetry-bind .btn {
+  min-height: 35px;
+}
+.telemetry-summary-title {
+  margin: 9px 0 7px;
+}
+.telemetry-usage {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 7px;
+  margin: 8px 0;
+}
+.telemetry-usage > div {
+  display: grid;
+  gap: 4px;
+  padding: 8px 9px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg) 38%, transparent);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+.telemetry-usage > div span {
+  font-size: 10px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  line-height: 1.3;
+}
+.telemetry-usage strong {
+  font-size: 15px;
+  letter-spacing: -0.3px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.telemetry-usage > div:first-child strong {
+  color: var(--chart-in);
+}
+.telemetry-usage > div:nth-child(2) strong {
+  color: var(--chart-out);
+}
+.telemetry-row-note {
+  display: block;
+  font-size: 10px;
+  color: var(--muted);
+  white-space: normal;
+  max-width: 220px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+.telemetry-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  margin-top: 8px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.telemetry-note svg {
+  margin-top: 3px;
+}
+.telemetry-source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.telemetry-source-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg) 32%, transparent);
+  border-radius: 10px;
+}
+.telemetry-source-row .telemetry-source-name {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+.telemetry-source-name strong {
+  font-size: 13px;
+}
+.telemetry-source-name small {
+  color: var(--muted);
+  font-size: 11px;
+}
+.telemetry-source-row .actions {
+  justify-content: flex-end;
+}
+@media (max-width: 1140px) {
+  .telemetry-usage {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 420px) {
+  .telemetry-bind {
+    flex-wrap: wrap;
+  }
+  .telemetry-bind .field {
+    flex-basis: 100%;
+  }
+  .telemetry-source-row {
+    flex-wrap: wrap;
+  }
+  .telemetry-source-row .actions {
+    width: 100%;
+  }
+  .telemetry-usage > div span {
+    font-size: 10px;
+  }
+}

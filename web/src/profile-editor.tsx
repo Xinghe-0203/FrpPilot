@@ -194,6 +194,36 @@ export function ProfileEditor({
                     required
                   />
                 </Field>
+                <Field
+                  label="FRP 用户 (user)"
+                  help="可选；服务器侧代理名可能带此前缀。"
+                >
+                  <input
+                    value={config.user ?? ""}
+                    onChange={(e) =>
+                      update((c) => {
+                        if (e.target.value) c.user = e.target.value;
+                        else delete c.user;
+                      })
+                    }
+                    maxLength={128}
+                  />
+                </Field>
+                <Field
+                  label="FRP 客户端标识 (clientID)"
+                  help="按连接流量需要唯一、稳定且显式设置的 clientID；不要与其他客户端共用。"
+                >
+                  <input
+                    value={config.clientID ?? ""}
+                    onChange={(e) =>
+                      update((c) => {
+                        if (e.target.value) c.clientID = e.target.value;
+                        else delete c.clientID;
+                      })
+                    }
+                    maxLength={128}
+                  />
+                </Field>
                 <Field label="认证方式">
                   <select
                     value={config.auth?.method ?? "token"}

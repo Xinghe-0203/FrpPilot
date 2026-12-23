@@ -28,6 +28,8 @@ FRP Pilot 使用官方 [frpc](https://github.com/fatedier/frp) 执行穿透，�
 | ![配置编辑](docs/screenshots/editor.png) | ![内核版本管理](docs/screenshots/versions.png) |
 | 运行日志 | 设置与备份 |
 | ![运行日志](docs/screenshots/logs.png) | ![设置与备份](docs/screenshots/settings.png) |
+| 多服务器归属流量 | 监控源管理 |
+| ![真实按连接观测流量](docs/screenshots/telemetry-connection.png) | ![监控源管理](docs/screenshots/telemetry-sources.png) |
 
 ## 从这里开始
 
@@ -48,11 +50,12 @@ FRP Pilot 使用官方 [frpc](https://github.com/fatedier/frp) 执行穿透，�
 - 按代理配置压缩、加密、带宽限制；全局 TLS 独立配置。
 - 后台进程与服务器连接状态分离：记录连接次数、上下线时间、认证失败，支持可控首连重试及官方 frpc 的断线恢复。
 - frpc 代理注册状态、诊断日志（过滤、暂停、脱敏导出）、版本与配置管理；可连接 frps 获取真实监控数据。
+- 多服务器监控源和连接显式关联：验证代理的当前客户端归属，分别展示各连接的观测区间流量增量、代理状态和未知数据覆盖率。
 - 全量配置备份、脱敏模板、导入预览、原子恢复（不覆盖原配置、不自动启动）。
 - FRP Pilot 自身检测 GitHub 正式发行版，提供匹配架构的官方链接与 SHA-256；不自动运行安装程序。
 - 同一 Web 界面服务于桌面、Linux 浏览器及 NAS 应用部署。
 
-**流量不是估算值。** 需要配置 frps 监控端点后才能读取服务器真实统计；连接中的 TCP 流量可能延迟到连接关闭才入账，XTCP 直连数据通常不经过 frps。未配置或读取失败时应显示不可用，而不是伪造数值。详见[监控数据](docs/monitoring.md)。
+**流量不是估算值。** 需要配置 frps 监控端点后才能读取服务器真实统计；连接中的 TCP 流量可能延迟到连接关闭才入账，XTCP 直连数据通常不经过 frps。同名代理的服务器累计值可能含上一任客户端的历史数据；按连接统计仅显示归属验证通过后的连续采样增量。未配置或读取失败时应显示不可用，而不是伪造数值。详见[监控数据](docs/monitoring.md)。
 
 ## 三步使用
 

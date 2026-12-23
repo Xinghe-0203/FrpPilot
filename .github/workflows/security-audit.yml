@@ -16,7 +16,7 @@ jobs:
   rust:
     name: RustSec (${{ matrix.label }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
@@ -29,12 +29,34 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # official v4
         with:
           persist-credentials: false
-      - name: Install the pinned official RustSec scanner
+      - name: Verify and install the pinned official RustSec scanner
+        shell: bash
         run: |
-          rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu --profile minimal
+          set -euo pipefail
+          umask 077
+          test "$(uname -m)" = x86_64
           cd "$RUNNER_TEMP"
-          cargo +1.100.1 install cargo-audit --version '=0.23.0' --locked
-          cargo audit --version
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+            --retry 2 --retry-all-errors --connect-timeout 15 --max-time 120 \
+            https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz \
+            -o cargo-audit.tgz
+          # SHA-256 recorded in the official GitHub release asset metadata.
+          printf '%s  cargo-audit.tgz\n' b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59 | sha256sum -c -
+          # Copy only the unique regular scanner binary to a fixed local filename.
+          # Never extract archive paths, permissions, links or arbitrary files.
+          python - <<'EXTRACT'
+          import pathlib, shutil, tarfile
+          destination = pathlib.Path("cargo-audit")
+          with tarfile.open("cargo-audit.tgz", "r:gz") as archive:
+              candidates = [entry for entry in archive.getmembers()
+                            if entry.isfile() and pathlib.PurePosixPath(entry.name).name == "cargo-audit"]
+              if len(candidates) != 1:
+                  raise SystemExit("expected exactly one regular scanner binary")
+              with archive.extractfile(candidates[0]) as source, destination.open("xb") as output:
+                  shutil.copyfileobj(source, output)
+          destination.chmod(0o700)
+          EXTRACT
+          test "$(./cargo-audit audit --version)" = "cargo-audit-audit 0.23.0"
       - name: Scan every locked Rust dependency against current RustSec advisories
         env:
           LOCKFILE: ${{ matrix.lock }}
@@ -42,7 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          cargo audit --file "$GITHUB_WORKSPACE/$LOCKFILE" --json > audit-rust.json
+          ./cargo-audit audit --file "$GITHUB_WORKSPACE/$LOCKFILE" --json > audit-rust.json
       - name: Preserve the full advisory report, including findings
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # official v4

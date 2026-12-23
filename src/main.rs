@@ -5,6 +5,7 @@ mod config;
 mod metrics;
 mod store;
 mod supervisor;
+mod telemetry;
 mod versions;
 mod web;
 use anyhow::{Context, Result, anyhow, bail};
@@ -62,6 +63,7 @@ struct App {
     auth: Auth,
     store: Store,
     supervisor: Supervisor,
+    telemetry: telemetry::TelemetryManager,
     versions: VersionManager,
     root: PathBuf,
     update_mode: app_updates::UpdateMode,
@@ -253,7 +255,13 @@ async fn delete_profile(
     a.supervisor.stop(&id).await?;
     a.store.delete(&id).await?;
     a.supervisor.forget(&id).await?;
-    response(json!({"ok":true}))
+    let warning = a
+        .telemetry
+        .bind(&id, None)
+        .await
+        .err()
+        .map(|_| "Profile deleted; remove stale telemetry binding in settings");
+    response(json!({"ok":true,"warning":warning}))
 }
 async fn clone_profile(
     State(a): State<App>,
@@ -567,6 +575,69 @@ async fn import_profiles(
     ensure_running(&a)?;
     response(backup::import(&a.store, req).await?)
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryBinding {
+    source_id: Option<String>,
+}
+async fn telemetry_settings(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
+    guard(&a, &h, false)?;
+    response(a.telemetry.settings().await)
+}
+async fn add_telemetry_source(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(i): Json<telemetry::SourceInput>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, true)?;
+    let _g = a.mutation.lock().await;
+    ensure_running(&a)?;
+    response(a.telemetry.create_source(i).await?)
+}
+async fn update_telemetry_source(
+    State(a): State<App>,
+    h: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+    Json(i): Json<telemetry::SourceInput>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, true)?;
+    let _g = a.mutation.lock().await;
+    ensure_running(&a)?;
+    response(a.telemetry.update_source(&id, i).await?)
+}
+async fn remove_telemetry_source(
+    State(a): State<App>,
+    h: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, true)?;
+    let _g = a.mutation.lock().await;
+    ensure_running(&a)?;
+    a.telemetry.remove_source(&id).await?;
+    response(json!({"ok":true}))
+}
+async fn bind_telemetry(
+    State(a): State<App>,
+    h: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+    Json(i): Json<TelemetryBinding>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, true)?;
+    let _g = a.mutation.lock().await;
+    ensure_running(&a)?;
+    if i.source_id.is_some() {
+        let _ = a.store.get(&id).await?;
+    }
+    a.telemetry.bind(&id, i.source_id.as_deref()).await?;
+    response(json!({"ok":true}))
+}
+async fn telemetry_sample(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
+    guard(&a, &h, false)?;
+    let profiles = a.store.list().await;
+    response(
+        tokio::select! {s=a.telemetry.sample(&profiles,&a.supervisor)=>s,_=cancelled(&a.shutdown)=>return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"Service is shutting down".into()))},
+    )
+}
 async fn app_update(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
     guard(&a, &h, false)?;
     response(
@@ -600,6 +671,17 @@ fn router(a: App) -> Router {
             post(import_profiles).layer(axum::extract::DefaultBodyLimit::max(17 * 1024 * 1024)),
         )
         .route("/app-update", get(app_update))
+        .route("/telemetry/settings", get(telemetry_settings))
+        .route("/telemetry/sources", post(add_telemetry_source))
+        .route(
+            "/telemetry/sources/{id}",
+            axum::routing::put(update_telemetry_source).delete(remove_telemetry_source),
+        )
+        .route(
+            "/telemetry/bindings/{id}",
+            axum::routing::put(bind_telemetry),
+        )
+        .route("/telemetry", get(telemetry_sample))
         .route("/versions/installed", get(installed))
         .route("/versions/releases", get(releases))
         .route("/versions/status", get(versions_status))
@@ -787,6 +869,7 @@ async fn main() -> Result<()> {
         shutdown,
         store: Store::open(root.join("profiles"))?,
         supervisor: Supervisor::new(root.join("runtime")),
+        telemetry: telemetry::TelemetryManager::new(root.join("telemetry.json"))?,
         versions: VersionManager::new(root.join("versions"))?,
         root: root.clone(),
         update_mode: if args.desktop {

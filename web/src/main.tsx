@@ -48,6 +48,7 @@ import {
   type Metrics,
   type MetricSettings,
   type Log,
+  type TelemetrySettings,
 } from "./api";
 import { defaultToml } from "./config";
 import {
@@ -79,6 +80,10 @@ import {
 } from "./components";
 import { ProfileEditor } from "./profile-editor";
 import { BackupPanel, AppUpdatePanel } from "./settings-panels";
+import {
+  TelemetrySourcesPanel,
+  ProfileTelemetryPanel,
+} from "./telemetry-panels";
 import "./styles.css";
 
 const nav = [
@@ -91,6 +96,9 @@ const nav = [
 type Page = (typeof nav)[number][0];
 function App() {
   const [selectedProfileId, setSelectedProfileId] = useState("");
+  const [telemetrySettings, setTelemetrySettings] =
+      useState<TelemetrySettings | null>(null),
+    [telemetrySettingsError, setTelemetrySettingsError] = useState("");
   const [settingsTab, setSettingsTab] = useState<
     "general" | "monitor" | "security" | "backup" | "about"
   >("general");
@@ -217,10 +225,47 @@ function App() {
       setMetrics(null);
       setSamples([]);
       setLogs([]);
+      setTelemetrySettings(null);
+      setTelemetrySettingsError("");
       return true;
     }
     return false;
   };
+  const refreshTelemetrySettings = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const v = await api<TelemetrySettings>(
+        "/telemetry/settings",
+        "GET",
+        undefined,
+        signal,
+      );
+      if (!signal?.aborted) {
+        setTelemetrySettings(v);
+        setTelemetrySettingsError("");
+      }
+    } catch (e) {
+      if (!signal?.aborted) {
+        if (!unauthorized(e))
+          setTelemetrySettingsError(redactDiagnostic(String(e)));
+        throw e;
+      }
+    }
+  }, []);
+  useEffect(() => {
+    if (!session?.authenticated) {
+      setTelemetrySettings(null);
+      setTelemetrySettingsError("");
+      return;
+    }
+    if (
+      page !== "profiles" &&
+      (page !== "settings" || settingsTab !== "monitor")
+    )
+      return;
+    const ctrl = new AbortController();
+    void refreshTelemetrySettings(ctrl.signal).catch(() => {});
+    return () => ctrl.abort();
+  }, [session?.authenticated, page, settingsTab, refreshTelemetrySettings]);
   // The installed-version endpoint verifies cached binaries. Keep it off the 3.5-second process poll.
   const refreshCatalog = useCallback(
     async (signal?: AbortSignal, force = false) => {
@@ -476,6 +521,7 @@ function App() {
     try {
       await fn();
       if (key !== "logout") await refresh();
+      if (key === "delete") await refreshTelemetrySettings().catch(() => {});
       if (["latest", "install", "remove"].includes(key))
         await refreshCatalog(undefined, true);
       setNotice({ kind: "success", text: message });
@@ -1268,6 +1314,17 @@ function App() {
                           </div>
                         )}
                       </div>
+                      <ProfileTelemetryPanel
+                        key={p.id}
+                        profileId={p.id}
+                        settings={telemetrySettings}
+                        settingsError={telemetrySettingsError}
+                        onRefresh={() => refreshTelemetrySettings()}
+                        onOpenSettings={() => {
+                          setSettingsTab("monitor");
+                          go("settings");
+                        }}
+                      />
                       {(r?.admin_ready ?? r?.process_ready) && (
                         <ClientRegistry id={p.id} />
                       )}
@@ -1809,7 +1866,7 @@ function App() {
               hidden={settingsTab !== "monitor"}
             >
               <Card
-                title="FRPS 监控数据源"
+                title="FRPS 全局统计 · 概览"
                 subtitle="填入您有权访问的 FRPS Dashboard URL 和账号；服务器全局统计未接入时不显示虚构统计。"
               >
                 <form
@@ -1973,6 +2030,14 @@ function App() {
                   </Field>
                 </div>
               </Card>
+              <div style={{ marginTop: 13 }}>
+                <TelemetrySourcesPanel
+                  profiles={profiles}
+                  settings={telemetrySettings}
+                  settingsError={telemetrySettingsError}
+                  onRefresh={() => refreshTelemetrySettings()}
+                />
+              </div>
             </div>
             <div
               className="settings-tabpanel"
