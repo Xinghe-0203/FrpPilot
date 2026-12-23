@@ -219,9 +219,31 @@ jobs:
           $smoke=Start-Process $exe -ArgumentList '--smoke-test' -PassThru
           if(-not $smoke.WaitForExit(180000)){$smoke.Kill();throw "GUI smoke timed out"}
           if($smoke.ExitCode -ne 0){throw "GUI smoke failed"}
-          $auto=Start-Process $exe -ArgumentList '--autostart-test' -PassThru
+          $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $normalData=[IO.Path]::Combine([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData),'io.frppilot.desktop','service')
+          $statusOutput=@(& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File desktop/src/windows_boot_task.ps1 -Operation Status -ExecutablePath $sidecar -DataDir $normalData -ExpectedSid $sid 2>&1)
+          $statusExit=$LASTEXITCODE
+          Write-Output "Direct Task Scheduler Status exit=$statusExit"
+          if($statusExit -eq 0) {
+            try {
+              $status=$statusOutput | ConvertFrom-Json
+              if($status.state -in @('missing','disabled','ready','queued','running')){Write-Output "Direct Task Scheduler state=$($status.state)"}
+            } catch { Write-Output 'Direct Task Scheduler Status output invalid' }
+          } else {
+            foreach($line in $statusOutput){
+              $safe=[string]$line
+              if($safe -match '^FRP_TASK_ERROR (preflight|identity|paths|scheduler|lookup|ownership|mutation|snapshot) -?[0-9]+$'){Write-Output $safe}
+              elseif($safe -match 'FullyQualifiedErrorId\s*:\s*([A-Za-z0-9_.-]{1,80})'){Write-Output "Direct Status error id=$($Matches[1])"}
+            }
+          }
+          $autoLog=Join-Path $env:RUNNER_TEMP 'frp-autostart-diagnostic.txt'
+          $auto=Start-Process $exe -ArgumentList '--autostart-test' -PassThru -RedirectStandardError $autoLog
           if(-not $auto.WaitForExit(180000)){$auto.Kill();throw "Autostart test timed out"}
-          if($auto.ExitCode -ne 0){throw "Autostart test failed"}
+          if(Test-Path $autoLog) {
+            Get-Content $autoLog -Tail 12 | ForEach-Object {if($_ -match '^(Autostart test:|Autostart test initial query failed:|Login autostart blocked:|Login autostart registration failed:|Task Scheduler operation failed:|Task Scheduler normal lookup failed:)'){Write-Output $_}}
+            Remove-Item $autoLog -Force
+          }
+          if($auto.ExitCode -ne 0){throw "Autostart test failed (exit=$($auto.ExitCode))"}
           $recovery=Start-Process $exe -ArgumentList '--recovery-test' -PassThru
           if(-not $recovery.WaitForExit(180000)){$recovery.Kill();throw "Recovery test timed out"}
           if($recovery.ExitCode -ne 0){throw "Recovery test failed"}

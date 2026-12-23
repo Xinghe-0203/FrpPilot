@@ -21,6 +21,7 @@ use windows_sys::Win32::{
     },
 };
 const SCRIPT: &str = include_str!("windows_boot_task.ps1");
+const NORMAL_GUARD: &str = include_str!("windows_boot_guard.ps1");
 // A timed-out COM/UAC operation may still have mutated the Scheduler. Block
 // any new mutation in this launcher; query only until user reopens and reviews.
 static MUTATION_UNCERTAIN: std::sync::atomic::AtomicBool =
@@ -77,7 +78,7 @@ fn command(
         super::windows_privacy::current_sid_string().map_err(|_| "无法验证 Windows 用户身份")?;
     let exe = executable.to_str().ok_or("程序路径无效")?;
     let dir = dir.to_str().ok_or("用户数据目录无效")?;
-    let script = format!("try {{ & {{\n{SCRIPT}\n}} -Operation {} -ExecutablePath {} -DataDir {} -ExpectedSid {} -TestId {}; exit 0 }} catch {{ exit 1 }}",
+    let script = format!("$script:FrpPhase='preflight'; try {{ & {{\n{SCRIPT}\n}} -Operation {} -ExecutablePath {} -DataDir {} -ExpectedSid {} -TestId {}; exit 0 }} catch {{ Write-Output ('FRP_TASK_ERROR '+$script:FrpPhase+' '+[string]$_.Exception.HResult); exit 1 }}",
         quote(operation.name()), quote(exe), quote(dir), quote(&sid), quote(test_id));
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let encoded = STANDARD.encode(bytes);
@@ -100,6 +101,55 @@ fn powershell() -> Result<PathBuf, &'static str> {
         .join("powershell.exe"))
 }
 
+/// Query the exact normal current-SID boot task without applying constraints
+/// that are relevant only when a task actually exists (S4U user/path checks).
+/// This is the same read-only lookup as the embedded installer guard.
+pub fn normal_task_exists() -> Result<bool, &'static str> {
+    let bytes: Vec<u8> = NORMAL_GUARD
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let encoded = STANDARD.encode(bytes);
+    let mut child = Command::new(powershell()?)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "无法查询系统计划任务")?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return match status.code() {
+                    Some(0) => Ok(false),
+                    Some(2) => Ok(true),
+                    _ => {
+                        eprintln!(
+                            "Task Scheduler normal lookup failed: exit={:?}",
+                            status.code()
+                        );
+                        Err("计划任务存在性查询失败；无法确认安全启动模式")
+                    }
+                }
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("计划任务存在性查询超时");
+            }
+        }
+    }
+}
+
 fn direct(encoded: &str, mutating: bool) -> Result<Snapshot, &'static str> {
     let mut child = Command::new(powershell()?)
         .args([
@@ -116,10 +166,9 @@ fn direct(encoded: &str, mutating: bool) -> Result<Snapshot, &'static str> {
         .spawn()
         .map_err(|_| "无法启动系统任务管理工具")?;
     let deadline = Instant::now() + Duration::from_secs(25);
-    loop {
+    let exited = loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return Err("计划任务操作失败或存在冲突登记"),
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
             _ => {
                 let _ = child.kill();
@@ -130,7 +179,7 @@ fn direct(encoded: &str, mutating: bool) -> Result<Snapshot, &'static str> {
                 return Err("计划任务操作超时，请重新检查状态");
             }
         }
-    }
+    };
     let mut bytes = Vec::new();
     child
         .stdout
@@ -141,6 +190,32 @@ fn direct(encoded: &str, mutating: bool) -> Result<Snapshot, &'static str> {
         .map_err(|_| "计划任务响应无效")?;
     if bytes.len() > 4096 {
         return Err("计划任务响应无效");
+    }
+    if !exited.success() {
+        // Only known static phase and numeric HRESULT, never raw exception,
+        // command line, user path or script output.
+        let line = String::from_utf8_lossy(&bytes);
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("FRP_TASK_ERROR") {
+            if let (Some(phase), Some(code)) = (fields.next(), fields.next()) {
+                if matches!(
+                    phase,
+                    "preflight"
+                        | "identity"
+                        | "paths"
+                        | "scheduler"
+                        | "lookup"
+                        | "ownership"
+                        | "mutation"
+                        | "snapshot"
+                ) && code.parse::<i32>().is_ok()
+                    && fields.next().is_none()
+                {
+                    eprintln!("Task Scheduler operation failed: phase={phase}, HRESULT={code}");
+                }
+            }
+        }
+        return Err("计划任务操作失败或存在冲突登记");
     }
     let state: Snapshot = serde_json::from_slice(&bytes).map_err(|_| "计划任务响应无效")?;
     if !matches!(

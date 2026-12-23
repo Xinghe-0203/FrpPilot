@@ -9,12 +9,16 @@ param(
 # executable always runs under the original current-user SID, S4U and LUA.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$script:FrpPhase = 'preflight'
+trap { Write-Output ('FRP_TASK_ERROR '+$script:FrpPhase+' '+[string]$_.Exception.HResult); exit 1 }
+$script:FrpPhase = 'identity'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value
 if ($sid -cne $ExpectedSid -or $sid -notmatch '^S-1-5-21-(\d+-){3}\d+$' -or $sid.EndsWith('-500')) {
     throw 'Current non-built-in user identity does not match intended task owner.'
 }
 if ($TestId -ne '' -and $TestId -cnotmatch '^[a-f0-9]{32}$') { throw 'Invalid isolated test ID.' }
+$script:FrpPhase = 'paths'
 $base = [IO.Path]::Combine([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData), 'io.frppilot.desktop')
 $expectedData = if ($TestId -eq '') { [IO.Path]::Combine($base,'service') } else { [IO.Path]::Combine($base, "boot-test-$TestId",'service') }
 $DataDir = [IO.Path]::GetFullPath($DataDir)
@@ -35,6 +39,7 @@ $argsString = '--desktop-background --bind 127.0.0.1:0 --data-dir "' + $DataDir 
 $workingDir = [IO.Path]::GetDirectoryName($ExecutablePath)
 $source = 'io.frppilot.desktop.boot.v1'
 $description = "FRP Pilot same-user pre-login manager ($sid)"
+$script:FrpPhase = 'scheduler'
 $scheduler = New-Object -ComObject 'Schedule.Service'
 $scheduler.Connect()
 $folder = $scheduler.GetFolder('\')
@@ -83,9 +88,12 @@ function Snapshot($Task, [bool]$Created) {
     $state = switch ($Task.State) { 1 {'disabled'} 2 {'queued'} 3 {'ready'} 4 {'running'} default {throw 'Unknown scheduled task state.'} }
     return @{state=$state;enabled=[bool]$Task.Enabled;created=$Created;result=[long]$Task.LastTaskResult;instances=[int]$Task.GetInstances(0).Count}
 }
+$script:FrpPhase = 'lookup'
 $task = Get-Task
+$script:FrpPhase = 'ownership'
 if ($null -ne $task) { Assert-Owned $task }
 $created = $false
+$script:FrpPhase = 'mutation'
 switch ($Operation) {
     'Status' { }
     'Register' {
@@ -153,4 +161,5 @@ switch ($Operation) {
         }
     }
 }
+$script:FrpPhase = 'snapshot'
 Snapshot $task $created | ConvertTo-Json -Compress

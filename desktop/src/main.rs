@@ -282,27 +282,47 @@ fn set_autostart<R: tauri::Runtime>(app: &tauri::AppHandle<R>, desired: bool) ->
     #[cfg(windows)]
     {
         if desired {
-            let state = app
-                .path()
-                .app_local_data_dir()
-                .ok()
-                .and_then(|root| executable().ok().map(|exe| (root.join("service"), exe)))
-                .and_then(|(root, exe)| {
-                    windows_boot_task::call(
+            let clear = match windows_boot_task::normal_task_exists() {
+                Ok(false) => Ok(true),
+                Ok(true) => (|| {
+                    let root = app
+                        .path()
+                        .app_local_data_dir()
+                        .map_err(|_| "无法读取本地数据目录")?
+                        .join("service");
+                    let exe = executable().map_err(|_| "无法定位程序")?;
+                    let state = windows_boot_task::call(
                         windows_boot_task::Operation::Status,
                         &exe,
                         &root,
                         "",
                         false,
-                    )
-                    .ok()
-                });
-            if !state.is_some_and(|s| !s.enabled && !s.active()) {
-                refresh_startup_tray(app);
-                return false;
+                    )?;
+                    Ok(!state.enabled && !state.active())
+                })(),
+                Err(error) => Err(error),
+            };
+            match clear {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!("Login autostart blocked: existing boot task is enabled or active");
+                    refresh_startup_tray(app);
+                    return false;
+                }
+                Err(error) => {
+                    eprintln!("Login autostart blocked: {error}");
+                    refresh_startup_tray(app);
+                    return false;
+                }
             }
         }
-        let result = windows_startup::set(&app.package_info().name, desired).is_ok();
+        let result = match windows_startup::set(&app.package_info().name, desired) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("Login autostart registration failed: {error}");
+                false
+            }
+        };
         refresh_startup_tray(app);
         return result;
     }
@@ -559,6 +579,15 @@ fn render_boot_status<R: tauri::Runtime>(app: &tauri::AppHandle<R>, result: Opti
             .map_err(|_| "无法读取本地数据目录")?
             .join("service");
         let exe = executable().map_err(|_| "无法定位程序")?;
+        if !windows_boot_task::normal_task_exists()? {
+            return Ok(windows_boot_task::Snapshot {
+                state: "missing".into(),
+                enabled: false,
+                created: false,
+                result: 0,
+                instances: 0,
+            });
+        }
         call(Operation::Status, &exe, &dir, "", false)
     })();
     let Some(w) = app.get_webview_window("preferences") else {
@@ -1220,8 +1249,18 @@ fn launch_or_attach(
     boot_test_id: &str,
 ) -> Result<(Backend, Url), Box<dyn std::error::Error>> {
     use windows_boot_task::{call, Operation};
-    if test || recovery_test {
+    if recovery_test {
         return launch(root, true);
+    }
+    if boot_test_id.is_empty()
+        && !windows_boot_task::normal_task_exists().map_err(std::io::Error::other)?
+    {
+        // Installed smoke uses the same normal-task absence decision, with
+        // only automatic upstream download suppressed for the fixture.
+        return launch(root, test);
+    }
+    if test {
+        return Err(std::io::Error::other("Installed smoke requires no normal boot task").into());
     }
     let exe = executable()?;
     let status =
@@ -1305,10 +1344,19 @@ fn main() {
             }
             if startup_test || startup_disable {
                 let result = if startup_test {
-                    let initial = startup_enabled(app.handle()).map_err(std::io::Error::other)?;
+                    let initial = match startup_enabled(app.handle()) {
+                        Ok(initial) => initial,
+                        Err(reason) => {
+                            eprintln!("Autostart test initial query failed: {reason}");
+                            app.handle().exit(4);
+                            return Ok(());
+                        }
+                    };
                     let verified = set_autostart(app.handle(), !initial);
                     let restored = set_autostart(app.handle(), initial);
-                    verified && restored && startup_enabled(app.handle()).ok() == Some(initial)
+                    let final_matches = startup_enabled(app.handle()).ok() == Some(initial);
+                    eprintln!("Autostart test: update_verified={verified}, restore_verified={restored}, original_state_matches={final_matches}");
+                    verified && restored && final_matches
                 } else {
                     set_autostart(app.handle(), false)
                 };
