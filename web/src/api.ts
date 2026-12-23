@@ -49,7 +49,9 @@ export type Version = {
   published_at?: string;
   asset_size?: number;
   is_latest?: boolean;
+  verification_source?:"github_api_digest"|"official_manifest_pending";
 };
+export type VersionProblem={version:string;reason:string;can_quarantine:boolean;blocked_by_profiles:boolean};
 export type Log = { timestamp: number; level: string; message: string };
 export type Metrics = {
   source: string | null;
@@ -108,6 +110,7 @@ export async function api<T>(
   const r = await fetch(apiUrl(path), {
     method,
     credentials: "same-origin",
+    cache:"no-store",
     headers,
     signal,
     ...(data === undefined ? {} : { body: JSON.stringify(data) }),

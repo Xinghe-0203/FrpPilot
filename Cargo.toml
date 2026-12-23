@@ -1,11 +1,12 @@
 [package]
 name = "frp-pilot"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 description = "Native FRP control plane for Windows, Linux and NAS"
 [dependencies]
 anyhow = "1"
+aho-corasick = "1.1"
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }

@@ -124,18 +124,24 @@ impl MetricsConfig {
     }
 }
 
-fn http_client() -> Result<Client> {
+pub(crate) fn http_client() -> Result<Client> {
     Client::builder()
         .no_proxy()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(3))
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(6))
         .build()
         .map_err(|_| anyhow!("could not initialize telemetry HTTP client"))
 }
 
-async fn fetch(url: Url, username: Option<&str>, password: Option<&str>) -> Result<Vec<u8>> {
-    let client = http_client()?;
+async fn fetch(
+    client: &Client,
+    url: Url,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<Vec<u8>> {
     let mut request = client.get(url).header("Accept-Encoding", "identity");
     if let Some(user) = username {
         request = request.basic_auth(user, password);
@@ -172,9 +178,22 @@ async fn fetch(url: Url, username: Option<&str>, password: Option<&str>) -> Resu
 
 /// The administrator supplies the endpoint and credentials; never expose as a public URL fetcher.
 pub async fn sample(config: &MetricsConfig) -> Result<MetricsSnapshot> {
+    sample_with_client(config, &http_client()?).await
+}
+
+pub(crate) async fn sample_with_client(
+    config: &MetricsConfig,
+    client: &Client,
+) -> Result<MetricsSnapshot> {
     config.validate()?;
     let url = endpoint(&config.server_url, "/metrics", false)?;
-    let body = fetch(url, config.username.as_deref(), config.password.as_deref()).await?;
+    let body = fetch(
+        client,
+        url,
+        config.username.as_deref(),
+        config.password.as_deref(),
+    )
+    .await?;
     let body =
         std::str::from_utf8(&body).map_err(|_| anyhow!("telemetry response is not UTF-8"))?;
     parse_metrics(body)
@@ -366,11 +385,24 @@ struct StatusEntry {
 /// Use only the manager-owned FRPC loopback admin origin. This samples proxy readiness,
 /// not traffic or actual end-to-end reachability; /healthz only proves listener response.
 pub async fn client_status(config: &MetricsConfig) -> Result<ClientSnapshot> {
+    client_status_with_client(config, &http_client()?).await
+}
+
+pub(crate) async fn client_status_with_client(
+    config: &MetricsConfig,
+    client: &Client,
+) -> Result<ClientSnapshot> {
     let url = endpoint(&config.server_url, "/api/status", true)?;
     if config.username.is_some() != config.password.is_some() {
         bail!("specify both client admin username and password, or neither");
     }
-    let body = fetch(url, config.username.as_deref(), config.password.as_deref()).await?;
+    let body = fetch(
+        client,
+        url,
+        config.username.as_deref(),
+        config.password.as_deref(),
+    )
+    .await?;
     let entries: BTreeMap<String, Vec<StatusEntry>> = serde_json::from_slice(&body)
         .map_err(|_| anyhow!("invalid client admin status response"))?;
     let mut proxies = Vec::new();

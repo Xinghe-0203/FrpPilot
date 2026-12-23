@@ -6,13 +6,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Cursor, Read},
+    io::{Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{io::AsyncReadExt, sync::Mutex};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    sync::Mutex,
+};
 use uuid::Uuid;
 
 const REPO_API: &str = "https://api.github.com/repos/fatedier/frp/releases";
@@ -21,6 +24,8 @@ const MAX_EXPANSION: u64 = 192 * 1024 * 1024;
 const MAX_BINARY: u64 = 64 * 1024 * 1024;
 const MAX_LICENSE: u64 = 256 * 1024;
 const MAX_API: u64 = 8 * 1024 * 1024;
+const MANIFEST_NAME: &str = "frp_sha256_checksums.txt";
+const MAX_MANIFEST: u64 = 64 * 1024;
 const MAX_ENTRIES: usize = 1024;
 const RELEASE_TTL: Duration = Duration::from_secs(300);
 
@@ -32,13 +37,36 @@ pub struct InstalledVersion {
     pub sha256: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct VersionProblem {
+    pub version: String,
+    pub reason: &'static str,
+    pub can_quarantine: bool,
+    pub blocked_by_profiles: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReleaseVersion {
     pub version: String,
     pub published_at: String,
     pub asset_size: u64,
-    pub sha256: String,
+    /// Omitted for legacy catalog entries until their official publisher
+    /// checksum manifest has been retrieved and validated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub verification_source: String,
     pub is_latest: bool,
+}
+
+struct ReleaseCandidate {
+    info: ReleaseVersion,
+    manifest: Option<ChecksumManifest>,
+}
+
+struct ChecksumManifest {
+    url: String,
+    size: u64,
+    digest: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -127,10 +155,21 @@ impl Platform {
         )
     }
 
-    fn verify_binary(self, b: &[u8]) -> Result<()> {
+    fn verify_binary(self, bytes: &[u8]) -> Result<()> {
+        self.verify_header(&mut Cursor::new(bytes), bytes.len() as u64)
+    }
+
+    /// Check ELF/PE machine type using only small fixed headers. PE header
+    /// offsets are bounded by the actual file length, not used as allocations.
+    fn verify_header(self, reader: &mut (impl Read + Seek), size: u64) -> Result<()> {
+        let mut b = [0u8; 64];
+        reader.seek(SeekFrom::Start(0))?;
+        reader
+            .read_exact(&mut b)
+            .context("Truncated executable header")?;
         match self.os {
             "linux" => {
-                ensure!(b.len() >= 64 && &b[..4] == b"\x7fELF", "Invalid ELF header");
+                ensure!(&b[..4] == b"\x7fELF", "Invalid ELF header");
                 ensure!(
                     b[4] == 2 && b[5] == 1 && b[6] == 1,
                     "Expected 64-bit little-endian ELF"
@@ -142,22 +181,23 @@ impl Platform {
                 ensure!(machine == expected, "Wrong ELF architecture");
             }
             "windows" => {
-                ensure!(b.len() >= 64 && &b[..2] == b"MZ", "Invalid PE header");
-                let off = u32::from_le_bytes(b[60..64].try_into().unwrap()) as usize;
+                ensure!(&b[..2] == b"MZ", "Invalid PE header");
+                let off = u32::from_le_bytes([b[60], b[61], b[62], b[63]]) as u64;
                 let end = off.checked_add(26).context("Invalid PE offset")?;
-                ensure!(
-                    off >= 64 && end <= b.len() && &b[off..off + 4] == b"PE\0\0",
-                    "Invalid PE signature"
-                );
-                let machine = u16::from_le_bytes([b[off + 4], b[off + 5]]);
+                ensure!(off >= 64 && end <= size, "Invalid PE header offset");
+                reader.seek(SeekFrom::Start(off))?;
+                let mut pe = [0u8; 26];
+                reader.read_exact(&mut pe).context("Truncated PE header")?;
+                ensure!(&pe[..4] == b"PE\0\0", "Invalid PE signature");
+                let machine = u16::from_le_bytes([pe[4], pe[5]]);
                 let expected = if self.arch == "amd64" { 0x8664 } else { 0xaa64 };
                 ensure!(machine == expected, "Wrong PE architecture");
-                let characteristics = u16::from_le_bytes([b[off + 22], b[off + 23]]);
+                let characteristics = u16::from_le_bytes([pe[22], pe[23]]);
                 ensure!(
                     characteristics & 0x0002 != 0 && characteristics & 0x2000 == 0,
                     "PE file is not an executable"
                 );
-                ensure!(&b[off + 24..off + 26] == b"\x0b\x02", "Expected PE32+");
+                ensure!(&pe[24..26] == b"\x0b\x02", "Expected PE32+");
             }
             _ => unreachable!(),
         }
@@ -222,22 +262,14 @@ impl VersionManager {
         let root = self.root.clone();
         let platform = self.platform;
         tokio::task::spawn_blocking(move || {
-            safe_dir(&root)?;
             let mut versions = Vec::new();
-            for entry in fs::read_dir(&root)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                let Ok(version) = canonical_version(name) else {
-                    continue;
-                };
+            for (version, path) in installed_candidates(&root)? {
                 // A broken directory is never presented as a usable version.
-                if let Ok(receipt) = validate_installed(&entry.path(), &version, platform) {
-                    versions.push((Version::parse(&version)?, receipt.installed));
+                if let Ok(receipt) = validate_installed(&path, &version.to_string(), platform) {
+                    versions.push(receipt.installed);
                 }
             }
-            versions.sort_by(|a, b| b.0.cmp(&a.0));
-            Ok(versions.into_iter().map(|(_, v)| v).collect())
+            Ok(versions)
         })
         .await?
     }
@@ -263,11 +295,11 @@ impl VersionManager {
         let latest_version = latest.version.clone();
         releases.retain(|r| r.tag_name != format!("v{latest_version}"));
         let mut output = vec![latest];
-        output.extend(
-            releases
-                .into_iter()
-                .filter_map(|r| release_info(r, self.platform, false).ok()),
-        );
+        output.extend(releases.into_iter().filter_map(|r| {
+            release_info(r, self.platform, false)
+                .ok()
+                .map(|entry| entry.info)
+        }));
         output.sort_by(|a, b| {
             Version::parse(&b.version)
                 .unwrap()
@@ -285,12 +317,37 @@ impl VersionManager {
             format!("{REPO_API}/tags/v{}", canonical_version(version)?)
         };
         let release = self.fetch_json::<GithubRelease>(&url).await?;
-        let info = release_info(release, self.platform, version == "latest")?;
+        let mut candidate = release_info(release, self.platform, version == "latest")?;
         ensure!(
-            version == "latest" || info.version == version,
+            version == "latest" || candidate.info.version == version,
             "Unexpected upstream release version"
         );
-        Ok(info)
+        if let Some(manifest) = candidate.manifest {
+            let bytes = request_bytes(
+                self.client.get(&manifest.url),
+                manifest.size,
+                FetchPhase::Manifest,
+            )
+            .await?;
+            ensure!(
+                bytes.len() as u64 == manifest.size,
+                "Official FRP checksum manifest size mismatch"
+            );
+            if let Some(hash) = manifest.digest {
+                verify_digest(&bytes, &hash)
+                    .context("Official FRP checksum manifest SHA-256 mismatch")?;
+            }
+            candidate.info.sha256 = Some(manifest_hash(
+                &bytes,
+                &self.platform.asset(&candidate.info.version),
+            )?);
+            candidate.info.verification_source = "official_publisher_manifest".into();
+        }
+        ensure!(
+            candidate.info.sha256.is_some(),
+            "No verified official FRP archive checksum"
+        );
+        Ok(candidate.info)
     }
 
     async fn fetch_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
@@ -307,7 +364,7 @@ impl VersionManager {
 
     async fn install_inner(&self, version: &str) -> Result<InstalledVersion> {
         // Serialize downloads, but do not block existing-version reads while networking.
-        let _install_guard = self.install_lock.lock().await;
+        let install_guard = self.install_lock.clone().lock_owned().await;
         let version = if version == "latest" {
             version.to_owned()
         } else {
@@ -316,7 +373,7 @@ impl VersionManager {
         if version != "latest" {
             let path = self.root.join(&version);
             let _guard = self.mutation.lock().await;
-            if fs::symlink_metadata(&path).is_ok() {
+            if path_present(&path)? {
                 return self.validate_path(path, version).await.map(|r| r.installed);
             }
         }
@@ -324,7 +381,7 @@ impl VersionManager {
         let final_dir = self.root.join(&info.version);
         {
             let _guard = self.mutation.lock().await;
-            if fs::symlink_metadata(&final_dir).is_ok() {
+            if path_present(&final_dir)? {
                 return self
                     .validate_path(final_dir, info.version)
                     .await
@@ -332,29 +389,43 @@ impl VersionManager {
             }
         }
 
-        let url = Url::parse(&self.platform.url(&info.version))?;
-        let bytes =
-            request_bytes(self.client.get(url), info.asset_size, FetchPhase::Archive).await?;
         ensure!(
-            bytes.len() as u64 == info.asset_size,
-            "Upstream archive size mismatch"
+            info.sha256.as_deref().is_some_and(valid_digest),
+            "No verified official archive checksum"
         );
-        verify_digest(&bytes, &info.sha256)?;
+        let url = Url::parse(&self.platform.url(&info.version))?;
+        // Download the compressed archive into an anonymous private disk file.
+        // Never retain both archive and executable payloads in RAM. Verify
+        // the actual downloaded disk bytes in the extraction task before parsing.
+        let archive = download_archive(&self.root, self.client.get(url), info.asset_size).await?;
 
         let root = self.root.clone();
         let platform = self.platform;
         let selected = info.clone();
-        let (stage, receipt) = tokio::task::spawn_blocking(move || {
+        let (stage, receipt, install_guard) = tokio::task::spawn_blocking(move || {
             safe_dir(&root)?;
+            let mut archive = archive;
+            verify_file_digest(
+                &mut archive,
+                selected.asset_size,
+                MAX_ARCHIVE,
+                selected
+                    .sha256
+                    .as_deref()
+                    .context("No verified official archive checksum")?,
+            )?;
+            archive.seek(SeekFrom::Start(0))?;
             let stage = Stage::new(&root)?;
-            let (binary, license) = unpack(&bytes, &selected.version, platform)?;
+            let (binary, license) = unpack_reader(archive, &selected.version, platform)?;
             platform.verify_binary(&binary)?;
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let receipt = Receipt {
                 installed: InstalledVersion {
                     version: selected.version,
                     installed_at: now,
-                    sha256: selected.sha256,
+                    sha256: selected
+                        .sha256
+                        .context("No verified official archive checksum")?,
                 },
                 binary_sha256: digest(&binary),
             };
@@ -366,7 +437,7 @@ impl VersionManager {
                 false,
             )?;
             validate_installed(&stage.path, &receipt.installed.version, platform)?;
-            Ok::<_, anyhow::Error>((stage, receipt))
+            Ok::<_, anyhow::Error>((stage, receipt, install_guard))
         })
         .await??;
 
@@ -378,14 +449,17 @@ impl VersionManager {
         // either it returns the stage to us or cleans it via Drop.
         let platform = self.platform;
         let version = info.version.clone();
-        let stage = tokio::spawn(async move {
+        // Retain the owned installation lock with both detached operations:
+        // cancellation must not allow another installer while extraction or
+        // native version verification of this stage is still running.
+        let (stage, _install_guard) = tokio::spawn(async move {
             validate_native_version(&stage.path.join(platform.executable), &version).await?;
-            Ok::<_, anyhow::Error>(stage)
+            Ok::<_, anyhow::Error>((stage, install_guard))
         })
         .await??;
         let _guard = self.mutation.lock().await;
         ensure!(
-            fs::symlink_metadata(&final_dir).is_err(),
+            !path_present(&final_dir)?,
             "Version appeared concurrently; retry installation"
         );
         // A same-filesystem directory rename exposes a complete version or nothing.
@@ -407,19 +481,112 @@ impl VersionManager {
     /// No network or automatic executable selection from external paths.
     pub async fn executable(&self, version: &str) -> Result<PathBuf> {
         let _guard = self.mutation.lock().await;
-        let version = if version == "latest" {
-            self.installed_unlocked()
-                .await?
-                .first()
-                .context("No installed frpc version yet")?
-                .version
-                .clone()
-        } else {
-            canonical_version(version)?
-        };
+        if version == "latest" {
+            let root = self.root.clone();
+            let platform = self.platform;
+            return tokio::task::spawn_blocking(move || {
+                let (_, path) = highest_verified(&root, platform)?;
+                Ok(path.join(platform.executable))
+            })
+            .await?;
+        }
+        let version = canonical_version(version)?;
+        safe_dir(&self.root)?;
         let path = self.root.join(&version);
         self.validate_path(path.clone(), version).await?;
         Ok(path.join(self.platform.executable))
+    }
+
+    /// Resolve the highest valid installed version for a durable profile pin
+    /// without hashing every historical installation. The eventual explicit
+    /// executable resolution still verifies that selected binary again.
+    pub async fn latest_installed_version(&self) -> Result<InstalledVersion> {
+        let guard = self.mutation.clone().lock_owned().await;
+        let root = self.root.clone();
+        let platform = self.platform;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let (receipt, _) = highest_verified(&root, platform)?;
+            Ok(receipt.installed)
+        })
+        .await?
+    }
+
+    /// Diagnose canonical cache directories that fail validation. Do not
+    /// include them in selectable installed versions or disclose filesystem paths.
+    pub async fn problems(&self) -> Result<Vec<VersionProblem>> {
+        let guard = self.mutation.clone().lock_owned().await;
+        let root = self.root.clone();
+        let platform = self.platform;
+        tokio::task::spawn_blocking(move || {
+            let _guard=guard;
+            let mut rows=Vec::new();
+            for (version,path) in installed_candidates(&root)? {
+                let version=version.to_string();
+                if validate_installed(&path,&version,platform).is_ok(){continue}
+                let safe=quarantine_contents_safe(&path,platform).is_ok();
+                rows.push(VersionProblem{
+                    version,
+                    reason:if safe{"Incomplete or invalid managed version; original files can be preserved in quarantine"}
+                    else{"Unsafe or unrecognized cache contents; manual review required"},
+                    can_quarantine:safe,
+                    blocked_by_profiles:false,
+                });
+            }
+            Ok(rows)
+        }).await?
+    }
+
+    /// Explicitly isolate a broken managed cache without deleting its data.
+    /// The outer authenticated route must hold its profile/lifecycle mutation
+    /// write gate and reject any profile selecting this version or latest.
+    pub async fn quarantine(&self, version: &str) -> Result<()> {
+        let version = canonical_version(version)?;
+        // Match install's lock ordering. Do not keep the global mutation gate
+        // waiting across an active network download.
+        let install_guard = self.install_lock.clone().try_lock_owned().map_err(|_| {
+            anyhow!("A frpc installation is already in progress; retry quarantine afterward")
+        })?;
+        let guard = self.mutation.clone().lock_owned().await;
+        let root = self.root.clone();
+        let platform = self.platform;
+        tokio::task::spawn_blocking(move || {
+            let _install_guard = install_guard;
+            let _guard = guard;
+            safe_dir(&root)?;
+            let path = root.join(&version);
+            ensure!(path_present(&path)?, "Version cache does not exist");
+            ensure!(
+                validate_installed(&path, &version, platform).is_err(),
+                "A verified installed version cannot be quarantined; use normal removal"
+            );
+            quarantine_contents_safe(&path, platform)
+                .context("Unsafe or unrecognized cache contents; refusing quarantine")?;
+            // Fresh private parent + absent fixed child ensures no existing
+            // version/quarantine is overwritten. Quarantine is never auto-deleted.
+            let destination = root.join(format!(".quarantine-{}", Uuid::new_v4()));
+            ensure!(
+                !path_present(&destination)?,
+                "Unexpected quarantine collision"
+            );
+            crate::store::private_dir(&destination)?;
+            let preserved = destination.join("version");
+            ensure!(
+                !path_present(&preserved)?,
+                "Unexpected quarantine child collision"
+            );
+            if let Err(error) = fs::rename(&path, &preserved) {
+                let _ = fs::remove_dir(&destination);
+                return Err(error).context("Could not isolate invalid frpc version");
+            }
+            #[cfg(unix)]
+            {
+                let _ = File::open(&destination).and_then(|f| f.sync_all());
+                let _ = File::open(&root).and_then(|f| f.sync_all());
+            }
+            Ok(())
+        })
+        .await?
     }
 
     /// Caller must prevent removing versions referenced by running/starting jobs or profiles.
@@ -427,6 +594,7 @@ impl VersionManager {
         let _guard = self.mutation.lock().await;
         let version = canonical_version(version)?;
         let dir = self.root.join(&version);
+        safe_dir(&self.root)?;
         safe_dir(&dir)?;
         let receipt: Receipt =
             serde_json::from_slice(&safe_read(&dir.join("receipt.json"), 4096)?)?;
@@ -585,11 +753,19 @@ fn release_host_allowed(url: &Url) -> bool {
         )
 }
 
+fn official_sha256(digest: &str) -> Result<String> {
+    let hash = digest
+        .strip_prefix("sha256:")
+        .context("Unsupported upstream digest algorithm")?;
+    ensure!(valid_digest(hash), "Invalid upstream SHA-256 digest");
+    Ok(hash.into())
+}
+
 fn release_info(
     release: GithubRelease,
     platform: Platform,
     latest: bool,
-) -> Result<ReleaseVersion> {
+) -> Result<ReleaseCandidate> {
     ensure!(
         !release.draft && !release.prerelease,
         "Not a stable published release"
@@ -601,7 +777,7 @@ fn release_info(
             .context("Unexpected upstream tag")?,
     )?;
     let name = platform.asset(&version);
-    let mut candidates = release.assets.into_iter().filter(|a| a.name == name);
+    let mut candidates = release.assets.iter().filter(|a| a.name == name);
     let asset = candidates
         .next()
         .context("No official archive for the current architecture")?;
@@ -614,21 +790,94 @@ fn release_info(
         asset.size > 0 && asset.size <= MAX_ARCHIVE,
         "Upstream archive size outside safe bounds"
     );
-    let hash = asset
-        .digest
-        .as_deref()
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .context("Upstream SHA-256 digest unavailable; refusing unverified release")?;
-    ensure!(valid_digest(hash), "Invalid upstream SHA-256 digest");
-    Ok(ReleaseVersion {
-        version,
-        published_at: release
-            .published_at
-            .context("Missing upstream publication timestamp")?,
-        sha256: hash.into(),
-        asset_size: asset.size,
-        is_latest: latest,
+    // The GitHub archive digest remains authoritative when published. An
+    // invalid/present digest never triggers a fallback to a different value.
+    let (sha256, manifest, source) = if let Some(digest) = asset.digest.as_deref() {
+        (Some(official_sha256(digest)?), None, "github_api_digest")
+    } else {
+        // Some older official FRP releases predate GitHub's asset-digest API.
+        // Only their exact official publisher checksum asset is eligible.
+        let mut manifests = release.assets.iter().filter(|a| a.name == MANIFEST_NAME);
+        let m=manifests.next().context("Upstream SHA-256 digest and official checksum manifest unavailable; refusing unverified release")?;
+        ensure!(
+            manifests.next().is_none(),
+            "Duplicate official FRP checksum manifest"
+        );
+        let url =
+            format!("https://github.com/fatedier/frp/releases/download/v{version}/{MANIFEST_NAME}");
+        ensure!(
+            m.browser_download_url == url && release_host_allowed(&Url::parse(&url)?),
+            "Unexpected official FRP checksum manifest location"
+        );
+        ensure!(
+            m.size > 0 && m.size <= MAX_MANIFEST,
+            "Official FRP checksum manifest size outside safe bounds"
+        );
+        let digest = m.digest.as_deref().map(official_sha256).transpose()?;
+        (
+            None,
+            Some(ChecksumManifest {
+                url,
+                size: m.size,
+                digest,
+            }),
+            "official_manifest_pending",
+        )
+    };
+    Ok(ReleaseCandidate {
+        info: ReleaseVersion {
+            version,
+            published_at: release
+                .published_at
+                .context("Missing upstream publication timestamp")?,
+            sha256,
+            verification_source: source.into(),
+            asset_size: asset.size,
+            is_latest: latest,
+        },
+        manifest,
     })
+}
+
+fn manifest_hash(bytes: &[u8], expected_name: &str) -> Result<String> {
+    ensure!(
+        bytes.len() as u64 <= MAX_MANIFEST,
+        "Official FRP checksum manifest exceeds size limit"
+    );
+    let lines = std::str::from_utf8(bytes).context("Invalid FRP checksum manifest encoding")?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut expected = None;
+    for line in lines.lines().filter(|l| !l.is_empty()) {
+        let (hash, rest) = line
+            .split_once(' ')
+            .context("Malformed FRP checksum manifest line")?;
+        ensure!(
+            valid_digest(hash),
+            "Invalid SHA-256 in FRP checksum manifest"
+        );
+        let name = rest
+            .strip_prefix(' ')
+            .or_else(|| rest.strip_prefix('*'))
+            .context("Malformed FRP checksum filename")?;
+        ensure!(
+            !name.is_empty()
+                && name != "."
+                && name != ".."
+                && name.len() <= 128
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+            "Unsafe FRP checksum manifest filename"
+        );
+        ensure!(
+            seen.insert(name),
+            "Duplicate FRP checksum manifest filename"
+        );
+        if name == expected_name {
+            expected = Some(hash.to_owned());
+        }
+    }
+    expected.context("Expected official archive missing from FRP checksum manifest")
 }
 
 /// Never expose raw HTTP response bodies, redirect URLs (which may carry
@@ -636,12 +885,14 @@ fn release_info(
 #[derive(Clone, Copy)]
 enum FetchPhase {
     Metadata,
+    Manifest,
     Archive,
 }
 impl FetchPhase {
     fn label(self) -> &'static str {
         match self {
             Self::Metadata => "Official FRP release metadata",
+            Self::Manifest => "Official FRP checksum manifest",
             Self::Archive => "Official frpc archive download",
         }
     }
@@ -794,6 +1045,121 @@ async fn bounded_response(
     Ok(bytes)
 }
 
+async fn download_archive(
+    root: &Path,
+    request: reqwest::RequestBuilder,
+    size: u64,
+) -> Result<File> {
+    ensure!(
+        size > 0 && size <= MAX_ARCHIVE,
+        "Official archive size outside safe bounds"
+    );
+    safe_dir(root)?;
+    let free = fs2::available_space(root)
+        .map_err(|_| anyhow!("Could not determine free space for frpc installation"))?;
+    let required = size
+        .saturating_add(MAX_BINARY)
+        .saturating_add(MAX_LICENSE)
+        .saturating_add(16 * 1024 * 1024);
+    ensure!(
+        free >= required,
+        "Not enough free space to safely stage official frpc archive and executable"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        download_archive_inner(root, request, size),
+    )
+    .await
+    .map_err(|_| FetchPhase::Archive.failure("HTTPS request timed out after bounded retries"))?
+}
+
+async fn download_archive_inner(
+    root: &Path,
+    request: reqwest::RequestBuilder,
+    size: u64,
+) -> Result<File> {
+    for attempt in 0..3 {
+        let response = request
+            .try_clone()
+            .context("Uncloneable official archive request")?
+            .send()
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) if attempt < 2 && transient_transport(&error) => {
+                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                continue;
+            }
+            Err(error) => return Err(transport_failure(FetchPhase::Archive, &error)),
+        };
+        ensure!(
+            release_host_allowed(response.url()),
+            "Unsafe upstream archive response location"
+        );
+        if !response.status().is_success() {
+            if attempt < 2 && transient_status(response.status(), response.headers()) {
+                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                continue;
+            }
+            return Err(http_failure(
+                FetchPhase::Archive,
+                response.status(),
+                response.headers(),
+            ));
+        }
+        match spool_archive(root, response, size).await {
+            Ok(file) => return Ok(file),
+            Err(error) => {
+                if let Some(cause) = error.downcast_ref::<reqwest::Error>() {
+                    if attempt < 2 && transient_transport(cause) {
+                        tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                        continue;
+                    }
+                    return Err(transport_failure(FetchPhase::Archive, cause));
+                }
+                return Err(error);
+            }
+        }
+    }
+    Err(FetchPhase::Archive.failure("HTTPS request failed after bounded retries"))
+}
+
+async fn spool_archive(root: &Path, mut response: reqwest::Response, size: u64) -> Result<File> {
+    ensure!(
+        response.content_length().is_none_or(|n| n == size),
+        "Official frpc archive size does not match release metadata"
+    );
+    let temporary = tempfile::NamedTempFile::new_in(root)
+        .map_err(|_| anyhow!("Could not create private archive staging file"))?;
+    crate::store::check_private_file(temporary.path())
+        .context("Archive staging file is not private")?;
+    let mut file = tokio::fs::File::from_std(temporary.into_file());
+    let mut written = 0u64;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        written = written
+            .checked_add(chunk.len() as u64)
+            .context("Archive size overflow")?;
+        ensure!(
+            written <= size,
+            "Official frpc archive exceeds expected size"
+        );
+        file.write_all(&chunk)
+            .await
+            .map_err(|_| anyhow!("Could not write private archive staging file"))?;
+    }
+    ensure!(
+        written == size,
+        "Official frpc archive download size mismatch"
+    );
+    file.flush().await?;
+    file.seek(SeekFrom::Start(0)).await?;
+    Ok(file.into_std().await)
+}
+
 fn valid_digest(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
@@ -812,6 +1178,28 @@ fn verify_digest(data: &[u8], expected: &str) -> Result<()> {
     Ok(())
 }
 
+fn path_present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn quarantine_contents_safe(path: &Path, platform: Platform) -> Result<()> {
+    safe_dir(path)?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        ensure!(
+            name == "receipt.json" || name == "LICENSE" || name == platform.executable,
+            "Unknown cache entry"
+        );
+        crate::store::check_private_file(&entry.path())?;
+    }
+    Ok(())
+}
+
 fn safe_dir(path: &Path) -> Result<()> {
     // This is a check, not a request to silently create or repair a missing entry.
     fs::symlink_metadata(path)
@@ -819,7 +1207,7 @@ fn safe_dir(path: &Path) -> Result<()> {
     crate::store::private_dir(path).context("Managed version directory is not private")
 }
 
-fn safe_read(path: &Path, max: u64) -> Result<Vec<u8>> {
+fn safe_open(path: &Path, max: u64) -> Result<(File, u64)> {
     crate::store::check_private_file(path).context("Managed version file is not private")?;
     let mut options = OpenOptions::new();
     options.read(true);
@@ -855,7 +1243,89 @@ fn safe_read(path: &Path, max: u64) -> Result<Vec<u8>> {
         use std::os::windows::fs::MetadataExt;
         ensure!(meta.file_attributes() & 0x400 == 0, "Unsafe reparse point");
     }
+    Ok((file, meta.len()))
+}
+
+fn safe_read(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let (file, _) = safe_open(path, max)?;
     read_limited(file, max)
+}
+
+fn installed_candidates(root: &Path) -> Result<Vec<(Version, PathBuf)>> {
+    safe_dir(root)?;
+    let mut versions = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(version) = canonical_version(name) else {
+            continue;
+        };
+        versions.push((Version::parse(&version)?, entry.path()));
+    }
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(versions)
+}
+
+fn highest_verified(root: &Path, platform: Platform) -> Result<(Receipt, PathBuf)> {
+    // Order by semver before hashing. Validate only candidates up to the
+    // highest intact version, independent of directory enumeration order.
+    for (version, path) in installed_candidates(root)? {
+        if let Ok(receipt) = validate_installed(&path, &version.to_string(), platform) {
+            return Ok((receipt, path));
+        }
+    }
+    bail!("No installed verified frpc version; complete initial download or install one")
+}
+
+fn verify_file_digest(file: &mut File, size: u64, max: u64, expected: &str) -> Result<()> {
+    ensure!(valid_digest(expected), "Invalid managed file digest");
+    ensure!(
+        size > 0 && size <= max,
+        "Managed file size outside safe bounds"
+    );
+    file.seek(SeekFrom::Start(0))?;
+    let mut hash = Sha256::new();
+    let mut bytes = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut bytes)?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .context("Managed file size overflow")?;
+        ensure!(
+            total <= size && total <= max,
+            "Managed file size changed during verification"
+        );
+        hash.update(&bytes[..n]);
+    }
+    ensure!(
+        total == size && file.metadata()?.len() == size,
+        "Managed file size changed during verification"
+    );
+    ensure!(
+        format!("{:x}", hash.finalize()) == expected,
+        "SHA-256 verification failed"
+    );
+    Ok(())
+}
+
+fn verify_installed_binary(path: &Path, platform: Platform, expected: &str) -> Result<()> {
+    let (mut file, size) = safe_open(path, MAX_BINARY)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            file.metadata()?.permissions().mode() & 0o100 != 0,
+            "Managed frpc executable is not executable by its owner"
+        );
+    }
+    verify_file_digest(&mut file, size, MAX_BINARY, expected)?;
+    platform.verify_header(&mut file, size)?;
+    Ok(())
 }
 
 fn validate_installed(dir: &Path, version: &str, platform: Platform) -> Result<Receipt> {
@@ -869,9 +1339,11 @@ fn validate_installed(dir: &Path, version: &str, platform: Platform) -> Result<R
         !safe_read(&dir.join("LICENSE"), MAX_LICENSE)?.is_empty(),
         "Missing managed FRP license"
     );
-    let binary = safe_read(&dir.join(platform.executable), MAX_BINARY)?;
-    verify_digest(&binary, &receipt.binary_sha256)?;
-    platform.verify_binary(&binary)?;
+    verify_installed_binary(
+        &dir.join(platform.executable),
+        platform,
+        &receipt.binary_sha256,
+    )?;
     Ok(receipt)
 }
 
@@ -976,7 +1448,16 @@ fn wanted(path: &Path, prefix: &str, exe: &str) -> Result<Option<bool>> {
     })
 }
 
+#[cfg(test)]
 fn unpack(bytes: &[u8], version: &str, platform: Platform) -> Result<(Vec<u8>, Vec<u8>)> {
+    unpack_reader(Cursor::new(bytes), version, platform)
+}
+
+fn unpack_reader(
+    reader: impl Read + Seek,
+    version: &str,
+    platform: Platform,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut binary = None;
     let mut license = None;
     let prefix = platform.prefix(version);
@@ -988,7 +1469,7 @@ fn unpack(bytes: &[u8], version: &str, platform: Platform) -> Result<(Vec<u8>, V
         Ok(())
     };
     if platform.ext == "zip" {
-        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+        let mut archive = zip::ZipArchive::new(reader)?;
         ensure!(archive.len() <= MAX_ENTRIES, "Too many archive entries");
         let mut total = 0_u64;
         for i in 0..archive.len() {
@@ -1015,7 +1496,7 @@ fn unpack(bytes: &[u8], version: &str, platform: Platform) -> Result<(Vec<u8>, V
             }
         }
     } else {
-        let decoder = flate2::read::GzDecoder::new(Cursor::new(bytes));
+        let decoder = flate2::read::GzDecoder::new(reader);
         let mut archive = tar::Archive::new(decoder.take(MAX_EXPANSION + 1));
         let mut total = 0_u64;
         for (index, member) in archive.entries()?.raw(true).enumerate() {
@@ -1171,7 +1652,7 @@ mod tests {
                 "browser_download_url":p.url("0.72.1")}]
         });
         let info = release_info(serde_json::from_value(value.clone()).unwrap(), p, true).unwrap();
-        assert!(info.is_latest);
+        assert!(info.info.is_latest);
         let mut bad = value.clone();
         bad["assets"][0]["digest"] = serde_json::Value::Null;
         assert!(release_info(serde_json::from_value(bad).unwrap(), p, true).is_err());
@@ -1303,7 +1784,7 @@ mod tests {
         let latest = releases.iter().find(|r| r.is_latest).unwrap();
         let receipt = manager.install("latest").await.unwrap();
         assert_eq!(latest.version, receipt.version);
-        assert_eq!(latest.sha256, receipt.sha256);
+        assert_eq!(latest.sha256.as_deref(), Some(receipt.sha256.as_str()));
         let binary = manager.executable("latest").await.unwrap();
         validate_native_version(&binary, &receipt.version)
             .await
@@ -1661,5 +2142,268 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn official_legacy_manifest_is_exact_and_hash_conflicts_fail_closed() {
+        let platform = Platform::new("linux", "x86_64").unwrap();
+        let version = "0.61.0";
+        let value = serde_json::json!({
+            "tag_name":format!("v{version}"),"draft":false,"prerelease":false,
+            "published_at":"2025-01-01T00:00:00Z","assets":[
+                {"name":platform.asset(version),"size":123,"digest":null,"browser_download_url":platform.url(version)},
+                {"name":MANIFEST_NAME,"size":150,"digest":null,
+                    "browser_download_url":format!("https://github.com/fatedier/frp/releases/download/v{version}/{MANIFEST_NAME}")}
+            ]
+        });
+        let candidate = release_info(
+            serde_json::from_value(value.clone()).unwrap(),
+            platform,
+            false,
+        )
+        .unwrap();
+        assert_eq!(candidate.info.sha256, None);
+        assert_eq!(
+            candidate.info.verification_source,
+            "official_manifest_pending"
+        );
+        assert!(candidate.manifest.is_some());
+        let mut bad = value.clone();
+        bad["assets"][0]["digest"] = serde_json::json!("sha256:invalid");
+        assert!(release_info(serde_json::from_value(bad).unwrap(), platform, false).is_err());
+        let mut bad = value.clone();
+        bad["assets"][1]["browser_download_url"] = serde_json::json!("https://evil.test/file");
+        assert!(release_info(serde_json::from_value(bad).unwrap(), platform, false).is_err());
+        let mut bad = value.clone();
+        bad["assets"][1]["digest"] = serde_json::json!("sha256:invalid");
+        assert!(release_info(serde_json::from_value(bad).unwrap(), platform, false).is_err());
+        let mut bad = value;
+        let extra = bad["assets"][1].clone();
+        bad["assets"].as_array_mut().unwrap().push(extra);
+        assert!(release_info(serde_json::from_value(bad).unwrap(), platform, false).is_err());
+
+        let name = platform.asset(version);
+        let hash = digest(b"trusted bytes");
+        let valid = format!("{hash}  {name}\n");
+        assert_eq!(manifest_hash(valid.as_bytes(), &name).unwrap(), hash);
+        for malformed in [
+            format!("{hash}  ../{name}\n"),
+            format!("{hash}  not-the-expected-file\n"),
+            format!("{hash}  {name}\n{hash}  {name}\n"),
+            format!("invalid  {name}\n"),
+        ] {
+            assert!(manifest_hash(malformed.as_bytes(), &name).is_err());
+        }
+        assert!(
+            verify_digest(
+                b"tampered bytes",
+                &manifest_hash(valid.as_bytes(), &name).unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires native Linux x64 and official GitHub access; verifies legacy manifest-backed installer"]
+    async fn official_legacy_manifest_install_0610() {
+        if std::env::consts::OS != "linux" || std::env::consts::ARCH != "x86_64" {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("frp-pilot-legacy-test-{}", Uuid::new_v4()));
+        let manager = VersionManager::new(root.clone()).unwrap();
+        synthetic_cache(&root, manager.platform, "0.61.0", false);
+        manager.quarantine("0.61.0").await.unwrap();
+        let receipt = manager.install("0.61.0").await.unwrap();
+        assert_eq!(
+            receipt.sha256,
+            "720a9fe2a3299346572544909a78c023344c88bde13c55b921e298e8c5ded21f"
+        );
+        let binary = manager.executable("0.61.0").await.unwrap();
+        validate_native_version(&binary, "0.61.0").await.unwrap();
+        manager.remove("0.61.0").await.unwrap();
+        // Test-only fixture cleanup: quarantine intentionally retains the original data.
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn synthetic_native_header(platform: Platform) -> Vec<u8> {
+        let mut bytes = vec![0; 128];
+        if platform.os == "linux" {
+            bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            bytes[16] = 2;
+            bytes[18] = if platform.arch == "amd64" { 62 } else { 183 };
+        } else {
+            bytes[..2].copy_from_slice(b"MZ");
+            bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
+            bytes[64..68].copy_from_slice(b"PE\0\0");
+            let machine = if platform.arch == "amd64" {
+                0x8664u16
+            } else {
+                0xaa64u16
+            };
+            bytes[68..70].copy_from_slice(&machine.to_le_bytes());
+            bytes[86] = 2;
+            bytes[88] = 0x0b;
+            bytes[89] = 2;
+        }
+        bytes
+    }
+
+    fn synthetic_cache(root: &Path, platform: Platform, version: &str, receipt: bool) -> PathBuf {
+        let path = root.join(version);
+        crate::store::private_dir(&path).unwrap();
+        let binary = synthetic_native_header(platform);
+        write_private(&path.join(platform.executable), &binary, true).unwrap();
+        write_private(&path.join("LICENSE"), b"fixture", false).unwrap();
+        if receipt {
+            let receipt = Receipt {
+                installed: InstalledVersion {
+                    version: version.into(),
+                    installed_at: 1,
+                    sha256: "ab".repeat(32),
+                },
+                binary_sha256: digest(&binary),
+            };
+            write_private(
+                &path.join("receipt.json"),
+                &serde_json::to_vec(&receipt).unwrap(),
+                false,
+            )
+            .unwrap();
+        }
+        path
+    }
+
+    #[tokio::test]
+    async fn quarantine_preserves_corrupt_and_missing_receipts_and_refuses_unsafe_or_valid() {
+        let root =
+            std::env::temp_dir().join(format!("frp-pilot-quarantine-test-{}", Uuid::new_v4()));
+        let manager = VersionManager::new(root.clone()).unwrap();
+        let p = manager.platform;
+        let missing = synthetic_cache(&root, p, "1.0.0", false);
+        let corrupt = synthetic_cache(&root, p, "1.0.1", false);
+        write_private(&corrupt.join("receipt.json"), b"not json", false).unwrap();
+        let valid = synthetic_cache(&root, p, "1.0.2", true);
+        let unknown = synthetic_cache(&root, p, "1.0.3", false);
+        write_private(&unknown.join("unrecognized-user-file"), b"preserve", false).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&valid, root.join("1.0.4")).unwrap();
+        }
+        let problems = manager.problems().await.unwrap();
+        assert!(
+            problems
+                .iter()
+                .any(|r| r.version == "1.0.0" && r.can_quarantine)
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|r| r.version == "1.0.1" && r.can_quarantine)
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|r| r.version == "1.0.3" && !r.can_quarantine)
+        );
+        assert!(!problems.iter().any(|r| r.version == "1.0.2"));
+        assert!(manager.quarantine("1.0.2").await.is_err());
+        assert!(manager.quarantine("1.0.3").await.is_err());
+        assert!(manager.quarantine("../1.0.0").await.is_err());
+        #[cfg(unix)]
+        {
+            assert!(
+                problems
+                    .iter()
+                    .any(|r| r.version == "1.0.4" && !r.can_quarantine)
+            );
+            assert!(manager.quarantine("1.0.4").await.is_err());
+        }
+        {
+            let _busy = manager.install_lock.lock().await;
+            assert!(manager.quarantine("1.0.0").await.is_err());
+        }
+        manager.quarantine("1.0.0").await.unwrap();
+        manager.quarantine("1.0.1").await.unwrap();
+        assert!(!missing.exists() && !corrupt.exists());
+        assert!(valid.exists() && unknown.join("unrecognized-user-file").exists());
+        let quarantines: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".quarantine-")
+            })
+            .collect();
+        assert_eq!(quarantines.len(), 2);
+        assert!(
+            quarantines.iter().all(|entry| entry
+                .path()
+                .join("version")
+                .join(p.executable)
+                .exists())
+        );
+        assert!(
+            !manager
+                .problems()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.version == "1.0.0" || r.version == "1.0.1")
+        );
+        assert!(
+            manager
+                .executable("latest")
+                .await
+                .unwrap()
+                .ends_with(Path::new("1.0.2").join(p.executable))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn latest_selects_highest_verified_semver_not_corrupt_or_lexicographic() {
+        let root = std::env::temp_dir().join(format!("frp-pilot-latest-test-{}", Uuid::new_v4()));
+        let manager = VersionManager::new(root.clone()).unwrap();
+        synthetic_cache(&root, manager.platform, "1.2.9", true);
+        synthetic_cache(&root, manager.platform, "1.2.10", true);
+        synthetic_cache(&root, manager.platform, "1.3.0", false);
+        assert_eq!(
+            manager.latest_installed_version().await.unwrap().version,
+            "1.2.10"
+        );
+        let binary = manager.executable("latest").await.unwrap();
+        assert!(binary.ends_with(Path::new("1.2.10").join(manager.platform.executable)));
+        assert_eq!(
+            manager
+                .installed()
+                .await
+                .unwrap()
+                .iter()
+                .map(|v| v.version.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1.2.10", "1.2.9"]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_executable_permission_is_detected_before_launch() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("frp-pilot-file-mode-test-{}", Uuid::new_v4()));
+        let manager = VersionManager::new(root.clone()).unwrap();
+        let path = synthetic_cache(&root, manager.platform, "1.0.0", true);
+        fs::set_permissions(
+            path.join(manager.platform.executable),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert!(manager.executable("1.0.0").await.is_err());
+        assert!(manager.installed().await.unwrap().is_empty());
+        manager.quarantine("1.0.0").await.unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 }

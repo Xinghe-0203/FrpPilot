@@ -65,13 +65,38 @@ start)
   [ ! -e "$sock" ] && [ ! -L "$sock" ] || exit 1
   [ -x "$bin" ] && [ ! -L "$TRIM_APPDEST/frp-pilot" ] || exit 1
   [ ! -L "$data/service.log" ] && [ ! -L "$pidfile.new" ] || exit 1
+  [ ! -e "$data/service.log" ] || [ -f "$data/service.log" ] || exit 1
+  # Keep bounded prior startup diagnostics across restarts; no active owner
+  # exists at this point. Current-process runtime logs remain in the daemon.
+  if [ -f "$data/service.log" ] && [ "$(stat -c %s "$data/service.log")" -gt 262144 ]; then
+    logstage=$(mktemp "$data/service-log.XXXXXX")
+    if ! tail -c 262144 "$data/service.log" > "$logstage" || ! mv -fT "$logstage" "$data/service.log"; then
+      rm -f "$logstage"
+      exit 1
+    fi
+  fi
+  # Reserve marker storage before spawn to catch unwritable state early.
+  [ ! -e "$pidfile.new" ] || [ -f "$pidfile.new" ] || exit 1
+  : > "$pidfile.new"
   # Do not inherit lifecycle lock into the service.
   nohup "$bin" --unix-socket "$sock" --data-dir "$data" --cookie-path "/app/frppilot/" --secure-cookie </dev/null >>"$data/service.log" 2>&1 9>&- &
   pid=$!
   stamp=$(proc_stat "$pid" | cut -d ' ' -f 20)
-  [ -n "$stamp" ] || exit 1
-  printf '%s %s\n' "$pid" "$stamp" > "$pidfile.new"
-  mv -f "$pidfile.new" "$pidfile"
+  if [ -z "$stamp" ]; then
+    rm -f "$pidfile.new"
+    echo "Unable to establish initial process identity; manual inspection required." >&2
+    exit 1
+  fi
+  if ! printf '%s %s\n' "$pid" "$stamp" > "$pidfile.new" || ! mv -fT "$pidfile.new" "$pidfile"; then
+    # Ownership marker publication failed. Do not leave an independently
+    # running daemon if its original pid/start identity is still known.
+    if same_process; then
+      kill -TERM "$pid" || true
+      wait_stopped || { echo "Failed to recover launched process; manual inspection required." >&2; exit 1; }
+    fi
+    rm -f "$pidfile.new"
+    exit 1
+  fi
   for _ in $(seq 1 150); do
     if ! same_process; then break; fi
     if owned && [ -S "$sock" ]; then exit 0; fi

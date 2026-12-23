@@ -2,82 +2,53 @@
   <img src="desktop/icons/128x128.png" width="88" height="88" alt="FRP Pilot" />
 </p>
 <h1 align="center">FRP Pilot</h1>
-<p align="center"><strong>轻量、可视化的 frpc 管理工具。</strong><br>让复杂的内网穿透配置、版本维护和连接运维更简单。</p>
+<p align="center"><strong>轻量、可视化的 FRP 客户端管理器</strong><br>让复杂的内网穿透配置、版本维护和连接运维更简单。</p>
 <p align="center">
   <a href="https://github.com/Xinghe-0203/FrpPilot/actions"><img alt="Native qualification" src="https://github.com/Xinghe-0203/FrpPilot/actions/workflows/build.yml/badge.svg" /></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-blue" /></a>
-  <a href="https://github.com/Xinghe-0203/FrpPilot/releases">正式发行版（验收中）</a> · <a href="docs/install.md">安装指南</a> · <a href="https://github.com/Xinghe-0203/FrpPilot/issues">反馈问题</a>
+  <a href="https://github.com/Xinghe-0203/FrpPilot/releases">下载与发行</a> · <a href="docs/install.md">安装指南</a> · <a href="https://github.com/Xinghe-0203/FrpPilot/issues">反馈问题</a>
 </p>
 
-FRP Pilot 使用官方 [frpc](https://github.com/fatedier/frp) 执行穿透，由 Rust 后端负责配置、进程和版本管理，TypeScript 界面负责交互。无需另装 Node.js 或 Go 来运行正式软件包。
+管理多台 FRP 服务器、批量启停连接、编辑代理、更新内核，以及查看实际连接与流量。使用官方 [frpc](https://github.com/fatedier/frp) 执行业务转发；Rust 管理后台、TypeScript 界面和 Tauri 桌面壳独立设计，不另造 FRP 协议。
 
-> 当前是新项目开发阶段。请以实际发布的资产、校验值和各平台验收记录为准；未验证的平台不宣称已可生产部署。
+> **源码版本 v1.0.0。** 正式安装包、校验值和测试记录以 [GitHub Releases](https://github.com/Xinghe-0203/FrpPilot/releases) 公布为准。[v0.1.0 已发布基线](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v0.1.0) 的四架构原生测试及独立安全审计均通过。每次发行均要求对应提交重新验收；开发构建不等同于正式发行。
 
-## 界面一览
+![FRP Pilot 实际运行总览](docs/screenshots/overview.png)
 
-以下均为在 Linux 云电脑中运行真实 Rust 后端、官方 frps/frpc 0.72.1 和本地 TCP 回显服务时截取的界面；流量来自实际 frps 监控，使用一次性测试凭据，无模拟运行数据。这不是 Windows/Linux 原生安装包或 fnOS 实机部署的验收截图。软件更新页展示实际查询时的暂无正式发行状态；不代表已通过公开安装包的实际升级验收。所有截图仅使用隔离回环测试配置，不包含用户私人服务器、日志或凭据。
+## 下载与安装
 
-<p align="center">
-  <img src="docs/screenshots/overview.png" alt="FRP Pilot 实际运行总览：连接、流量、运行状态" width="100%" />
-</p>
+定位自己的系统及 CPU 架构，从 Releases 下载对应文件和同版本 `SHA256SUMS`。安装已发布的版本无需安装 Rust、Node.js 或 Go。
 
-| 夜间总览 | 连接管理 |
-|---|---|
-| ![夜间总览](docs/screenshots/overview-dark.png) | ![连接管理](docs/screenshots/connections.png) |
-| 配置编辑 | FRP 内核版本 |
-| ![配置编辑](docs/screenshots/editor.png) | ![内核版本管理](docs/screenshots/versions.png) |
-| 独立代理管理 | 脱敏配置文件预览 |
-| ![独立代理管理](docs/screenshots/proxy-management.png) | ![默认脱敏 TOML 预览](docs/screenshots/config-preview.png) |
-| 运行日志 | 设置与备份 |
-| ![运行日志](docs/screenshots/logs.png) | ![设置与备份](docs/screenshots/settings.png) |
-| 多服务器归属流量 | 监控源管理 |
-| ![真实按连接观测流量](docs/screenshots/telemetry-connection.png) | ![监控源管理](docs/screenshots/telemetry-sources.png) |
+| 平台 | 发行资产名称 | 使用方式 |
+|---|---|---|
+| Windows x64 | `FRP-Pilot-windows-x64.exe` | 安装后打开 FRP Pilot |
+| Windows ARM64 | `FRP-Pilot-windows-arm64.exe` | 原生 ARM64 安装包 |
+| Linux x64 | `FRP-Pilot-linux-x64.deb` | Debian 系桌面 |
+| Linux ARM64 | `FRP-Pilot-linux-arm64.deb` | Debian 系桌面 |
+| Linux Web x64/ARM64 | `FRP-Pilot-web-linux-{x64,arm64}.tar.gz` | 普通用户 systemd 服务或命令行 |
+| 飞牛 fnOS | 独立 FPK | 真机网关、权限和签名另行验收 |
 
-**多配置批量管理：** 实际验收两个官方 frpc 同时转发，截图为批量启动操作返回与运行状态实时更新。在管理器中支持快速定位、批量操作和独立状态详情。
+Windows 桌面依赖系统 WebView2，Linux 桌面依赖 WebKitGTK 4.1；暂不支持 macOS。未实际发布的资产不会提供虚假直链。[完整安装、更新和卸载说明](docs/install.md)。
 
-![实际多配置批量管理](docs/screenshots/multi-profiles.png)
+## 快速开始
 
-## 从这里开始
+1. **准备服务器：** 在自己控制的服务器运行[官方 frps](https://github.com/fatedier/frp/releases)，准备地址、端口、认证 Token，开放实际需要映射的端口。
+2. **安装内核：** 初次启动自动检查并尝试下载经校验的官方最新稳定 frpc；也可以在「内核版本」安装指定版本。
+3. **添加连接：** 在「连接管理」新建配置，填写服务器信息和认证，选择传输、TLS 参数。
+4. **配置代理：** 在「代理管理」添加需要转发的本地服务，选择协议、远端端口、压缩与加密；保存并启动。
+5. **验证业务：** 查看 frpc 登录、代理注册和运行日志；从授权访问端实际访问映射服务。进程启动和 TCP 握手成功不等于业务转发成功。
 
-| 场景 | 推荐使用方式 |
-|---|---|
-| Windows 10/11 x64、ARM64 | 桌面安装包（需要 WebView2） |
-| Linux x64、ARM64 | 桌面客户端或 Web 服务 |
-| 飞牛 fnOS NAS | 对应架构 FPK（须在真实 fnOS 上验收后发布） |
-| 云服务器 | Linux Web 管理模式；自行部署 TLS 反向代理 |
+若有多组配置，可批量启动、停止或重启，每组显示独立结果。更多例子见[配置手册](docs/configuration.md)。
 
-安装包发布后从 **GitHub Releases** 下载对应架构及校验清单。不必从源码编译。暂不支持 macOS。详见[安装与部署](docs/install.md)。
-
-## 主要功能
-
-- 独立配置管理：保存多台 frps 配置、创建与复制、单独或批量启停和重启（每次最多 32 组配置，各自报告结果）；支持单份 TOML 导入导出、批量配置备份与安全恢复预览。
-- 官方 frpc 内核管理：首次启动检查并尝试下载最新正式版本，可安装指定版本并在配置中切换，保留旧版用于回退。
-- 支持 TOML 配置、TCP/UDP、HTTP/HTTPS、STCP/SUDP/XTCP 及 TCPMUX；不是另写网络协议。
-- 按代理选择启用/禁用、批量管理隧道；运行中的配置先核验后显式确认重启，支持压缩、加密、限速、高级传输和 HTTP 代理参数。
-- 网络诊断：测试已保存的 frps TCP 连接和支持的代理 TCP 握手耗时；不以握手成功冒充登录或业务端到端成功。
-- 后台进程与服务器连接状态分离：记录连接次数、上下线时间、认证失败，支持可控首连重试、官方 frpc 的断线恢复和管理器有限退避式异常进程恢复。
-- 独立代理管理、配置文件和运行日志工作区：快捷协议添加、单项/批量代理启停及检测、默认脱敏 TOML 预览、明确授权查看完整配置、最近 300 条日志的搜索/刷新/暂停/清空与脱敏导出；frpc 代理注册状态、版本与配置管理；可连接 frps 获取真实监控数据。
-- 多服务器监控源和连接显式关联：验证代理的当前客户端归属，分别展示各连接的观测区间流量增量、代理状态和未知数据覆盖率。
-- 全量配置备份、脱敏模板、导入预览、原子恢复（不覆盖原配置、不自动启动）。
-- FRP Pilot 自身检测 GitHub 正式发行版，匹配平台与架构；支持用户主动下载、实际校验 SHA-256 后保存安装包，不自动运行、升级或提升权限。首次正式发行前仅有测试资产覆盖这一流程。
-- 同一 Web 界面服务于桌面、Linux 浏览器及 NAS 应用部署。桌面壳支持当前用户登录后托盘启动、关闭窗口保留后台及明确退出；系统登录前独立服务尚未支持，具体平台须通过原生验收。
-
-**流量不是估算值。** 需要配置 frps 监控端点后才能读取服务器真实统计；连接中的 TCP 流量可能延迟到连接关闭才入账，XTCP 直连数据通常不经过 frps。同名代理的服务器累计值可能含上一任客户端的历史数据；按连接统计仅显示归属验证通过后的连续采样增量。未配置或读取失败时应显示不可用，而不是伪造数值。详见[监控数据](docs/monitoring.md)。
-
-## 三步使用
-
-1. 在自己的云服务器运行官方 frps。准备服务器地址、监听端口和认证 Token；只开放所需端口。
-2. 打开 FRP Pilot，等待官方内核下载完成，或手动选择所需版本。
-3. 创建配置，填入连接参数和需要转发的本地服务；保存并启动，再从授权的测试端访问映射端口确认业务连通性。若有多组配置，可在连接管理器中筛选、勾选需要操作的配置并批量启动、停止或重启；查看分项结果及实际登录/代理注册状态。详见[多配置与批量管理](docs/configuration.md#多配置与批量管理)。
-
-例如把本地 8080 的测试服务映射到 frps 的 18080 端口：
+<details>
+<summary>示例：TCP 映射本地 8080 到服务器 18080</summary>
 
 ```toml
 serverAddr = "your-server.example.com"
 serverPort = 7000
 auth.token = "请替换为自己的令牌"
 transport.tls.enable = true
-transport.tls.useSystemCa = true # frpc >= 0.72.0；服务端须提供可信证书
+transport.tls.useSystemCa = true # frpc >= 0.72.0，frps 须提供可信证书
 
 [[proxies]]
 name = "my-web"
@@ -89,22 +60,79 @@ transport.useCompression = false
 transport.useEncryption = false
 ```
 
-注意：frps 默认自动生成证书，不一定受系统 CA 信任。上例应搭配已部署可信证书的 frps；具体认证、网络和协议配置参阅[配置手册](docs/configuration.md)。TLS 加密 frpc 到 frps 的链路，不能替代应用端 HTTPS 或服务认证。
+默认自签名的 frps 证书不一定受系统 CA 信任。TLS 加密 frpc 与 frps 的链路，不替代应用 HTTPS 或服务认证。保存前请核对版本和服务端证书配置。
 
-## 使用手册
+</details>
+
+## 功能与使用场景
+
+| 工作区 | 可以做什么 |
+|---|---|
+| 运行总览 | 连接状态、登录时间、代理注册、监控覆盖和真实观测流量 |
+| 连接管理 | 多服务器配置、克隆、筛选、批量启停与重启（最多 32 组）、诊断、首连重试和有限的异常退出恢复 |
+| 代理管理 | TCP、UDP、HTTP、HTTPS、STCP、SUDP、XTCP、TCPMUX 快捷配置；增删改、启用/禁用、连通检测、批量操作；压缩、加密、限速 |
+| 配置文件 | 默认脱敏 TOML 预览、授权完整编辑、导入导出、严格校验和过期编辑冲突保护 |
+| 内核版本 | 从官方发行版安装和切换、校验 SHA-256、保留旧内核回退 |
+| 运行日志 | 最近 300 条搜索、暂停、刷新、清空和脱敏导出 |
+| 监控源 | 多台 frps 监控、显式连接归属、实际区间流量增量及覆盖率 |
+| 设置 | 明暗主题、备份与安全恢复预览、密码、自身发行版检查及校验下载 |
+| 桌面后台 | 当前用户登录自启、托盘运行、关闭窗口保留连接、明确退出停止连接 |
+
+**真实流量而非估算：** 需要配置 frps 监控接口；TCP 统计可能在连接关闭后才入账，XTCP 直连流量通常不经过 frps。连接级数据仅统计归属验证后的连续采样增量，不等同于服务器历史累计流量。未知或失败显示不可用。[监控说明](docs/monitoring.md)。
+
+**真实负载测试：** Linux 云环境的 v1.0.0 优化构建同时启动 32 个实际 frpc，120 秒重复测试内 10,976 次 64 KiB 的 TLS/压缩/加密回环数据校验通过，停止后无残留受管进程。管理后台 RSS 采样最大约 48 MiB（不含各 frpc、frps 与桌面 WebView）。[完整指标与测试边界](docs/verification.md#性能与稳定性)。
+
+## 实际运行界面
+
+以下来自真实 Linux Rust 后端、经校验的官方 frps/frpc 0.72.1 与回环 TCP 服务。监控数据为实际发送量；仅使用隔离测试配置和一次性凭据。不是 Windows/Linux 原生安装包、fnOS 实机或公开安装包升级验收截图。
+
+| 夜间主题 | 多连接管理 |
+|---|---|
+| ![夜间主题](docs/screenshots/overview-dark.png) | ![连接管理](docs/screenshots/connections.png) |
+| 代理管理 | 配置编辑 |
+| ![代理管理](docs/screenshots/proxy-management.png) | ![配置编辑](docs/screenshots/editor.png) |
+
+![实际多客户端并行运行及批量操作](docs/screenshots/multi-profiles.png)
+
+<details>
+<summary>更多实际截图：配置、日志、内核、监控和设置</summary>
+
+| 脱敏配置预览 | 内核版本 |
+|---|---|
+| ![TOML 配置预览](docs/screenshots/config-preview.png) | ![官方内核版本](docs/screenshots/versions.png) |
+| 运行日志 | 设置与备份 |
+| ![运行日志](docs/screenshots/logs.png) | ![设置与备份](docs/screenshots/settings.png) |
+| 按连接观测流量 | 监控源 |
+| ![监控流量](docs/screenshots/telemetry-connection.png) | ![监控源](docs/screenshots/telemetry-sources.png) |
+
+</details>
+
+## 常见问题
+
+- **无法连接？** 确认 frps 已运行、服务器监听端口可达、认证参数正确、TLS 证书可信；再检查代理注册及本地服务，不要只检查 PID。
+- **运行中能改配置吗？** 可以编辑，但应用前须明确确认严格校验与重启。该组连接可能中断；其他组不需要重启。
+- **更新会覆盖配置吗？** FRP 内核支持指定版本切换。管理器自身只校验并保存兼容安装包，不自动执行或提权；更新前应备份并退出。下载提交不等于已保存。
+- **电脑没登录也能自启吗？** 桌面仅支持登录后自启；Windows 登录前计划任务暂无。Linux Web 可由管理员配置 systemd 用户服务及 lingering。
+- **能备份迁移吗？** 支持脱敏模板和完整配置备份；恢复新配置默认禁用、不自动运行。完整备份可能含明文密钥，请私密保存。
+- **目前哪些功能经过验证？** 真实回环 TCP、UDP、HTTP、STCP、监控、恢复和首次自动下载已有 Linux 测试记录；HTTPS、SUDP、XTCP/NAT、TCPMUX 等虽支持配置，不能等同于已完成实际协议测试。以同一提交的[验收矩阵](docs/verification.md)及 [GitHub Actions](https://github.com/Xinghe-0203/FrpPilot/actions) 判断目标平台是否合格。
+
+## 用户手册
 
 - [安装、启动、升级、卸载与数据目录](docs/install.md)
-- [配置、版本切换与故障回退](docs/configuration.md)
+- [配置、代理管理、版本切换与备份](docs/configuration.md)
 - [连接状态、监控与流量统计](docs/monitoring.md)
 - [安全与故障处理](docs/security.md)
-- [依赖安全审计与发布规则](docs/dependency-audit.md)
-- [正式发行维护流程](packaging/RELEASING.md)
-- [架构、开发构建与真实测试](docs/development.md)
+- [功能验证与测试边界](docs/verification.md)
+- [更新日志](CHANGELOG.md)
 
 <details>
 <summary>开发者与贡献者</summary>
 
-后端 Rust + Tokio + Axum，前端 React + TypeScript + Vite，桌面 Tauri。详细依赖、构建环境、测试流程及发布验收见[开发手册](docs/development.md)。仅在正式测试通过且发布产物已实际生成时提供安装链接。
+Rust + Tokio + Axum；React + TypeScript + Vite；Tauri 桌面壳。管理后台不处于业务数据转发路径。
+
+- [架构、开发构建和真实测试](docs/development.md)
+- [依赖安全审计与发布规则](docs/dependency-audit.md)
+- [正式发行维护流程](packaging/RELEASING.md)
 
 </details>
 

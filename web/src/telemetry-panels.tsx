@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowDown,
@@ -25,6 +25,7 @@ import {
 import {
   Badge,
   Button,
+  Pagination,
   Card,
   Empty,
   Field,
@@ -395,6 +396,7 @@ export function ProfileTelemetryPanel({
   onOpenSettings,
 }: Props & { profileId: string; onOpenSettings: () => void }) {
   const bound = settings?.bindings[profileId] ?? "";
+  const [telemetryPage,setTelemetryPage]=useState(0);
   const [draft, setDraft] = useState(bound),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
@@ -408,7 +410,7 @@ export function ProfileTelemetryPanel({
   const ref = useRef<HTMLElement>(null);
   const source = settings?.sources.find((s) => s.id === bound);
   useEffect(() => {
-    setDraft(bound);
+    setDraft(bound);setTelemetryPage(0);
     setSnapshot(null);
     setSampleError("");
     setError("");
@@ -481,11 +483,9 @@ export function ProfileTelemetryPanel({
     }
   }
   const profile = snapshot?.profiles.find((p) => p.profile_id === profileId),
-    rows =
-      snapshot?.proxies.filter(
-        (p) => p.profile_id === profileId && p.source_id === bound,
-      ) ?? [],
+    rows=useMemo(()=>snapshot?.proxies.filter(p=>p.profile_id===profileId&&p.source_id===bound)??[],[snapshot,profileId,bound]),
     status = snapshot?.sources.find((s) => s.source_id === bound);
+  const safeTelemetryPage=Math.min(telemetryPage,Math.max(0,Math.ceil(rows.length/24)-1));
   const validSnapshot =
     !!snapshot &&
     snapshot.counter_scope === "frps_series_and_verified_observed_deltas";
@@ -639,7 +639,7 @@ export function ProfileTelemetryPanel({
                   : ""}
               </p>
               {validSnapshot && rows.length > 0 && (
-                <div className="table-wrap" style={{ marginTop: 8 }}>
+                <><div className="table-wrap" style={{ marginTop: 8 }}>
                   <table className="table">
                     <thead>
                       <tr>
@@ -650,7 +650,7 @@ export function ProfileTelemetryPanel({
                       </tr>
                     </thead>
                     <tbody>
-                      {rows.map((r, i) => (
+                      {rows.slice(safeTelemetryPage*24,(safeTelemetryPage+1)*24).map((r, i) => (
                         <tr key={r.name + i}>
                           <td>
                             <strong>{r.name}</strong>{" "}
@@ -689,7 +689,7 @@ export function ProfileTelemetryPanel({
                       ))}
                     </tbody>
                   </table>
-                </div>
+                </div><Pagination label="流量代理分页" page={safeTelemetryPage} total={rows.length} limit={24} onPage={setTelemetryPage}/></>
               )}
               <p className="small muted telemetry-note">
                 <Info size={12} />

@@ -11,7 +11,7 @@ import {
   type Obj,
   type Proxy,
 } from "./config";
-import { Modal, Button, Field } from "./components";
+import { Modal, Button, Field, Pagination } from "./components";
 import { AdvancedTransport, AdvancedProxy, AdvancedVisitor, OidcFields, ListField } from "./advanced-config-editor";
 export function ProfileEditor({
   initial,
@@ -32,14 +32,14 @@ export function ProfileEditor({
     [raw, setRaw] = useState(false),
     [err, setErr] = useState(""),
     [busy, setBusy] = useState(false);
+  const pageLimit=6;
+  const [proxyPage,setProxyPage]=useState(()=>{try{return Math.max(0,Math.floor(proxies(readConfig(initial.config_toml)).findIndex(p=>p.name===focusProxy)/pageLimit))}catch{return 0}});
+  const [visitorPage,setVisitorPage]=useState(0);
+  const {config,parseError}=React.useMemo(()=>{try{return {config:readConfig(v.config_toml),parseError:""}}catch(e){return {config:{} as Obj,parseError:String(e)}}},[v.config_toml]);
+  const proxyList=proxies(config),visitorList:Obj[]=Array.isArray(config.visitors)?config.visitors:[];
+  const safeProxyPage=Math.min(proxyPage,Math.max(0,Math.ceil(proxyList.length/pageLimit)-1));
+  const safeVisitorPage=Math.min(visitorPage,Math.max(0,Math.ceil(visitorList.length/pageLimit)-1));
   React.useEffect(()=>{if(focusProxy)requestAnimationFrame(()=>document.getElementById("editor-proxy-"+focusProxy)?.scrollIntoView({block:"center"}))},[focusProxy]);
-  let config: Obj = {};
-  let parseError = "";
-  try {
-    config = readConfig(v.config_toml);
-  } catch (e) {
-    parseError = String(e);
-  }
   const update = (fn: (c: Obj) => void) => {
     try {
       let c = readConfig(v.config_toml);
@@ -55,9 +55,25 @@ export function ProfileEditor({
     update((c) => fn(c.visitors[i]));
   async function submit(e: React.FormEvent) {
     e.preventDefault();
+    if(busy)return;
     setErr("");
     try {
-      readConfig(v.config_toml);
+      const verified=readConfig(v.config_toml);
+      // Paginated structured forms retain all values, including offscreen required inputs.
+      if(!raw){
+        const entries=proxies(verified);
+        for(let i=0;i<entries.length;i++){const p=entries[i];
+          if(!p.name||!Number.isInteger(p.localPort)||Number(p.localPort)<1||Number(p.localPort)>65535||(["tcp","udp"].includes(p.type)&&(!Number.isInteger(p.remotePort)||Number(p.remotePort)<0||Number(p.remotePort)>65535))){
+            setProxyPage(Math.floor(i/pageLimit));throw Error("第 "+(i+1)+" 个代理名称或端口不完整，请检查。");
+          }
+        }
+        const visitors=Array.isArray(verified.visitors)?verified.visitors:[];
+        for(let i=0;i<visitors.length;i++){const visitor=visitors[i];
+          if(!visitor.name||!visitor.serverName||visitor.bindAddr===""||!Number.isInteger(visitor.bindPort??9000)||(visitor.bindPort??9000)< -1||(visitor.bindPort??9000)>65535){
+            setVisitorPage(Math.floor(i/pageLimit));throw Error("第 "+(i+1)+" 个访问者名称、服务代理或端口不完整，请检查。");
+          }
+        }
+      }
       setBusy(true);
       await onSave(v);
       onClose();
@@ -68,7 +84,7 @@ export function ProfileEditor({
     }
   }
   return (
-    <Modal title="连接配置" onClose={onClose}>
+    <Modal title="连接配置" onClose={onClose} dismissible={!busy}>
       <form onSubmit={submit}>
         <div className="form-grid">
           <Field label="配置名称">
@@ -313,7 +329,7 @@ export function ProfileEditor({
               <div className="card-top">
                 <h3>代理隧道 ({proxies(config).length})</h3>
                 <Button
-                  onClick={() =>
+                  onClick={() => {
                     update((c) => {
                       c.proxies ??= [];
                       let n=c.proxies.length+1;while(c.proxies.some((p:Proxy)=>p.name==="proxy-"+n))n++;
@@ -326,13 +342,13 @@ export function ProfileEditor({
                         remotePort: 8080,
                       });
                       if(Array.isArray(c.start)&&c.start.length)c.start=[...c.start.filter((x:string)=>x!=="__frp_pilot_no_proxy__"),name];
-                    })
-                  }
+                    });setProxyPage(Math.floor(proxyList.length/pageLimit));
+                  }}
                 >
                   <Plus size={16} /> 添加
                 </Button>
               </div>
-              {proxies(config).map((p, i) => (
+              {proxyList.slice(safeProxyPage*pageLimit,(safeProxyPage+1)*pageLimit).map((p, localIndex) => {const i=safeProxyPage*pageLimit+localIndex;return (
                 <div
                   key={i}
                   id={"editor-proxy-"+p.name}
@@ -483,32 +499,34 @@ export function ProfileEditor({
                   </div>
                   <AdvancedProxy value={p} edit={(fn)=>updateProxy(i, fn)} kind={p.type} />
                 </div>
-              ))}
+              )})}
+              <Pagination label="编辑代理分页" page={safeProxyPage} total={proxyList.length} limit={pageLimit} onPage={setProxyPage}/>
             </div>
             <div className="form-section">
               <div className="card-top">
                 <h3>访问者（私有隧道）</h3>
                 <Button
-                  onClick={() =>
+                  onClick={() => {
                     update((c) => {
                       c.visitors ??= [];
+                      let n=c.visitors.length+1;while(c.visitors.some((v:Obj)=>v.name==="visitor-"+n))n++;
                       c.visitors.push({
-                        name: "visitor-" + (c.visitors.length + 1),
+                        name: "visitor-" + n,
                         type: "stcp",
                         serverName: "",
                         secretKey: "",
                         bindAddr: "127.0.0.1",
                         bindPort: 9000,
                       });
-                    })
-                  }
+                    });setVisitorPage(Math.floor(visitorList.length/pageLimit));
+                  }}
                 >
                   <Plus size={16} />
                   添加访问者
                 </Button>
               </div>
-              {(Array.isArray(config.visitors) ? config.visitors : []).map(
-                (v: Obj, i: number) => (
+              {visitorList.slice(safeVisitorPage*pageLimit,(safeVisitorPage+1)*pageLimit).map(
+                (v: Obj, localIndex: number) => {const i=safeVisitorPage*pageLimit+localIndex;return (
                   <div
                     key={i}
                     className="card"
@@ -602,8 +620,9 @@ export function ProfileEditor({
                     </div>
                     <AdvancedVisitor value={v} edit={(fn)=>updateVisitor(i, fn)} kind={v.type} />
                   </div>
-                ),
+                )},
               )}
+              <Pagination label="编辑访问者分页" page={safeVisitorPage} total={visitorList.length} limit={pageLimit} onPage={setVisitorPage}/>
             </div>
           </>
         )}
@@ -613,7 +632,7 @@ export function ProfileEditor({
           </div>
         )}
         <div className="modal-footer">
-          <Button onClick={onClose}>取消</Button>
+          <Button disabled={busy} onClick={onClose}>取消</Button>
           <Button kind="primary" type="submit" disabled={busy || !!parseError}>
             <Check size={16} />
             {busy ? "保存中…" : "保存配置"}

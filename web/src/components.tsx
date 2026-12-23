@@ -1,3 +1,4 @@
+import {usePageVisible} from "./hooks";
 import React, { useEffect, useRef, useState } from "react";
 import { Activity, Network, Search, X } from "lucide-react";
 import { api, enc, date, size, type Runtime, type Metrics } from "./api";
@@ -172,16 +173,18 @@ export function Pagination({
   total,
   onPage,
   limit,
+  label="连接分页",
 }: {
   page: number;
   total: number;
   onPage: (p: number) => void;
   limit: number;
+  label?:string;
 }) {
   const pages = Math.ceil(total / limit);
   if (pages <= 1) return null;
   return (
-    <div className="pagination" aria-label="连接分页">
+    <div className="pagination" aria-label={label}>
       <Button disabled={page <= 0} onClick={() => onPage(page - 1)}>
         上一页
       </Button>
@@ -302,11 +305,14 @@ export function Modal({
   title,
   onClose,
   children,
+  dismissible=true,
 }: {
   title: string;
   onClose: () => void;
   children: React.ReactNode;
+  dismissible?:boolean;
 }) {
+  const closeRef=useRef({onClose,dismissible});closeRef.current={onClose,dismissible};
   const el = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const prior = document.activeElement as HTMLElement;
@@ -315,13 +321,13 @@ export function Modal({
     );
     first?.focus();
     const listener = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && closeRef.current.dismissible) {e.preventDefault();closeRef.current.onClose();}
       if (e.key === "Tab") {
         const a = Array.from(
           el.current?.querySelectorAll<HTMLElement>(
-            "button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href]",
+            "button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href],summary,[tabindex]:not([tabindex='-1'])",
           ) ?? [],
-        );
+        ).filter(node=>node.tabIndex>=0&&node.getClientRects().length>0);
         if (!a.length) return;
         const i = a.indexOf(document.activeElement as HTMLElement);
         if (e.shiftKey && i <= 0) {
@@ -343,7 +349,7 @@ export function Modal({
     <div
       className="modal-backdrop"
       onMouseDown={(e) => {
-        if (e.currentTarget === e.target) onClose();
+        if (e.currentTarget === e.target&&dismissible) onClose();
       }}
     >
       <div
@@ -355,7 +361,7 @@ export function Modal({
       >
         <div className="modal-header">
           <h2>{title}</h2>
-          <button className="icon-btn" onClick={onClose} aria-label="关闭">
+          <button className="icon-btn" disabled={!dismissible} onClick={onClose} aria-label="关闭">
             <X size={18} />
           </button>
         </div>
@@ -365,6 +371,8 @@ export function Modal({
   );
 }
 export function ClientRegistry({ id }: { id: string }) {
+  const foreground=usePageVisible();
+  const [registryPage,setRegistryPage]=useState(0);
   const [open, setOpen] = useState(false),
     [snapshot, setSnapshot] = useState<{
       source: string;
@@ -378,8 +386,9 @@ export function ClientRegistry({ id }: { id: string }) {
       }[];
     } | null>(null),
     [error, setError] = useState("");
+  useEffect(()=>{setSnapshot(null);setError("");setRegistryPage(0)},[id]);
   useEffect(() => {
-    if (!open) return;
+    if (!open || !foreground) return;
     const ctrl = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const run = async () => {
@@ -407,7 +416,8 @@ export function ClientRegistry({ id }: { id: string }) {
       ctrl.abort();
       clearTimeout(timer);
     };
-  }, [id, open]);
+  }, [id, open,foreground]);
+  const registrySafePage=Math.min(registryPage,Math.max(0,Math.ceil((snapshot?.proxies.length??0)/24)-1));
   return (
     <div
       style={{
@@ -445,7 +455,7 @@ export function ClientRegistry({ id }: { id: string }) {
                 / {snapshot.proxies.length} 个代理
               </p>
               {snapshot.proxies.length ? (
-                <div className="table-wrap">
+                <><div className="table-wrap">
                   <table className="table">
                     <thead>
                       <tr>
@@ -455,7 +465,7 @@ export function ClientRegistry({ id }: { id: string }) {
                       </tr>
                     </thead>
                     <tbody>
-                      {snapshot.proxies.map((v, i) => (
+                      {snapshot.proxies.slice(registrySafePage*24,(registrySafePage+1)*24).map((v, i) => (
                         <tr key={v.name + i}>
                           <td>{v.name}</td>
                           <td>{v.proxy_type || v.type || "—"}</td>
@@ -476,7 +486,7 @@ export function ClientRegistry({ id }: { id: string }) {
                       ))}
                     </tbody>
                   </table>
-                </div>
+                </div><Pagination label="注册状态分页" page={registrySafePage} total={snapshot.proxies.length} limit={24} onPage={setRegistryPage}/></>
               ) : (
                 <p className="small muted">接口暂未返回代理注册信息。</p>
               )}

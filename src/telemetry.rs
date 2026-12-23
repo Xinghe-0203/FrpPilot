@@ -4,11 +4,11 @@
 //! Cumulative series are never attributed as profile lifetime totals.
 use crate::{metrics, store, supervisor::Supervisor};
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Client, Url, redirect::Policy};
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
     io::Read,
     path::PathBuf,
@@ -146,6 +146,8 @@ pub struct TelemetryManager {
     file: PathBuf,
     registry: Arc<Mutex<Registry>>,
     observation: Arc<Mutex<Observation>>,
+    // Request-local credentials; reuse only the credential-free connection pool.
+    client: Client,
 }
 
 #[derive(Default)]
@@ -265,6 +267,7 @@ impl TelemetryManager {
             file,
             registry: Arc::new(Mutex::new(registry)),
             observation: Arc::new(Mutex::new(Observation::default())),
+            client: metrics::http_client()?,
         })
     }
 
@@ -420,10 +423,18 @@ impl TelemetryManager {
             .filter_map(|id| registry.sources.get(id).cloned())
             .collect();
         let (samples, locals) = tokio::join!(
-            sample_sources(targets),
-            sample_locals(&specs, &registry, supervisor)
+            sample_sources(targets, &self.client),
+            sample_locals(&specs, &registry, supervisor, &self.client)
         );
         let status_after = supervisor.statuses().await;
+        let before_by_id: HashMap<_, _> = status_before
+            .iter()
+            .map(|s| (s.profile_id.as_str(), s))
+            .collect();
+        let after_by_id: HashMap<_, _> = status_after
+            .iter()
+            .map(|s| (s.profile_id.as_str(), s))
+            .collect();
         let mut source_statuses = Vec::new();
         for id in &used {
             if let Some(source) = registry.sources.get(id) {
@@ -465,12 +476,11 @@ impl TelemetryManager {
             let source = source_id
                 .and_then(|id| samples.get(id))
                 .and_then(|r| r.as_ref().ok());
-            let before = status_before
-                .iter()
-                .find(|s| s.profile_id == spec.profile_id);
-            let after = status_after
-                .iter()
-                .find(|s| s.profile_id == spec.profile_id);
+            let runtime = stable_runtime(
+                before_by_id.get(spec.profile_id.as_str()).copied(),
+                after_by_id.get(spec.profile_id.as_str()).copied(),
+            );
+            let local = locals.get(&spec.profile_id).map(local_running_index);
             for proxy in &spec.proxies {
                 let mut row = ProxyTelemetry {
                     profile_id: spec.profile_id.clone(),
@@ -532,13 +542,11 @@ impl TelemetryManager {
                 // Native FRPC 0.72.1 /api/status reports the original
                 // config name; FRPS reports the user-prefixed registered name.
                 let key = (proxy.effective_name.clone(), proxy.kind.clone());
-                let local = locals.get(&spec.profile_id);
                 let owner = source.stable_owners.get(&key);
-                let runtime = stable_runtime(before, after);
                 if !spec.enabled
                     || runtime.is_none()
-                    || !local.is_some_and(|s| {
-                        local_running(s, &(proxy.name.clone(), proxy.kind.clone()))
+                    || !local.as_ref().is_some_and(|s| {
+                        s.get(&(proxy.name.as_str(), proxy.kind.as_str())) == Some(&true)
                     })
                 {
                     row.attribution = "client_unverified".into();
@@ -557,11 +565,17 @@ impl TelemetryManager {
                     proxies.push(row);
                     continue;
                 };
+                // parse_metrics emits uniquely keyed rows in BTreeMap order.
+                // Binary search avoids scanning every metric for every proxy.
                 let metric = source
                     .snapshot
                     .proxies
-                    .iter()
-                    .find(|m| m.name == key.0 && m.proxy_type == key.1);
+                    .binary_search_by(|m| {
+                        (m.name.as_str(), m.proxy_type.as_str())
+                            .cmp(&(key.0.as_str(), key.1.as_str()))
+                    })
+                    .ok()
+                    .map(|i| &source.snapshot.proxies[i]);
                 row.attribution = "verified_current_owner".into();
                 row.status = Some("online".into());
                 row.sampled_at = Some(source.snapshot.sampled_at);
@@ -818,12 +832,15 @@ fn collisions(specs: &[ProfileSpec], registry: &Registry) -> Conflicts {
     conflicts
 }
 
-fn local_running(sample: &metrics::ClientSnapshot, key: &ProxyKey) -> bool {
-    let mut matches = sample
-        .proxies
-        .iter()
-        .filter(|p| p.name == key.0 && p.proxy_type == key.1);
-    matches.next().is_some_and(|p| p.status == "running") && matches.next().is_none()
+fn local_running_index(sample: &metrics::ClientSnapshot) -> HashMap<(&str, &str), bool> {
+    let mut matches = HashMap::with_capacity(sample.proxies.len());
+    for p in &sample.proxies {
+        matches
+            .entry((p.name.as_str(), p.proxy_type.as_str()))
+            .and_modify(|running| *running = false)
+            .or_insert(p.status == "running");
+    }
+    matches
 }
 
 use crate::supervisor::RuntimeStatus;
@@ -878,54 +895,74 @@ fn observed_delta(
     )
 }
 
+struct ProfileAccumulator {
+    count: usize,
+    verified: usize,
+    coverage: usize,
+    interval: Option<(u64, u64)>,
+    aligned: bool,
+    input: Option<u64>,
+    output: Option<u64>,
+}
+impl Default for ProfileAccumulator {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            verified: 0,
+            coverage: 0,
+            interval: None,
+            aligned: true,
+            input: Some(0),
+            output: Some(0),
+        }
+    }
+}
+impl ProfileAccumulator {
+    fn add(&mut self, row: &ProxyTelemetry) {
+        let interval = row.interval_start_at.zip(row.sampled_at);
+        if self.count == 0 {
+            self.interval = interval;
+        }
+        self.aligned &= interval.is_some() && interval == self.interval;
+        self.count += 1;
+        self.verified += usize::from(row.attribution == "verified_current_owner");
+        self.coverage += usize::from(
+            row.observed_delta_in_bytes.is_some() && row.observed_delta_out_bytes.is_some(),
+        );
+        self.input = self
+            .input
+            .zip(row.observed_delta_in_bytes)
+            .and_then(|(a, b)| a.checked_add(b));
+        self.output = self
+            .output
+            .zip(row.observed_delta_out_bytes)
+            .and_then(|(a, b)| a.checked_add(b));
+    }
+}
 fn aggregate_profiles(specs: &[ProfileSpec], rows: &[ProxyTelemetry]) -> Vec<ProfileTelemetry> {
+    // One pass over rows instead of filtering all rows for every profile.
+    let mut by_profile: HashMap<&str, ProfileAccumulator> = HashMap::with_capacity(specs.len());
+    for row in rows {
+        by_profile
+            .entry(row.profile_id.as_str())
+            .or_default()
+            .add(row);
+    }
     specs
         .iter()
         .map(|spec| {
-            let items: Vec<_> = rows
-                .iter()
-                .filter(|row| row.profile_id == spec.profile_id)
-                .collect();
-            let verified = items
-                .iter()
-                .filter(|r| r.attribution == "verified_current_owner")
-                .count();
-            let coverage = items
-                .iter()
-                .filter(|r| {
-                    r.observed_delta_in_bytes.is_some() && r.observed_delta_out_bytes.is_some()
-                })
-                .count();
-            let common_interval = items
-                .first()
-                .and_then(|r| Some((r.interval_start_at?, r.sampled_at?)))
-                .is_some_and(|(start, end)| {
-                    items
-                        .iter()
-                        .all(|r| r.interval_start_at == Some(start) && r.sampled_at == Some(end))
-                });
-            let complete = !items.is_empty() && coverage == items.len() && common_interval;
-            let input = if complete {
-                items
-                    .iter()
-                    .try_fold(0u64, |acc, r| acc.checked_add(r.observed_delta_in_bytes?))
-            } else {
-                None
-            };
-            let output = if complete {
-                items
-                    .iter()
-                    .try_fold(0u64, |acc, r| acc.checked_add(r.observed_delta_out_bytes?))
-            } else {
-                None
-            };
+            let a = by_profile
+                .remove(spec.profile_id.as_str())
+                .unwrap_or_default();
+            let complete =
+                a.count != 0 && a.count == spec.proxies.len() && a.coverage == a.count && a.aligned;
             ProfileTelemetry {
                 profile_id: spec.profile_id.clone(),
                 expected_proxies: spec.proxies.len(),
-                verified_proxies: verified,
-                delta_coverage: coverage,
-                observed_delta_in_bytes: input,
-                observed_delta_out_bytes: output,
+                verified_proxies: a.verified,
+                delta_coverage: a.coverage,
+                observed_delta_in_bytes: if complete { a.input } else { None },
+                observed_delta_out_bytes: if complete { a.output } else { None },
             }
         })
         .collect()
@@ -933,16 +970,22 @@ fn aggregate_profiles(specs: &[ProfileSpec], rows: &[ProxyTelemetry]) -> Vec<Pro
 
 async fn sample_sources(
     targets: Vec<Source>,
+    client: &Client,
 ) -> BTreeMap<String, std::result::Result<SourceSample, String>> {
     let mut jobs = JoinSet::new();
     for source in targets {
+        let client = client.clone();
         jobs.spawn(async move {
             let id = source.id.clone();
-            let result =
-                match tokio::time::timeout(Duration::from_secs(18), sample_source(&source)).await {
-                    Ok(result) => result.map_err(|e| e.to_string()),
-                    Err(_) => Err("FRPS telemetry sample deadline exceeded".into()),
-                };
+            let result = match tokio::time::timeout(
+                Duration::from_secs(18),
+                sample_source(&source, &client),
+            )
+            .await
+            {
+                Ok(result) => result.map_err(|e| e.to_string()),
+                Err(_) => Err("FRPS telemetry sample deadline exceeded".into()),
+            };
             (id, result)
         });
     }
@@ -959,6 +1002,7 @@ async fn sample_locals(
     specs: &[ProfileSpec],
     registry: &Registry,
     supervisor: &Supervisor,
+    client: &Client,
 ) -> BTreeMap<String, metrics::ClientSnapshot> {
     let mut jobs = JoinSet::new();
     let limit = Arc::new(Semaphore::new(8));
@@ -970,6 +1014,7 @@ async fn sample_locals(
         {
             let profile = spec.profile_id.clone();
             let limit = limit.clone();
+            let client = client.clone();
             jobs.spawn(async move {
                 let _permit = limit.acquire_owned().await.ok()?;
                 let config = metrics::MetricsConfig {
@@ -977,7 +1022,9 @@ async fn sample_locals(
                     username: Some(username),
                     password: Some(password),
                 };
-                let status = metrics::client_status(&config).await.ok()?;
+                let status = metrics::client_status_with_client(&config, &client)
+                    .await
+                    .ok()?;
                 Some((profile, status))
             });
         }
@@ -995,19 +1042,12 @@ async fn sample_locals(
     results
 }
 
-async fn sample_source(source: &Source) -> Result<SourceSample> {
-    let client = Client::builder()
-        .no_proxy()
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|_| anyhow::anyhow!("Could not initialize telemetry HTTP client"))?;
+async fn sample_source(source: &Source, client: &Client) -> Result<SourceSample> {
     // Bracket raw counter scrape with two ownership observations. If ownership changes
     // during the scrape, the row is not attributed even to the latest visible owner.
-    let first = fetch_owners(source, &client).await?;
-    let snapshot = metrics::sample(&source.metrics()).await?;
-    let second = fetch_owners(source, &client).await?;
+    let first = fetch_owners(source, client).await?;
+    let snapshot = metrics::sample_with_client(&source.metrics(), client).await?;
+    let second = fetch_owners(source, client).await?;
     let stable_owners = first
         .into_iter()
         .filter(|(key, owner)| second.get(key) == Some(owner))
@@ -1302,12 +1342,16 @@ mod tests {
                 status: "running".into(),
             }],
         };
-        assert!(local_running(&sample, &("echo".into(), "tcp".into())));
-        assert!(!local_running(
-            &sample,
-            &("tenant.echo".into(), "tcp".into())
-        ));
-        assert!(!local_running(&sample, &("echo".into(), "udp".into())));
+        let index = local_running_index(&sample);
+        assert_eq!(index.get(&("echo", "tcp")), Some(&true));
+        assert_eq!(index.get(&("tenant.echo", "tcp")), None);
+        assert_eq!(index.get(&("echo", "udp")), None);
+        let mut duplicate = sample.clone();
+        duplicate.proxies.push(sample.proxies[0].clone());
+        assert_eq!(
+            local_running_index(&duplicate).get(&("echo", "tcp")),
+            Some(&false)
+        );
     }
 
     #[test]
@@ -1558,6 +1602,86 @@ mod tests {
             ],
         );
         assert_eq!(overflow[0].observed_delta_in_bytes, None);
+    }
+
+    #[test]
+    fn aggregation_scales_across_profiles_and_rejects_missing_rows() {
+        // Synthetic dashboard at the configured proxy/profile scale. No network
+        // data, timings never gate correctness (CI host speed varies).
+        let mut specs = Vec::new();
+        let mut rows = Vec::new();
+        for i in 0..128 {
+            let mut p = spec(&format!("profile-{i}"), "client", "tcp");
+            p.proxies.clear();
+            for j in 0..64 {
+                let name = format!("proxy-{j}");
+                p.proxies.push(ProxySpec {
+                    name: name.clone(),
+                    effective_name: name.clone(),
+                    kind: "tcp".into(),
+                });
+                rows.push(ProxyTelemetry {
+                    profile_id: p.profile_id.clone(),
+                    source_id: Some("source".into()),
+                    name: name.clone(),
+                    effective_name: name,
+                    proxy_type: "tcp".into(),
+                    attribution: "verified_current_owner".into(),
+                    warning: None,
+                    status: Some("online".into()),
+                    current_connections: None,
+                    server_series_in_bytes: None,
+                    server_series_out_bytes: None,
+                    observed_delta_in_bytes: Some(10),
+                    observed_delta_out_bytes: Some(20),
+                    sampled_at: Some(200),
+                    interval_start_at: Some(100),
+                });
+            }
+            specs.push(p);
+        }
+        // Reference legacy full scan for each profile, equivalent complete data.
+        let start = Instant::now();
+        let baseline: Vec<_> = specs
+            .iter()
+            .map(|p| {
+                let matched: Vec<_> = rows
+                    .iter()
+                    .filter(|r| r.profile_id == p.profile_id)
+                    .collect();
+                (
+                    matched.len(),
+                    matched
+                        .iter()
+                        .map(|r| r.observed_delta_in_bytes.unwrap())
+                        .sum::<u64>(),
+                    matched
+                        .iter()
+                        .map(|r| r.observed_delta_out_bytes.unwrap())
+                        .sum::<u64>(),
+                )
+            })
+            .collect();
+        let old = start.elapsed();
+        let start = Instant::now();
+        let actual = aggregate_profiles(&specs, &rows);
+        let new = start.elapsed();
+        for (value, expected) in actual.iter().zip(baseline) {
+            assert_eq!(
+                (
+                    value.delta_coverage,
+                    value.observed_delta_in_bytes,
+                    value.observed_delta_out_bytes
+                ),
+                (expected.0, Some(expected.1), Some(expected.2))
+            );
+            assert_eq!(value.verified_proxies, 64);
+        }
+        rows.pop();
+        let missing = aggregate_profiles(&specs, &rows);
+        assert_eq!(missing.last().unwrap().delta_coverage, 63);
+        assert_eq!(missing.last().unwrap().observed_delta_in_bytes, None);
+        eprintln!("synthetic 128x64 aggregation reference/full-scan={old:?}, single-pass={new:?}");
     }
 
     #[tokio::test]

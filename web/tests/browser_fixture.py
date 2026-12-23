@@ -10,6 +10,16 @@ proxy_states = {}
 cleared_logs = set()
 export_tickets = {}
 desktop_mode = False
+stress_tables=False
+hold_next_profiles=False
+hold_next_patch=False
+held_patch=threading.Event()
+release_patch=threading.Event()
+held_profiles=threading.Event()
+release_profiles=threading.Event()
+authenticated=True
+manifest_missing=False
+problem_rows=[{"version":"0.41.0","reason":"fixture invalid bytes","can_quarantine":True,"blocked_by_profiles":False},{"version":"0.40.0","reason":"fixture referenced","can_quarantine":False,"blocked_by_profiles":True}]
 def bump(p):p["revision"]=hashlib.sha256((p.get("revision","")+str(time.time_ns())).encode()).hexdigest()
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self,*a,**k): super().__init__(*a,directory=str(ROOT),**k)
@@ -23,10 +33,13 @@ class Handler(SimpleHTTPRequestHandler):
     do_PUT=lambda self:self.route()
     do_DELETE=lambda self:self.route()
     def route(self):
+        global hold_next_profiles,hold_next_patch,authenticated
         path=self.path.removeprefix('/apps/pilot').removeprefix('/api/v1')
         body=json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))) or b'{}')
         calls.append((self.command,path))
-        if self.command != 'GET': assert self.headers.get('X-CSRF-Token')=='fixture-token'
+        if self.command != 'GET' and path!='/login': assert self.headers.get('X-CSRF-Token')=='fixture-token'
+        if not authenticated and path not in ('/session','/login'):
+            data=json.dumps({'error':'Authentication required'}).encode();self.send_response(401);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
         result={}
         if path.startswith('/exports/download/'):
             item=export_tickets.pop(path.rsplit('/',1)[1],None)
@@ -38,12 +51,15 @@ class Handler(SimpleHTTPRequestHandler):
                 assert set(body)=={'name'}
                 body={**body,'text':json.dumps({'schema_version':1,'redacted':body['name']=='frp-pilot-template.json','profiles':[]})}
             else:assert set(body)=={'name','text'}
+            if body['name']=='frpc.toml':time.sleep(.7)
             ticket=secrets.token_urlsafe(32);export_tickets[ticket]=body
             result={'ticket':ticket,'name':body['name'],'size':len(body['text'].encode()),'expires_in_seconds':60}
-        elif path=='/session': result={'authenticated':True,'csrf_token':'fixture-token','setup_required':False}
+        elif path=='/session': result={'authenticated':authenticated,'csrf_token':'fixture-token' if authenticated else None,'setup_required':False}
+        elif path=='/login':authenticated=True;result={'ok':True}
+        elif path=='/logout':authenticated=False;result={'ok':True}
         elif path=='/health': result={'version':'fixture-test','platform':'linux','arch':'x86_64','setup_required':False,'mode':'desktop' if desktop_mode else 'web'}
         elif path=='/runtime':result=list(runtime.values())
-        elif path=='/metrics':result={'source':'fixture','sampled_at':int(time.time()*1000),'proxies':[],'warning':'测试：未设置服务器统计'}
+        elif path=='/metrics':result={'source':'fixture','sampled_at':int(time.time()*1000),'proxies':[{'name':f'stress-{i:03d}','status':'online','traffic_in_bytes':i,'traffic_out_bytes':i*2,'current_connections':0} for i in range(250)] if stress_tables else [],'warning':'测试：未设置服务器统计'}
         elif path=='/metrics/settings':result={'server_url':'','username':''}
         elif path=='/telemetry/settings': result={'sources':telemetry_sources,'bindings':telemetry_bindings}
         elif path=='/telemetry/sources' and self.command=='POST':
@@ -63,7 +79,7 @@ class Handler(SimpleHTTPRequestHandler):
             now=int(time.time()*1000);owner=telemetry_bindings.get('profile-1')
             assert owner, 'Unbound inspector must never sample telemetry'
             result={'sampled_at':now,'sources':[{'source_id':owner,'name':'Fixture source','status':'available','sampled_at':now,'server_started_at':now-60000,'warning':None}],'profiles':[{'profile_id':'profile-1','expected_proxies':2,'verified_proxies':1,'delta_coverage':1,'observed_delta_in_bytes':None,'observed_delta_out_bytes':None}],'proxies':[{'profile_id':'profile-1','source_id':owner,'name':'fixture-tcp','effective_name':'fixture-user.fixture-tcp','proxy_type':'tcp','attribution':'verified_current_owner','warning':None,'status':'online','current_connections':0,'server_series_in_bytes':8192,'server_series_out_bytes':8192,'observed_delta_in_bytes':1024,'observed_delta_out_bytes':2048,'sampled_at':now,'interval_start_at':now-8000},{'profile_id':'profile-1','source_id':owner,'name':'fixture-xtcp','effective_name':'fixture-xtcp','proxy_type':'xtcp','attribution':'unsupported_direct','warning':'Direct XTCP traffic bypasses FRPS','status':None,'current_connections':None,'server_series_in_bytes':None,'server_series_out_bytes':None,'observed_delta_in_bytes':None,'observed_delta_out_bytes':None,'sampled_at':None,'interval_start_at':None}],'counter_scope':'frps_series_and_verified_observed_deltas','warning':'Server series may include older owners; fixture test'}
-        elif path=='/app-update':result={'current_version':'0.1.0','latest_version':'0.3.0','compatible_version':'0.2.0','update_available':True,'release_url':'https://github.com/Xinghe-0203/FrpPilot/releases/tag/v0.2.0','published_at':None,'asset':{'name':'fixture.zip','url':'https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/fixture.zip','size':123,'sha256':'a'*64,'checksums_url':'https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/SHA256SUMS'},'status':'available'}
+        elif path=='/app-update':result={'current_version':'0.1.0','latest_version':'0.3.0','compatible_version':'0.2.0','update_available':True,'release_url':'https://github.com/Xinghe-0203/FrpPilot/releases/tag/v0.2.0','published_at':None,'asset':{'name':'fixture.zip','url':'https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/fixture.zip','size':123,'sha256':'a'*64,'checksums_url':None if manifest_missing else 'https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/SHA256SUMS'},'status':'available'}
         elif path=='/app-update/prepare':
             assert body['version']=='0.2.0'
             result={'ticket':'a'*43,'name':'fixture.zip','size':123,'sha256':'a'*64,'expires_in_seconds':600}
@@ -72,6 +88,10 @@ class Handler(SimpleHTTPRequestHandler):
             draft=body['backup']['profiles'][0];result={'dry_run':body['dry_run'],'imported':[{'name':draft['name']}],'skipped':[],'warnings':[]}
             if not body['dry_run']:profiles.append({**draft,'id':'backup-restore','enabled':False,'auto_start':False})
         elif path=='/versions/status':result={'state':'ready'}
+        elif path=='/versions/problems':result=problem_rows
+        elif path.endswith('/quarantine') and path.startswith('/versions/'):
+            version=path.split('/')[2];row=next(p for p in problem_rows if p['version']==version);assert row['can_quarantine'] and not row['blocked_by_profiles'];problem_rows.remove(row);result={'version':version,'status':'quarantined'}
+        elif path=='/versions/releases':result=[{'version':'0.72.1','sha256':'fixture','is_latest':True},{'version':'0.50.0','verification_source':'official_manifest_pending','is_latest':False}]+([{'version':f'0.40.{i}','verification_source':'official_manifest_pending'} for i in range(50)] if stress_tables else [])
         elif path.startswith('/versions/'):result=[{'version':'0.72.1','sha256':'fixture','installed_at':int(time.time()),'asset_size':500,'is_latest':True}]
         elif path=='/profiles/batch':
             items=[]
@@ -85,7 +105,10 @@ class Handler(SimpleHTTPRequestHandler):
         elif path=='/profiles':
             if self.command=='POST':
                 result={**body,'id':'profile-1','server_addr':'127.0.0.1','server_port':7000,'protocol':'tcp','auth_method':'token','proxy_count':1,'proxy_types':['tcp']};bump(result);profiles.append(result)
-            else:result=[{k:v for k,v in p.items() if k!='config_toml'} for p in profiles]
+            else:
+                result=[{k:v for k,v in p.items() if k!='config_toml'} for p in profiles]
+                if hold_next_profiles:
+                    hold_next_profiles=False;held_profiles.set();release_profiles.wait(10)
         elif path.startswith('/profiles/'):
             seg=path.split('/')
             p=next((x for x in profiles if x['id']==seg[2]),None)
@@ -95,7 +118,10 @@ class Handler(SimpleHTTPRequestHandler):
                 data=json.dumps({'error':'configuration changed, refresh and review'}).encode()
                 self.send_response(409);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
             if len(seg)==3:
-                if self.command=='PATCH':p.update(body);bump(p)
+                if self.command=='PATCH':
+                    if hold_next_patch:
+                        hold_next_patch=False;held_patch.set();release_patch.wait(15)
+                    p.update(body);bump(p)
                 if self.command=='DELETE':profiles.remove(p)
                 result=p
             elif seg[3] in ('start','restart','stop'):
@@ -112,14 +138,14 @@ class Handler(SimpleHTTPRequestHandler):
                     assert body['names']==['fixture-proxy'] and body['restart']==(runtime.get(p['id'],{}).get('state')=='running')
                     row['enabled']=body['enabled'];proxy_states[p['id']]=body['enabled'];bump(p)
                     result={'ok':True,'saved':True,'restarted':body['restart'],'proxies':[row]}
-                else:result={'proxies':[row],'revision':p['revision']}
+                else:result={'proxies':[row]+([{**row,'name':f'fixture-proxy-{i:03d}'} for i in range(1,512)] if stress_tables else []),'revision':p['revision']}
             elif seg[3]=='logs':
                 if len(seg)==5 and seg[4]=='clear':cleared_logs.add(p['id']);result={'ok':True,'cleared':1}
                 else:result=[] if p['id'] in cleared_logs else [{'timestamp':int(time.time()*1000),'level':'INFO','message':'fixture log, not actual FRP; token=fixture-secret'}]
         data=json.dumps(result).encode()
         self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
 def main():
-    global desktop_mode
+    global desktop_mode,stress_tables,hold_next_profiles,hold_next_patch,authenticated,manifest_missing
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     try:
@@ -144,6 +170,8 @@ def main():
         page.once('dialog',lambda d:d.accept())
         with page.expect_download() as editor_export:
             page.get_by_role('button',name='导出 TOML').click()
+            page.keyboard.press('Escape')
+            expect(page.get_by_role('dialog',name='连接配置')).to_be_visible()
         assert editor_export.value.suggested_filename=='frpc.toml'
         assert 'useCompression = true' in editor_export.value.path().read_text()
         page.get_by_role('button',name='保存配置').click()
@@ -236,6 +264,9 @@ def main():
         assert 'fixture-secret' not in page.locator('.log-box').inner_text()
         page.get_by_role('button',name='暂停轮询').click()
         expect(page.get_by_text('已暂停自动轮询，当前日志快照保持不变。')).to_be_visible()
+        paused_reads=sum(method=='GET' and path.endswith('/logs') for method,path in calls)
+        page.wait_for_timeout(3200)
+        assert sum(method=='GET' and path.endswith('/logs') for method,path in calls)==paused_reads
         page.get_by_label('搜索日志').fill('不存在的日志')
         expect(page.get_by_text('没有匹配的日志记录。')).to_be_visible()
         page.get_by_label('搜索日志').fill('')
@@ -244,6 +275,8 @@ def main():
         assert diagnostics.value.suggested_filename=='frp-pilot-diagnostics.txt'
         assert 'fixture-secret' not in diagnostics.value.path().read_text()
         page.get_by_role('button',name='立即刷新').click()
+        page.wait_for_timeout(250)
+        assert sum(method=='GET' and path.endswith('/logs') for method,path in calls)==paused_reads+1
         page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='清空日志').click()
         expect(page.get_by_text('没有日志记录。')).to_be_visible()
         page.get_by_role('button',name='配置文件',exact=True).click()
@@ -278,6 +311,7 @@ def main():
         expect(page.get_by_text('握手成功 · 0 ms',exact=True)).to_be_visible()
         page.get_by_role('button',name='FRP 版本').click()
         expect(page.get_by_role('heading',name='已安装版本')).to_be_visible()
+        expect(page.get_by_text('安装时校验官方清单',exact=True)).to_be_visible()
         page.get_by_role('button',name='设置 / 关于').click()
         page.get_by_role('tab',name='常规').click()
         page.get_by_role('button',name='夜间模式').click()
@@ -359,7 +393,115 @@ def main():
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         page.get_by_label('筛选连接状态').select_option('disabled')
         expect(page.get_by_text('没有匹配的连接')).to_be_visible()
+        # Repro: a slow poll returns an older profile list after a manual refresh.
+        page.set_viewport_size({'width':1440,'height':900})
+        page.get_by_role('button',name='刷新状态').click()
+        page.wait_for_timeout(300)
+        hold_next_profiles=True
+        page.get_by_role('button',name='刷新状态').click()
+        assert held_profiles.wait(5),'held older request did not start'
+        profiles[0]['name']='更新后的配置'
+        page.get_by_role('button',name='刷新状态').click()
+        expect(page.locator('#quick-profile option').filter(has_text='更新后的配置')).to_have_count(1,timeout=9000)
+        release_profiles.set();page.wait_for_timeout(400)
+        expect(page.locator('#quick-profile option').filter(has_text='更新后的配置')).to_have_count(1,timeout=9000)
+        page.evaluate("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'}); document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_timeout(250)
+        hidden_reads=sum(path=='/runtime' for method,path in calls)
+        page.wait_for_timeout(3900)
+        assert sum(path=='/runtime' for method,path in calls)==hidden_reads
+        page.evaluate("Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'}); document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_timeout(500)
+        assert sum(path=='/runtime' for method,path in calls)>hidden_reads
+        # 512 saved proxies and 250 FRPS rows: bounded DOM, search, selection retained.
+        stress_tables=True
+        page.get_by_role('button',name='代理管理',exact=True).click()
+        proxy_area=page.get_by_role('region',name='代理配置管理')
+        expect(proxy_area.get_by_text('显示 512 / 512 个代理',exact=False)).to_be_visible()
+        assert proxy_area.get_by_role('row').count()==25
+        page.get_by_label('选择代理 fixture-proxy',exact=True).check()
+        proxy_area.get_by_role('button',name='下一页').click()
+        expect(proxy_area.get_by_text('已选择 1 个代理')).to_be_visible()
+        page.get_by_label('搜索代理').fill('fixture-proxy-511')
+        expect(proxy_area.get_by_role('row').filter(has_text='fixture-proxy-511')).to_be_visible()
+        assert proxy_area.get_by_role('row').count()==2
+        page.get_by_label('选择全部筛选代理').check()
+        expect(proxy_area.get_by_text('已选择 2 个代理')).to_be_visible()
+        # Focus a distant structured editor entry; only six complex cards mount.
+        profiles[0]['config_toml']='serverAddr="127.0.0.1"\n'+''.join(f'[[proxies]]\nname="{name}"\ntype="tcp"\nlocalPort=9090\nremotePort=10090\n' for name in ['fixture-proxy']+[f'fixture-proxy-{i:03d}' for i in range(1,512)])
+        bump(profiles[0])
+        proxy_area.get_by_role('row').filter(has_text='fixture-proxy-511').get_by_role('button',name='编辑').click()
+        focused=page.locator('#editor-proxy-fixture-proxy-511')
+        expect(focused).to_be_visible()
+        assert page.locator('[id^=editor-proxy-]').count()<=6
+        focused.get_by_label('远程端口').fill('23456')
+        editor_pager=page.locator('[aria-label="编辑代理分页"]')
+        editor_pager.get_by_role('button',name='上一页').click()
+        assert page.locator('[id^=editor-proxy-]').count()==6
+        editor_pager.get_by_role('button',name='下一页').click()
+        expect(focused.get_by_label('远程端口')).to_have_value('23456')
+        page.get_by_role('dialog',name='连接配置').get_by_role('button',name='取消',exact=True).click()
+        page.get_by_role('button',name='总览',exact=True).click()
+        panel=page.locator('.card').filter(has=page.get_by_role('heading',name='服务器代理信息'))
+        expect(panel.get_by_label('筛选服务器代理')).to_be_visible()
+        assert panel.get_by_role('row').count()==13
+        panel.get_by_label('筛选服务器代理').fill('stress-249')
+        expect(panel.get_by_text('stress-249',exact=True)).to_be_visible()
+        assert panel.get_by_role('row').count()==2
+        page.get_by_role('button',name='FRP 版本').click()
+        release_panel=page.locator('.card').filter(has=page.get_by_role('heading',name='官方发布版本'))
+        expect(release_panel.get_by_label('搜索核心版本')).to_be_visible()
+        assert release_panel.get_by_role('row').count()==17
+        release_panel.get_by_label('搜索核心版本').fill('0.50.0')
+        expect(release_panel.get_by_role('row').filter(has_text='0.50.0')).to_be_visible()
+        assert release_panel.get_by_role('row').count()==2
+        assert not any(path=='/versions/problems' for method,path in calls)
+        page.get_by_role('button',name='扫描损坏核心').click()
+        safe_problem=page.get_by_role('row').filter(has_text='fixture invalid bytes')
+        blocked_problem=page.get_by_role('row').filter(has_text='fixture referenced')
+        expect(blocked_problem.get_by_role('button',name='隔离损坏核心')).to_be_disabled()
+        page.once('dialog',lambda d:d.accept());safe_problem.get_by_role('button',name='隔离损坏核心').click()
+        expect(page.get_by_text('损坏核心已隔离，可重新下载')).to_be_visible()
+        assert len(problem_rows)==1
+        page.get_by_role('button',name='总览',exact=True).click()
+        # Authentication expiration must discard the plaintext modal draft.
+        page.get_by_role('button',name='新建连接').first.click()
+        page.get_by_label('配置名称').fill('previous-session-secret-draft')
+        authenticated=False
+        expect(page.get_by_label('管理员密码')).to_be_visible(timeout=12000)
+        page.get_by_label('管理员密码').fill('fixture-login')
+        page.get_by_role('button',name='登录',exact=True).click()
+        expect(page.get_by_role('heading',name='连接总览')).to_be_visible()
+        assert page.get_by_role('dialog').count()==0
+        # An authorized old save may complete after session expiration. Its close
+        # callback must not close an entirely different editor in the new login.
+        page.get_by_role('button',name='连接与隧道').click()
+        page.locator('.profile-item').filter(has_text='更新后的配置').click()
+        page.get_by_role('button',name='编辑 / 切换版本').click()
+        page.get_by_label('配置名称').fill('old-session-saving')
+        hold_next_patch=True
+        page.get_by_role('button',name='保存配置',exact=True).click()
+        assert held_patch.wait(5),'old mutation must be in flight'
+        authenticated=False
+        expect(page.get_by_label('管理员密码')).to_be_visible(timeout=12000)
+        page.get_by_label('管理员密码').fill('fixture-login')
+        page.get_by_role('button',name='登录',exact=True).click()
+        expect(page.get_by_role('heading',name='连接总览')).to_be_visible()
+        page.get_by_role('button',name='新建连接').first.click()
+        page.get_by_label('配置名称').fill('new-session-editor-preserved')
+        release_patch.set();page.wait_for_timeout(600)
+        expect(page.get_by_label('配置名称')).to_have_value('new-session-editor-preserved')
+        page.get_by_role('dialog',name='连接配置').get_by_role('button',name='取消',exact=True).click()
+        stress_tables=False
+        manifest_missing=True
+        page.get_by_role('button',name='设置 / 关于').click()
+        page.get_by_role('tab',name='备份与更新').click()
+        page.get_by_role('button',name='检查软件更新').click()
+        expect(page.get_by_role('button',name='下载并校验安装包')).to_be_disabled()
+        expect(page.get_by_role('link',name='官方直接下载')).to_be_visible()
+        manifest_missing=False
         assert not errors, errors
+        print('PASS stale refresh ordering, paused poll count, 512 proxies→24 DOM rows, 250 metrics→12 rows, search/cross-page selection, expired-session draft disposal, missing manifest gate')
         print('PASS: rendered dashboard, CRUD create/transport flags, start/logs, versions, theme, batch select across pages, 32 cap, partial failure, batch start/restart/stop, metadata, server/proxy TCP probes, confirmed proxy toggles, verified update ticket, contrast/reduced-motion, two telemetry sources and explicit binding, no unbound polls, partial/XTCP unknown, backup preview+import, update link check, redacted export, log filtering/redaction/pause, 36-profile pagination/filter, mobile keyboard focus and 320px no overflow')
         # Desktop mode deliberately delegates through native route, not WebKit downloads.
         desktop_mode=True

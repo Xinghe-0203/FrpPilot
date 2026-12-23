@@ -359,12 +359,7 @@ async fn pinned_profile(a: &App, id: &str) -> Result<Profile> {
     if p.version != "latest" {
         return Ok(p);
     }
-    let installed = a.versions.installed().await?;
-    let version = installed
-        .first()
-        .context("No installed verified frpc version; complete initial download or install one")?
-        .version
-        .clone();
+    let version = a.versions.latest_installed_version().await?.version;
     a.store
         .update(
             id,
@@ -733,6 +728,47 @@ async fn installed(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>>
     guard(&a, &h, false)?;
     response(a.versions.installed().await?)
 }
+async fn version_problems(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
+    guard(&a, &h, false)?;
+    let mut problems = tokio::select! {v=a.versions.problems()=>v?,_=cancelled(&a.shutdown)=>return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"Service is shutting down".into()))};
+    let profiles = a.store.list_summaries().await;
+    for problem in &mut problems {
+        problem.blocked_by_profiles = profiles
+            .iter()
+            .any(|p| p.version == problem.version || p.version == "latest");
+        problem.can_quarantine &= !problem.blocked_by_profiles;
+    }
+    response(problems)
+}
+
+async fn quarantine_version(
+    State(a): State<App>,
+    h: HeaderMap,
+    ApiPath(version): ApiPath<String>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, true)?;
+    owned_task(async move {
+        // Keep the same exclusion as version removal: no profile may start,
+        // change version, or be created while invalid cache is isolated.
+        let _g = a.mutation.write().await;
+        ensure_running(&a)?;
+        if a.store
+            .list_summaries()
+            .await
+            .iter()
+            .any(|p| p.version == version || p.version == "latest")
+        {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "Version referenced by a profile; select another version first".into(),
+            ));
+        }
+        a.versions.quarantine(&version).await?;
+        response(json!({"version":version,"status":"quarantined"}))
+    })
+    .await
+}
+
 async fn releases(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
     guard(&a, &h, false)?;
     response(
@@ -1230,6 +1266,8 @@ fn router(a: App) -> Router {
         )
         .route("/telemetry", get(telemetry_sample))
         .route("/versions/installed", get(installed))
+        .route("/versions/problems", get(version_problems))
+        .route("/versions/{version}/quarantine", post(quarantine_version))
         .route("/versions/releases", get(releases))
         .route("/versions/status", get(versions_status))
         .route("/versions/install", post(install_version))
@@ -2015,5 +2053,199 @@ mod app_update_route_tests {
             serde_json::from_slice(&to_bytes(backup.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(payload["redacted"], true);
         assert_eq!(payload["profiles"].as_array().unwrap().len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod version_recovery_route_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn quarantine_requires_auth_csrf_and_rejects_exact_or_latest_profile_reference() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("private");
+        private_dir(&root).unwrap();
+        let password = "fixture-only-password";
+        let app = App {
+            auth: Auth::open(&root, Some(password.into()), None, "/".into(), false).unwrap(),
+            store: Store::open(root.join("profiles")).unwrap(),
+            supervisor: Supervisor::new(root.join("runtime")),
+            telemetry: telemetry::TelemetryManager::new(root.join("telemetry.json")).unwrap(),
+            versions: VersionManager::new(root.join("versions")).unwrap(),
+            updates: app_updates::UpdateDownloads::new(root.join("updates")).unwrap(),
+            exports: exports::ExportDownloads::new(),
+            root: root.clone(),
+            update_mode: app_updates::UpdateMode::Desktop,
+            shutdown: watch::channel(false).0,
+            mutation: Arc::new(RwLock::new(())),
+            profile_ops: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            lifecycle_slots: Arc::new(tokio::sync::Semaphore::new(32)),
+            download: watch::channel(DownloadState {
+                state: "idle".into(),
+                message: None,
+            })
+            .0,
+            metrics: Arc::new(RwLock::new(None)),
+            metrics_cache: Arc::new(Mutex::new(None)),
+        };
+        let version = "0.61.0";
+        let damaged = root.join("versions").join(version);
+        private_dir(&damaged).unwrap();
+        write_private_atomic(&damaged.join("LICENSE"), b"fixture-only damaged cache").unwrap();
+        assert_eq!(
+            version_problems(State(app.clone()), HeaderMap::new())
+                .await
+                .err()
+                .unwrap()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            quarantine_version(
+                State(app.clone()),
+                HeaderMap::new(),
+                ApiPath(version.into())
+            )
+            .await
+            .err()
+            .unwrap()
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8877"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8877"),
+        );
+        let (cookie, session) = app.auth.login(&headers, password.into()).await.unwrap();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(cookie.to_str().unwrap().split(';').next().unwrap()).unwrap(),
+        );
+
+        assert_eq!(
+            quarantine_version(State(app.clone()), headers.clone(), ApiPath(version.into()))
+                .await
+                .err()
+                .unwrap()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token.unwrap()).unwrap(),
+        );
+        for referenced in ["latest", version] {
+            let profile = app
+                .store
+                .create(ProfileInput {
+                    name: "fixture".into(),
+                    enabled: false,
+                    auto_start: false,
+                    version: referenced.into(),
+                    config_toml: "serverAddr='127.0.0.1'".into(),
+                })
+                .await
+                .unwrap();
+            let problems = version_problems(State(app.clone()), headers.clone())
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(problems[0]["version"], version);
+            assert_eq!(problems[0]["blocked_by_profiles"], true);
+            assert_eq!(problems[0]["can_quarantine"], false);
+            assert_eq!(
+                quarantine_version(State(app.clone()), headers.clone(), ApiPath(version.into()))
+                    .await
+                    .err()
+                    .unwrap()
+                    .0,
+                StatusCode::CONFLICT
+            );
+            assert!(damaged.exists());
+            app.store.delete(&profile.id).await.unwrap();
+        }
+        let problems = version_problems(State(app.clone()), headers.clone())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(problems[0]["can_quarantine"], true);
+        let result =
+            quarantine_version(State(app.clone()), headers.clone(), ApiPath(version.into()))
+                .await
+                .unwrap()
+                .0;
+        assert_eq!(result["status"], "quarantined");
+        assert!(!damaged.exists());
+        assert!(!result.to_string().contains(root.to_str().unwrap()));
+        assert!(
+            version_problems(State(app.clone()), headers)
+                .await
+                .unwrap()
+                .0
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Profile pinning must choose the highest intact semver, not the
+        // newest corrupt directory or lexical version ordering.
+        use sha2::Digest;
+        let mut executable = vec![0u8; 128];
+        let machine = if std::env::consts::ARCH == "x86_64" {
+            0x8664u16
+        } else {
+            0xaa64u16
+        };
+        let file_name = if cfg!(windows) {
+            executable[..2].copy_from_slice(b"MZ");
+            executable[60..64].copy_from_slice(&64u32.to_le_bytes());
+            executable[64..68].copy_from_slice(b"PE\0\0");
+            executable[68..70].copy_from_slice(&machine.to_le_bytes());
+            executable[86] = 2;
+            executable[88] = 0x0b;
+            executable[89] = 2;
+            "frpc.exe"
+        } else {
+            executable[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            executable[16] = 2;
+            executable[18] = if std::env::consts::ARCH == "x86_64" {
+                62
+            } else {
+                183
+            };
+            "frpc"
+        };
+        let hash = format!("{:x}", sha2::Sha256::digest(&executable));
+        for version in ["1.2.9", "1.2.10"] {
+            let dir = root.join("versions").join(version);
+            private_dir(&dir).unwrap();
+            write_private_atomic(&dir.join("LICENSE"), b"fixture").unwrap();
+            write_private_atomic(&dir.join(file_name), &executable).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dir.join(file_name), fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            write_private_atomic(&dir.join("receipt.json"),&serde_json::to_vec(&json!({"version":version,"installed_at":1,"sha256":"ab".repeat(32),"binary_sha256":hash})).unwrap()).unwrap();
+        }
+        private_dir(&root.join("versions").join("1.3.0")).unwrap();
+        let profile = app
+            .store
+            .create(ProfileInput {
+                name: "pin fixture".into(),
+                enabled: true,
+                auto_start: false,
+                version: "latest".into(),
+                config_toml: "serverAddr='127.0.0.1'".into(),
+            })
+            .await
+            .unwrap();
+        let pinned = pinned_profile(&app, &profile.id).await.unwrap();
+        assert_eq!(pinned.version, "1.2.10");
+        assert_eq!(app.store.get(&profile.id).await.unwrap().version, "1.2.10");
     }
 }

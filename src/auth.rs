@@ -17,8 +17,13 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 const MAX_SESSIONS: usize = 128;
+const PASSWORD_WORKERS: usize = 2;
+const LOGIN_ATTEMPTS_PER_MINUTE: usize = 12;
+const CHANGE_ATTEMPTS_PER_MINUTE: usize = 6;
+const ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
 fn random() -> String {
     let mut b = [0u8; 32];
     RandOs.fill_bytes(&mut b);
@@ -43,6 +48,8 @@ pub struct Auth {
     sessions: Arc<Mutex<HashMap<[u8; 32], Session>>>,
     desktop: Arc<Mutex<Option<(String, Instant)>>>,
     attempts: Arc<Mutex<Vec<Instant>>>,
+    change_attempts: Arc<Mutex<Vec<Instant>>>,
+    password_workers: Arc<Semaphore>,
     cookie_path: String,
     secure: bool,
 }
@@ -108,6 +115,8 @@ impl Auth {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             desktop: Arc::new(Mutex::new(bootstrap)),
             attempts: Arc::new(Mutex::new(Vec::new())),
+            change_attempts: Arc::new(Mutex::new(Vec::new())),
+            password_workers: Arc::new(Semaphore::new(PASSWORD_WORKERS)),
             cookie_path,
             secure,
         })
@@ -197,18 +206,7 @@ impl Auth {
         if pw.len() > 256 || pw.is_empty() {
             bail!("invalid credentials")
         }
-        {
-            let mut a = self
-                .attempts
-                .lock()
-                .map_err(|_| anyhow!("authentication unavailable"))?;
-            let now = Instant::now();
-            a.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
-            if a.len() >= 12 {
-                bail!("too many attempts; wait one minute")
-            }
-            a.push(now);
-        }
+        let permit = self.admit_password_work(false)?;
         let h = self
             .hash
             .lock()
@@ -216,6 +214,9 @@ impl Auth {
             .clone();
         let original = h.clone();
         let ok = tokio::task::spawn_blocking(move || {
+            // Keep the permit inside the blocking worker: cancellation of the
+            // HTTP waiter must not let more memory-hard work enter the pool.
+            let _permit = permit;
             PasswordHash::new(&h)
                 .ok()
                 .is_some_and(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
@@ -226,6 +227,29 @@ impl Auth {
         }
         self.issue_if_hash(&original)
     }
+    fn admit_password_work(&self, change: bool) -> Result<OwnedSemaphorePermit> {
+        let permit = self
+            .password_workers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow!("authentication busy; retry shortly"))?;
+        let (attempts, limit) = if change {
+            (&self.change_attempts, CHANGE_ATTEMPTS_PER_MINUTE)
+        } else {
+            (&self.attempts, LOGIN_ATTEMPTS_PER_MINUTE)
+        };
+        let mut attempts = attempts
+            .lock()
+            .map_err(|_| anyhow!("authentication unavailable"))?;
+        let now = Instant::now();
+        attempts.retain(|t| now.duration_since(*t) < ATTEMPT_WINDOW);
+        if attempts.len() >= limit {
+            bail!("too many attempts; wait one minute")
+        }
+        attempts.push(now);
+        Ok(permit)
+    }
+
     fn issue_if_hash(&self, verified_hash: &str) -> Result<(HeaderValue, SessionView)> {
         let current = self
             .hash
@@ -281,6 +305,7 @@ impl Auth {
         if !(12..=256).contains(&new.len()) {
             bail!("new password must contain 12–256 bytes")
         }
+        let permit = self.admit_password_work(true)?;
         let hash = self
             .hash
             .lock()
@@ -288,6 +313,7 @@ impl Auth {
             .clone();
         let previous = hash.clone();
         let next = tokio::task::spawn_blocking(move || -> Result<String> {
+            let _permit = permit;
             let parsed = PasswordHash::new(&hash).map_err(|_| anyhow!("invalid password hash"))?;
             Argon2::default()
                 .verify_password(old.as_bytes(), &parsed)
@@ -315,6 +341,12 @@ impl Auth {
             .desktop
             .lock()
             .map_err(|_| anyhow!("bootstrap unavailable"))? = None;
+        // A successful change revokes every old session and resets this
+        // endpoint's short-lived retry budget; login has its own independent
+        // budget. No permanent lockout or account disable is introduced.
+        if let Ok(mut attempts) = self.change_attempts.lock() {
+            attempts.clear();
+        }
         if self.initial_path.exists() {
             if let Err(e) = check_private_file(&self.initial_path)
                 .and_then(|_| fs::remove_file(&self.initial_path).map_err(Into::into))
@@ -379,6 +411,74 @@ mod tests {
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(same_origin(&h).is_err())
     }
+    #[tokio::test]
+    async fn password_work_is_bounded_and_change_rate_limit_does_not_lock_out_login() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("auth");
+        crate::store::private_dir(&root).unwrap();
+        let a = Auth::open(
+            &root,
+            Some("old-password-123".into()),
+            Some("t".repeat(48)),
+            "/".into(),
+            false,
+        )
+        .unwrap();
+        let cookie = a.bootstrap(&"t".repeat(48)).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            HeaderValue::from_str(cookie.to_str().unwrap().split(';').next().unwrap()).unwrap(),
+        );
+        h.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(a.view(&h).csrf_token.as_deref().unwrap()).unwrap(),
+        );
+        // Two active memory-hard workers make either endpoint fail promptly,
+        // without counting rejected busy requests against the retry budgets.
+        let held = a
+            .password_workers
+            .clone()
+            .try_acquire_many_owned(PASSWORD_WORKERS as u32)
+            .unwrap();
+        let login = a.login(&HeaderMap::new(), "old-password-123".into()).await;
+        assert!(login.err().unwrap().to_string().contains("busy"));
+        let change = a
+            .change(&h, "old-password-123".into(), "new-password-456".into())
+            .await;
+        assert!(change.err().unwrap().to_string().contains("busy"));
+        assert!(a.attempts.lock().unwrap().is_empty());
+        assert!(a.change_attempts.lock().unwrap().is_empty());
+        drop(held);
+
+        // Exhausting the change budget cannot exhaust the independent ordinary
+        // login budget. Simulate expiry without sleeping a minute.
+        *a.change_attempts.lock().unwrap() = vec![Instant::now(); CHANGE_ATTEMPTS_PER_MINUTE];
+        let change = a
+            .change(&h, "old-password-123".into(), "new-password-456".into())
+            .await;
+        assert!(
+            change
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("wait one minute")
+        );
+        assert!(
+            a.login(&HeaderMap::new(), "old-password-123".into())
+                .await
+                .is_ok()
+        );
+        *a.change_attempts.lock().unwrap() =
+            vec![Instant::now() - ATTEMPT_WINDOW; CHANGE_ATTEMPTS_PER_MINUTE];
+        a.change(&h, "old-password-123".into(), "new-password-456".into())
+            .await
+            .unwrap();
+        assert!(a.change_attempts.lock().unwrap().is_empty());
+        assert!(!a.view(&h).authenticated);
+        assert_eq!(a.password_workers.available_permits(), PASSWORD_WORKERS);
+    }
+
     #[tokio::test]
     async fn password_change_revokes_sessions_even_when_legacy_file_cleanup_fails() {
         let temp = tempfile::tempdir().unwrap();

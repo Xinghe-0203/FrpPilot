@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -165,6 +165,11 @@ struct Admin {
 struct Record {
     admin: Option<Admin>,
     fatal_connection_error: Option<String>,
+    // Wall clock timestamps are for display only. Ownership and stable-session
+    // decisions use actor-local epoch/monotonic time.
+    capture_epoch: u64,
+    connected_this_run: bool,
+    connected_since: Option<Instant>,
     status: RuntimeStatus,
     logs: VecDeque<LogEntry>,
     log_bytes: usize,
@@ -184,6 +189,9 @@ impl Entry {
             record: Mutex::new(Record {
                 admin: None,
                 fatal_connection_error: None,
+                capture_epoch: 0,
+                connected_this_run: false,
+                connected_since: None,
                 status: RuntimeStatus::stopped(id),
                 logs: VecDeque::new(),
                 log_bytes: 0,
@@ -299,7 +307,7 @@ impl Supervisor {
         let path = dir.join(format!("{}.toml", uuid::Uuid::new_v4()));
         store::write_private_atomic(&path, normalized.as_bytes())?;
         let entry = Arc::new(Entry::new("configuration-check"));
-        let secrets = Arc::new(config::secrets(raw));
+        let secrets = Arc::new(config::Redactor::new(&config::secrets(raw)));
         let result = async {
             let mut child = command(&exe, &dir)
                 .arg("verify")
@@ -372,6 +380,9 @@ impl Supervisor {
             r.status = RuntimeStatus::stopped(&profile.id);
             r.admin = None;
             r.fatal_connection_error = None;
+            r.capture_epoch = r.capture_epoch.wrapping_add(1);
+            r.connected_this_run = false;
+            r.connected_since = None;
             r.status.login_fail_exit =
                 config::login_fail_exit(&profile.config_toml).unwrap_or(true);
             r.status.state = "starting".into();
@@ -438,7 +449,7 @@ impl Supervisor {
         let mut secret_values = config::secrets(&profile.config_toml);
         secret_values.push(password.clone());
         secret_values.push(user.clone());
-        let secrets = Arc::new(secret_values);
+        let secrets = Arc::new(config::Redactor::new(&secret_values));
         let mut verifier = match command(&exe, &dir)
             .arg("verify")
             .arg("-c")
@@ -796,7 +807,7 @@ async fn monitor(
     process_guard: ProcessGuard,
     exe: PathBuf,
     dir: PathBuf,
-    secrets: Arc<Vec<String>>,
+    secrets: Arc<config::Redactor>,
     integrity: LaunchIntegrity,
 ) {
     enum End {
@@ -846,25 +857,21 @@ async fn monitor(
         // Drain final exit/auth diagnostics before deciding whether recovery is safe.
         drain_readers(std::mem::take(&mut readers)).await;
         drop(guard.take());
+        // Even if an aborted reader has not yet been scheduled to finish, its
+        // old actor epoch can no longer change connection state.
+        let (eligible, stable) = {
+            let mut r = e.lock();
+            r.capture_epoch = r.capture_epoch.wrapping_add(1);
+            (
+                r.connected_this_run
+                    && r.fatal_connection_error.is_none()
+                    && r.status.state == "running",
+                r.status.process_ready
+                    && r.connected_since
+                        .is_some_and(|since| since.elapsed() >= Duration::from_secs(60)),
+            )
+        };
         if let End::Exit(Ok(exit_status)) = &exited {
-            let (eligible, stable) = {
-                let r = e.lock();
-                let connected_this_run = r
-                    .status
-                    .last_connected_at
-                    .zip(r.status.started_at)
-                    .is_some_and(|(connected, started)| connected >= started);
-                let stable = r.status.process_ready
-                    && r.status
-                        .last_connected_at
-                        .is_some_and(|connected| now().saturating_sub(connected) >= 60_000);
-                (
-                    connected_this_run
-                        && r.fatal_connection_error.is_none()
-                        && r.status.state == "running",
-                    stable,
-                )
-            };
             if stable {
                 consecutive = 0;
             }
@@ -967,6 +974,8 @@ async fn monitor(
                 };
                 {
                     let mut r = e.lock();
+                    r.connected_this_run = false;
+                    r.connected_since = None;
                     r.status.pid = child.id();
                     r.status.started_at = Some(now());
                     r.status.state = "running".into();
@@ -1059,6 +1068,9 @@ async fn drain_readers(readers: Vec<JoinHandle<()>>) {
             .is_err()
         {
             task.abort();
+            // Cancellation is normally immediate at the next await. Keep a
+            // hard upper bound and rely on actor epochs if a task is delayed.
+            let _ = timeout(Duration::from_millis(250), &mut task).await;
         }
     }
 }
@@ -1066,9 +1078,10 @@ async fn drain_readers(readers: Vec<JoinHandle<()>>) {
 async fn capture<R: AsyncRead + Unpin>(
     mut reader: R,
     e: Arc<Entry>,
-    secrets: Arc<Vec<String>>,
+    secrets: Arc<config::Redactor>,
     level: &str,
 ) {
+    let epoch = e.lock().capture_epoch;
     let mut buf = [0u8; 4096];
     let mut line = Vec::with_capacity(512);
     let mut oversize = false;
@@ -1079,13 +1092,13 @@ async fn capture<R: AsyncRead + Unpin>(
         };
         if n == 0 {
             if oversize || !line.is_empty() {
-                record_line(&e, &secrets, level, &line, oversize);
+                record_line(&e, epoch, &secrets, level, &line, oversize);
             }
             return;
         }
         for &b in &buf[..n] {
             if b == b'\n' {
-                record_line(&e, &secrets, level, &line, oversize);
+                record_line(&e, epoch, &secrets, level, &line, oversize);
                 line.clear();
                 oversize = false;
             } else if !oversize {
@@ -1140,23 +1153,40 @@ fn known_auth_rejection(message: &str) -> bool {
         || m.contains("received different oidc subject")
         || (m.contains("oauth2") && (m.contains("401 unauthorized") || m.contains("403 forbidden")))
 }
-fn record_line(e: &Entry, secrets: &[String], level: &str, line: &[u8], oversize: bool) {
+fn record_line(
+    e: &Entry,
+    epoch: u64,
+    secrets: &config::Redactor,
+    level: &str,
+    line: &[u8],
+    oversize: bool,
+) {
+    if e.lock().capture_epoch != epoch {
+        return;
+    }
     if oversize {
         e.push("warn", "oversized FRP log line omitted".into());
         return;
     }
     let raw = String::from_utf8_lossy(line);
     let raw = raw.trim_end_matches('\r');
-    let safe = config::redact(raw, secrets)
-        .chars()
-        .filter(|c| !c.is_control() || *c == '\t')
-        .collect::<String>();
+    let safe = secrets
+        .redact_bounded(raw, MAX_LOG_LINE_BYTES)
+        .map(|s| {
+            s.chars()
+                .filter(|c| !c.is_control() || *c == '\t')
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| "FRP diagnostic omitted (redaction limit)".into());
     if level != "verify" {
         let service = source_message(raw, "client/service.go");
         let control = source_message(raw, "client/control.go");
         let mut r = e.lock();
         // A stop waiter may still coexist with final diagnostics. Do not let
         // a delayed login log repaint a stopping/failed process as connected.
+        if r.capture_epoch != epoch {
+            return;
+        }
         if r.status.state == "running" && r.fatal_connection_error.is_none() {
             if let Some(admin) = r.admin.as_mut() {
                 let expected = format!("admin server listen on 127.0.0.1:{}", admin.port);
@@ -1182,6 +1212,8 @@ fn record_line(e: &Entry, secrets: &[String], level: &str, line: &[u8], oversize
                     || message == "login to server success"
                 {
                     if r.fatal_connection_error.is_none() {
+                        r.connected_this_run = true;
+                        r.connected_since = Some(Instant::now());
                         r.status.process_ready = true;
                         r.status.connection_state = "connected".into();
                         r.status.last_connected_at = Some(now());
@@ -1256,8 +1288,8 @@ mod tests {
         let e = Entry::new("fixture");
         e.lock().status.state = "running".into();
         e.lock().status.login_fail_exit = false;
-        let secret = vec!["my-private-token".into()];
-        let emit = |line: &str| record_line(&e, &secret, "info", line.as_bytes(), false);
+        let secret = config::Redactor::new(&["my-private-token".into()]);
+        let emit = |line: &str| record_line(&e, 0, &secret, "info", line.as_bytes(), false);
         emit("2026/12/23 [I] [client/service.go:369] try to connect to server...");
         assert_eq!(e.status().connect_attempts, 1);
         emit(
@@ -1294,6 +1326,28 @@ mod tests {
     }
 
     #[test]
+    fn delayed_reader_cannot_set_new_child_connected_even_with_wall_clock_jump() {
+        let e = Entry::new("fixture");
+        {
+            let mut r = e.lock();
+            r.status.state = "running".into();
+            r.status.started_at = Some(u64::MAX);
+            r.capture_epoch = 7;
+        }
+        let login = b"[client/service.go:389] login to server success, get run id [abc123]";
+        record_line(&e, 6, &config::Redactor::Empty, "info", login, false);
+        assert!(!e.status().process_ready);
+        assert!(!e.lock().connected_this_run);
+        record_line(&e, 7, &config::Redactor::Empty, "info", login, false);
+        let r = e.lock();
+        // Wall clock is earlier than the reported start (clock correction),
+        // but the current child has undeniably logged in.
+        assert!(r.status.last_connected_at.unwrap() < r.status.started_at.unwrap());
+        assert!(r.connected_this_run && r.status.process_ready);
+        assert!(r.connected_since.unwrap().elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
     fn initial_retry_limit_is_bounded_but_recovery_remains_frp_owned() {
         let e = Entry::new("fixture");
         {
@@ -1304,14 +1358,16 @@ mod tests {
         }
         record_line(
             &e,
-            &[],
+            0,
+            &config::Redactor::Empty,
             "info",
             b"[client/service.go:369] try to connect to server...",
             false,
         );
         record_line(
             &e,
-            &[],
+            0,
+            &config::Redactor::Empty,
             "info",
             b"[client/service.go:380] connect to server error: connection refused",
             false,
@@ -1325,14 +1381,16 @@ mod tests {
         }
         record_line(
             &e,
-            &[],
+            0,
+            &config::Redactor::Empty,
             "info",
             b"[client/service.go:369] try to connect to server...",
             false,
         );
         record_line(
             &e,
-            &[],
+            0,
+            &config::Redactor::Empty,
             "info",
             b"[client/service.go:380] connect to server error: connection refused",
             false,
@@ -1354,7 +1412,7 @@ mod tests {
         let capture_task = tokio::spawn(capture(
             reader,
             entry.clone(),
-            Arc::new(vec!["secret-marker".into()]),
+            Arc::new(config::Redactor::new(&["secret-marker".into()])),
             "info",
         ));
         writer.write_all(b"before secret-marker\n").await.unwrap();
@@ -1384,7 +1442,7 @@ mod tests {
         capture(
             input.as_bytes(),
             e.clone(),
-            Arc::new(vec!["mytoken".into()]),
+            Arc::new(config::Redactor::new(&["mytoken".into()])),
             "info",
         )
         .await;

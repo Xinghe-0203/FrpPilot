@@ -705,10 +705,14 @@ mod win_privacy {
 #[derive(Clone)]
 pub struct Store {
     path: PathBuf,
-    profiles: Arc<Mutex<BTreeMap<String, Profile>>>,
-    // Separate short-lived snapshot lock: frequent metadata reads need not wait
-    // for filesystem writes, TOML validation, or cloning private config bodies.
-    summaries: Arc<Mutex<BTreeMap<String, ProfileSummary>>>,
+    // Only blocking writer tasks acquire this gate. Readers clone a single
+    // immutable snapshot pointer; no filesystem I/O occurs under their lock.
+    writer: Arc<Mutex<()>>,
+    snapshot: Arc<Mutex<Arc<Snapshot>>>,
+}
+struct Snapshot {
+    profiles: BTreeMap<String, Profile>,
+    summaries: BTreeMap<String, ProfileSummary>,
 }
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self> {
@@ -746,25 +750,29 @@ impl Store {
         }
         Ok(Self {
             path,
-            profiles: Arc::new(Mutex::new(profiles)),
-            summaries: Arc::new(Mutex::new(summaries)),
+            writer: Arc::new(Mutex::new(())),
+            snapshot: Arc::new(Mutex::new(Arc::new(Snapshot {
+                profiles,
+                summaries,
+            }))),
         })
     }
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Profile>> {
-        self.profiles.lock().unwrap_or_else(|e| e.into_inner())
-    }
-    fn summary_lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, ProfileSummary>> {
-        self.summaries.lock().unwrap_or_else(|e| e.into_inner())
+    fn snapshot(&self) -> Arc<Snapshot> {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
     pub async fn list_summaries(&self) -> Vec<ProfileSummary> {
-        self.summary_lock().values().cloned().collect()
+        self.snapshot().summaries.values().cloned().collect()
     }
     pub async fn list(&self) -> Vec<Profile> {
-        self.lock().values().cloned().collect()
+        self.snapshot().profiles.values().cloned().collect()
     }
     pub async fn get(&self, id: &str) -> Result<Profile> {
         validate_id(id)?;
-        self.lock()
+        self.snapshot()
+            .profiles
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow!("profile not found"))
@@ -775,8 +783,9 @@ impl Store {
     ) -> Result<T> {
         let s = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut current = s.lock();
-            let mut next = current.clone();
+            let _writer = s.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let current = s.snapshot();
+            let mut next = current.profiles.clone();
             let result = mutate(&mut next)?;
             if next.len() > MAX_PROFILES {
                 bail!("profile limit reached");
@@ -790,19 +799,27 @@ impl Store {
             // Build the prospective summary snapshot before committing any
             // bytes. Only a changed/new TOML needs validation/parsing; all
             // unchanged profiles reuse the previously derived retry policy.
-            let previous = s.summary_lock().clone();
             let mut summaries = BTreeMap::new();
             for (id, profile) in &next {
-                let cached = match (current.get(id), previous.get(id)) {
+                let cached = match (current.profiles.get(id), current.summaries.get(id)) {
                     (Some(old), Some(meta)) if old.config_toml == profile.config_toml => Some(meta),
                     _ => None,
                 };
                 summaries.insert(id.clone(), ProfileSummary::from_profile(profile, cached)?);
             }
             write_private_atomic(&s.path, &data).context("save private profiles")?;
-            *current = next;
-            // Readers observe either complete old or complete new summaries.
-            *s.summary_lock() = summaries;
+            // Publish private profiles and derived metadata together, only
+            // after the durable rename succeeds. Old readers keep their Arc.
+            let snapshot = Arc::new(Snapshot {
+                profiles: next,
+                summaries,
+            });
+            let old = std::mem::replace(
+                &mut *s.snapshot.lock().unwrap_or_else(|e| e.into_inner()),
+                snapshot,
+            );
+            // Drop the potentially large old snapshot outside the lock.
+            drop(old);
             Ok(result)
         })
         .await
@@ -1096,6 +1113,43 @@ mod tests {
         let clone = latest.iter().find(|m| m.id == cloned.id).unwrap();
         assert!(!clone.enabled && !clone.auto_start && !clone.login_fail_exit);
         assert_eq!(Store::open(root).unwrap().list_summaries().await, latest);
+    }
+
+    #[tokio::test]
+    async fn full_profile_reads_do_not_wait_for_blocking_writer() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path().join("store")).unwrap();
+        let initial = s.create(input()).await.unwrap();
+        let id = initial.id.clone();
+        let writer = s.clone();
+        let change_id = id.clone();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            writer
+                .transaction(move |p| {
+                    p.get_mut(&change_id).unwrap().name = "new-name".into();
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(3))
+                        .unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        entered_rx.await.unwrap();
+        let now = std::time::Instant::now();
+        // The old implementation blocked here on the writer's std mutex.
+        // Both views must remain old until durable commit completes.
+        assert_eq!(s.get(&id).await.unwrap().name, initial.name);
+        assert_eq!(s.list().await[0].name, initial.name);
+        assert_eq!(s.list_summaries().await[0].name, initial.name);
+        assert!(now.elapsed() < std::time::Duration::from_secs(1));
+        release_tx.send(()).unwrap();
+        task.await.unwrap();
+        assert_eq!(s.get(&id).await.unwrap().name, "new-name");
+        assert_eq!(s.list_summaries().await[0].name, "new-name");
     }
 
     #[cfg(unix)]

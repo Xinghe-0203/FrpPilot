@@ -275,7 +275,7 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
     file = safeOfficialRelease(result?.asset?.url),
     manifest = safeOfficialRelease(result?.asset?.checksums_url);
   const prepare = async () => {
-    if (!result?.asset || !result.latest_version || !result.update_available)
+    if (!result?.asset || !result.latest_version || !result.update_available || !manifest)
       return;
     setPreparing(true);
     setPrepared(null);
@@ -373,7 +373,7 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
                 <>
                   <Button
                     kind={prepared ? "" : "primary"}
-                    disabled={preparing}
+                    disabled={preparing||!manifest}
                     onClick={() => void prepare()}
                   >
                     <CloudDownload size={15} />
@@ -383,6 +383,7 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
                         ? "重新下载并校验"
                         : "下载并校验安装包"}
                   </Button>
+                  {!manifest&&<span className="small muted" role="status">缺少官方校验清单，无法在应用内校验安装包。</span>}
                   {prepared && (
                     <a
                       className="btn primary"

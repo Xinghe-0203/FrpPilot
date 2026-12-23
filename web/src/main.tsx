@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Activity,
@@ -45,6 +45,7 @@ import {
   type Input,
   type Runtime,
   type Version,
+  type VersionProblem,
   type Health,
   type Metrics,
   type MetricSettings,
@@ -102,6 +103,7 @@ import {
   TelemetrySourcesPanel,
   ProfileTelemetryPanel,
 } from "./telemetry-panels";
+import {usePageVisible,sameSnapshot} from "./hooks";
 import "./styles.css";
 
 const nav = [
@@ -115,6 +117,8 @@ const nav = [
 ] as const;
 type Page = (typeof nav)[number][0];
 function App() {
+  const foreground=usePageVisible();
+  const refreshSequence=useRef(0),authEpoch=useRef(0),actionLock=useRef(false);
   const [selectedProfileId, setSelectedProfileId] = useState("");
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
   const [batchSelected, setBatchSelected] = useState<string[]>([]),
@@ -166,7 +170,12 @@ function App() {
     [query, setQuery] = useState(""),
     [filter, setFilter] = useState<ConnectionFilter>("all"),
     [connectionPage, setConnectionPage] = useState(0),
+    [serverProxyPage,setServerProxyPage]=useState(0),
+    [serverProxySearch,setServerProxySearch]=useState(""),
     [releaseError, setReleaseError] = useState(""),
+    [releaseSearch,setReleaseSearch]=useState(""),[releasePage,setReleasePage]=useState(0),
+    [versionProblems,setVersionProblems]=useState<VersionProblem[]|null>(null),
+    [problemBusy,setProblemBusy]=useState(false),[problemError,setProblemError]=useState(""),
     [releaseLoading, setReleaseLoading] = useState(false),
     [versionStatus, setVersionStatus] = useState<{
       state: string;
@@ -195,6 +204,8 @@ function App() {
     signal?: AbortSignal;
   } | null>(null);
   const lastVersionStatus = useRef("");
+  const lastLogRead=useRef({id:"",refresh:-1});
+  const currentLog=useRef(selectedLog);currentLog.current=selectedLog;
   const navToggle = useRef<HTMLButtonElement>(null),
     navClose = useRef<HTMLButtonElement>(null),
     logBox = useRef<HTMLDivElement>(null);
@@ -238,27 +249,27 @@ function App() {
     );
     return () => clearTimeout(timer);
   }, [notice]);
+  const resetSession = () => {
+    authEpoch.current++;refreshSequence.current++;actionLock.current=false;batchLock.current=false;setWorking("");setBatchPending(null);
+    setToken();setSession({authenticated:false,setup_required:false});
+    setProfiles([]);setRuntime([]);setInstalled([]);setCatalogLoaded(false);
+    setCatalogError("");setHealth(null);lastVersionStatus.current="";setVersionProblems(null);setProblemError("");setProblemBusy(false);
+    setMetrics(null);setSamples([]);setLogs([]);setLogError("");
+    setTelemetrySettings(null);setTelemetrySettingsError("");
+    // Never resurrect plaintext configuration, password fields or stale confirmations
+    // from a previous login when a new session starts.
+    setEditor(null);setConfirm(null);setPassword("");setPasswordChange({old_password:"",new_password:"",confirmation:""});
+    setMetricConfig({server_url:"",username:""});setMetricCheck(null);setNotice(null);
+    setSelectedProfileId("");setSelectedLog("");setBatchSelected([]);setBatchReport(null);
+    setPage("overview");setMenu(false);setLoadError("");setLoading(true);
+    setQuery("");setFilter("all");setConnectionPage(0);setLogSearch("");setLogLevel("all");setLogPaused(false);setServerProxySearch("");setServerProxyPage(0);setReleaseSearch("");setReleasePage(0);
+  };
   const unauthorized = (e: unknown) => {
-    if (e instanceof ApiError && e.status === 401) {
-      setToken();
-      setSession({ authenticated: false, setup_required: false });
-      setProfiles([]);
-      setRuntime([]);
-      setInstalled([]);
-      setCatalogLoaded(false);
-      setCatalogError("");
-      setHealth(null);
-      lastVersionStatus.current = "";
-      setMetrics(null);
-      setSamples([]);
-      setLogs([]);
-      setTelemetrySettings(null);
-      setTelemetrySettingsError("");
-      return true;
-    }
+    if (e instanceof ApiError && e.status === 401) { resetSession(); return true; }
     return false;
   };
   const refreshTelemetrySettings = useCallback(async (signal?: AbortSignal) => {
+    const epoch=authEpoch.current;
     try {
       const v = await api<TelemetrySettings>(
         "/telemetry/settings",
@@ -266,12 +277,12 @@ function App() {
         undefined,
         signal,
       );
-      if (!signal?.aborted) {
+      if (!signal?.aborted&&epoch===authEpoch.current) {
         setTelemetrySettings(v);
         setTelemetrySettingsError("");
       }
     } catch (e) {
-      if (!signal?.aborted) {
+      if (!signal?.aborted&&epoch===authEpoch.current) {
         if (!unauthorized(e))
           setTelemetrySettingsError(redactDiagnostic(String(e)));
         throw e;
@@ -302,19 +313,20 @@ function App() {
         if (signal?.aborted || (!force && !pending.signal?.aborted)) return;
       }
       if (signal?.aborted) return;
+      const epoch=authEpoch.current;
       const run = (async () => {
         try {
           const [v, h] = await Promise.all([
             api<Version[]>("/versions/installed", "GET", undefined, signal),
             api<Health>("/health", "GET", undefined, signal),
           ]);
-          if (signal?.aborted) return;
-          setInstalled(v);
+          if (signal?.aborted||epoch!==authEpoch.current) return;
+          setInstalled(x=>sameSnapshot(x,v));
           setHealth(h);
           setCatalogLoaded(true);
           setCatalogError("");
         } catch (e) {
-          if (!signal?.aborted && !unauthorized(e)) {
+          if (!signal?.aborted && epoch===authEpoch.current && !unauthorized(e)) {
             setCatalogLoaded(false);
             setCatalogError(String(e));
           }
@@ -329,14 +341,16 @@ function App() {
   );
   const refresh = useCallback(
     async (signal?: AbortSignal) => {
+      const seq=++refreshSequence.current,epoch=authEpoch.current;
+      const current=()=>!signal?.aborted&&seq===refreshSequence.current&&epoch===authEpoch.current;
       try {
         const [p, r] = await Promise.all([
           api<Profile[]>("/profiles", "GET", undefined, signal),
           api<Runtime[]>("/runtime", "GET", undefined, signal),
         ]);
-        if (signal?.aborted) return;
-        setProfiles(p);
-        setRuntime(r);
+        if (!current()) return;
+        setProfiles(old=>sameSnapshot(old,p));
+        setRuntime(old=>sameSnapshot(old,r));
         setLoadError("");
         void api<{ state: string; message?: string }>(
           "/versions/status",
@@ -345,7 +359,7 @@ function App() {
           signal,
         )
           .then((x) => {
-            if (signal?.aborted) return;
+            if (!current()) return;
             const key = x.state + ":" + (x.message ?? "");
             if (
               lastVersionStatus.current &&
@@ -354,14 +368,14 @@ function App() {
             )
               void refreshCatalog(signal);
             lastVersionStatus.current = key;
-            setVersionStatus(x);
+            setVersionStatus(old=>sameSnapshot(old,x));
           })
           .catch(() => {});
       } catch (e) {
-        if (signal?.aborted) return;
+        if (!current()) return;
         if (!unauthorized(e)) setLoadError(String(e));
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (current()) setLoading(false);
       }
     },
     [refreshCatalog],
@@ -375,21 +389,22 @@ function App() {
       setCatalogError("");
       return;
     }
+    if(!foreground)return;
     const ctrl = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const run = async () => {
       await refresh(ctrl.signal);
       if (!ctrl.signal.aborted) timer = setTimeout(run, 3500);
     };
-    void refreshCatalog(ctrl.signal);
+    if(!catalogLoaded)void refreshCatalog(ctrl.signal);
     void run();
     return () => {
       ctrl.abort();
       clearTimeout(timer);
     };
-  }, [session?.authenticated, refresh, refreshCatalog]);
+  }, [session?.authenticated, foreground, refresh, refreshCatalog]);
   useEffect(() => {
-    if (!session?.authenticated || page !== "overview") return;
+    if (!session?.authenticated || page !== "overview" || !foreground) return;
     const ctrl = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const run = async () => {
@@ -426,7 +441,7 @@ function App() {
       ctrl.abort();
       clearTimeout(timer);
     };
-  }, [session?.authenticated, page, sampling]);
+  }, [session?.authenticated, page, sampling,foreground]);
   useEffect(() => {
     if (page === "versions" && session?.authenticated) {
       const ctrl = new AbortController();
@@ -434,6 +449,7 @@ function App() {
       void refreshCatalog(ctrl.signal);
       api<Version[]>("/versions/releases", "GET", undefined, ctrl.signal)
         .then((v) => {
+          if(ctrl.signal.aborted)return;
           setReleases(v);
           setReleaseError("");
         })
@@ -455,14 +471,14 @@ function App() {
         undefined,
         ctrl.signal,
       )
-        .then((v) =>
+        .then((v) => {if(ctrl.signal.aborted)return;
           setMetricConfig({
             server_url: v?.server_url ?? "",
             username: v?.username ?? "",
             has_password: v?.has_password ?? false,
             password: undefined,
-          }),
-        )
+          });
+        })
         .catch((e) => {
           if (!ctrl.signal.aborted) setMetricErr(String(e));
         });
@@ -471,10 +487,14 @@ function App() {
   }, [page, session?.authenticated]);
   useEffect(() => {
     if (!session?.authenticated || page !== "logs" || !selectedLog) {
-      setLogs([]);
+      setLogs([]);lastLogRead.current={id:"",refresh:-1};
       return;
     }
-
+    if(!foreground)return;
+    const previous=lastLogRead.current;
+    if(previous.id!==selectedLog){setLogs([]);setLogError("");}
+    if(logPaused&&previous.id===selectedLog&&previous.refresh===logRefresh)return;
+    lastLogRead.current={id:selectedLog,refresh:logRefresh};
     const ctrl = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const run = async () => {
@@ -486,11 +506,11 @@ function App() {
           ctrl.signal,
         );
         if (!ctrl.signal.aborted) {
-          setLogs(v.slice(-300));
+          setLogs(old=>sameSnapshot(old,v.slice(-300)));
           setLogError("");
         }
       } catch (e) {
-        if (!ctrl.signal.aborted) setLogError(String(e));
+        if (!ctrl.signal.aborted&&!unauthorized(e)) setLogError(String(e));
       }
       if (!ctrl.signal.aborted && !logPaused) timer = setTimeout(run, 2500);
     };
@@ -499,7 +519,7 @@ function App() {
       ctrl.abort();
       clearTimeout(timer);
     };
-  }, [page, selectedLog, session?.authenticated, logPaused,logRefresh]);
+  }, [page, selectedLog, session?.authenticated, logPaused,logRefresh,foreground]);
   useEffect(() => {
     localStorage.setItem("metricsInterval", String(sampling));
   }, [sampling]);
@@ -537,6 +557,7 @@ function App() {
   useEffect(() => {
     if (!profiles.some((p) => p.id === selectedLog))
       setSelectedLog(profiles[0]?.id ?? "");
+    setSelectedProfileId(current=>profiles.some(p=>p.id===current)?current:profiles[0]?.id??"");
   }, [profiles, selectedLog]);
   useEffect(() => {
     const ids = new Set(profiles.map((p) => p.id));
@@ -552,13 +573,20 @@ function App() {
       setBatchError("");
     }
   }, [session?.authenticated]);
+  async function scanVersionProblems(){
+    const epoch=authEpoch.current;
+    setProblemBusy(true);setProblemError("");
+    try{const v=await api<VersionProblem[]>("/versions/problems");if(epoch===authEpoch.current)setVersionProblems(v)}
+    catch(e){if(epoch===authEpoch.current&&!unauthorized(e))setProblemError(redactDiagnostic(String(e)))}
+    finally{if(epoch===authEpoch.current)setProblemBusy(false)}
+  }
   async function runBatch(operation: BatchAction) {
-    if (batchLock.current || working) return;
+    if (batchLock.current || actionLock.current || working) return;
     const ids = batchSelected
       .filter((id) => profiles.some((p) => p.id === id))
       .slice(0, BATCH_LIMIT);
     if (!ids.length) return;
-    batchLock.current = true;
+    batchLock.current = true;const epoch=authEpoch.current;
     setBatchPending(operation);
     setWorking("batch-" + operation);
     setBatchReport(null);
@@ -569,9 +597,11 @@ function App() {
         action: operation,
         ids,
       });
+      if(epoch!==authEpoch.current)return;
       setBatchReport({ response, requested: ids, finishedAt: Date.now() });
       await refresh();
     } catch (e) {
+      if(epoch!==authEpoch.current)return;
       if (!unauthorized(e))
         setBatchError(
           "批量" +
@@ -579,11 +609,9 @@ function App() {
             "未完成：" +
             redactDiagnostic(String(e)),
         );
-      await refresh().catch(() => {});
+      if(epoch===authEpoch.current)await refresh().catch(() => {});
     } finally {
-      batchLock.current = false;
-      setBatchPending(null);
-      setWorking("");
+      if(epoch===authEpoch.current){batchLock.current = false;setBatchPending(null);setWorking("");}
     }
   }
   async function action(
@@ -591,19 +619,21 @@ function App() {
     fn: () => Promise<unknown>,
     message = "操作成功",
   ) {
+    if(actionLock.current||batchLock.current)return;
+    actionLock.current=true;const epoch=authEpoch.current;
     setWorking(key);
     setNotice(null);
     try {
       await fn();
-      if (key !== "logout") await refresh();
+      if (key !== "logout") {if(epoch!==authEpoch.current)return;await refresh();}
       if (key === "delete") await refreshTelemetrySettings().catch(() => {});
-      if (["latest", "install", "remove"].includes(key))
+      if (["latest", "install", "remove","quarantine"].includes(key))
         await refreshCatalog(undefined, true);
-      setNotice({ kind: "success", text: message });
+      if(epoch===authEpoch.current)setNotice({ kind: "success", text: message });
     } catch (e) {
-      if (!unauthorized(e)) setNotice({ kind: "error", text: String(e) });
+      if (epoch===authEpoch.current&&!unauthorized(e)) setNotice({ kind: "error", text: String(e) });
     } finally {
-      setWorking("");
+      if(epoch===authEpoch.current){actionLock.current=false;setWorking("");}
     }
   }
   async function login(e: React.FormEvent) {
@@ -641,10 +671,12 @@ function App() {
     return result.ok? "连接配置已保存"+(result.restarted?"；客户端已重新启动":""):"配置已保存，但客户端后续操作失败："+redactDiagnostic(result.error??"请检查状态");
   }
   async function edit(p: Profile, proxyName?:string, addType?:string) {
+    const epoch=authEpoch.current;
     await action(
       "edit-" + p.id,
       async () => {
         const row = await api<Profile>("/profiles/" + enc(p.id));
+        if(epoch!==authEpoch.current)return;
         let configToml=row.config_toml??"";
         if(addType){const c=readConfig(configToml); c.proxies??=[];let n=c.proxies.length+1;while(c.proxies.some((q:any)=>q.name==="proxy-"+n))n++;const proxy={name:"proxy-"+n,type:"",localIP:"127.0.0.1",localPort:8080};setProxyType(proxy,addType);c.proxies.push(proxy);if(Array.isArray(c.start)&&c.start.length)c.start=[...c.start.filter((q:any)=>q!=="__frp_pilot_no_proxy__"),proxy.name];proxyName=proxy.name;configToml=writeConfig(c)}
         setEditor({
@@ -677,8 +709,12 @@ function App() {
   const activeProcesses = runtime.filter((r) =>
     ["running", "starting", "stopping"].includes(r.state),
   ).length;
-  const counts = connectionCounts(profiles, runtime);
-  const filteredProfiles = filterConnections(profiles, runtime, query, filter);
+  const counts = useMemo(()=>connectionCounts(profiles,runtime),[profiles,runtime]);
+  const filteredProfiles = useMemo(()=>filterConnections(profiles,runtime,query,filter),[profiles,runtime,query,filter]);
+  const serverRows=useMemo(()=>{const q=serverProxySearch.trim().toLowerCase();return (metrics?.proxies??[]).filter(p=>!q||p.name.toLowerCase().includes(q)||(p.status??"").toLowerCase().includes(q))},[metrics,serverProxySearch]);
+  const safeServerPage=Math.min(serverProxyPage,Math.max(0,Math.ceil(serverRows.length/12)-1));
+  const filteredReleases=useMemo(()=>releases.filter(v=>v.version.includes(releaseSearch.trim())),[releases,releaseSearch]);
+  const safeReleasePage=Math.min(releasePage,Math.max(0,Math.ceil(filteredReleases.length/16)-1));
   const pageSize = 12;
   const safePage = Math.min(
     connectionPage,
@@ -690,16 +726,15 @@ function App() {
   );
   const workspaceProfile=profiles.find(p=>p.id===selectedProfileId)??profiles[0];
   const [profileRevision,setProfileRevision]=useState(0);
-  const selectedProfile =
-    visibleProfiles.find((p) => p.id === selectedProfileId) ??
-    visibleProfiles[0];
-  const visibleLogs = logs.filter(
+  const selectedProfile=workspaceProfile;
+  const detailOutsidePage=!!selectedProfile&&!visibleProfiles.some(p=>p.id===selectedProfile.id);
+  const visibleLogs = useMemo(()=>logs.filter(
     (l) =>
       (logLevel === "all" || l.level.toLowerCase() === logLevel) &&
       (l.message + " " + l.level)
         .toLowerCase()
         .includes(logSearch.trim().toLowerCase()),
-  );
+  ),[logs,logLevel,logSearch]);
   const availableLevels = [
     ...new Set(logs.map((l) => l.level.toLowerCase())),
   ].sort();
@@ -934,18 +969,13 @@ function App() {
               <button
                 className="icon-btn"
                 aria-label="退出登录"
+                disabled={!!working}
                 onClick={() =>
                   void action(
                     "logout",
                     async () => {
                       await api("/logout", "POST");
-                      setSession({
-                        authenticated: false,
-                        setup_required: false,
-                      });
-                      setToken();
-                      setLogs([]);
-                      setSamples([]);
+                      resetSession();
                     },
                     "已退出登录",
                   )
@@ -1193,6 +1223,8 @@ function App() {
                 subtitle="FRPS 全局统计，与本地配置独立。"
               >
                 {metrics?.proxies?.length ? (
+                  <>
+                  {metrics.proxies.length>12&&<Field label="筛选服务器代理"><input type="search" value={serverProxySearch} onChange={e=>{setServerProxySearch(e.target.value);setServerProxyPage(0)}} placeholder="名称或状态"/></Field>}
                   <div className="table-wrap">
                     <table className="table">
                       <thead>
@@ -1205,7 +1237,7 @@ function App() {
                         </tr>
                       </thead>
                       <tbody>
-                        {metrics.proxies.map((p, i) => (
+                        {serverRows.slice(safeServerPage*12,(safeServerPage+1)*12).map((p, i) => (
                           <tr key={p.name + i}>
                             <td>
                               <span className="table-name">
@@ -1238,6 +1270,9 @@ function App() {
                       </tbody>
                     </table>
                   </div>
+                  {!serverRows.length&&<p className="small muted">没有匹配的服务器代理。</p>}
+                  <Pagination label="服务器代理分页" page={safeServerPage} total={serverRows.length} limit={12} onPage={setServerProxyPage}/>
+                  </>
                 ) : (
                   <Empty
                     icon={Globe}
@@ -1332,6 +1367,7 @@ function App() {
             </Card>
             <div className="profile-detail-layout">
               <div className="profile-inspector">
+                {detailOutsidePage&&<div role="status" className="banner"><span>当前详情仍为已选择的配置，不在本页筛选结果中。</span><Button kind="ghost" onClick={()=>{setQuery(selectedProfile!.id);setFilter("all");setConnectionPage(0)}}>定位所选配置</Button></div>}
                 {(selectedProfile ? [selectedProfile] : []).map((p) => {
                   const r = rt(p);
                   return (
@@ -1750,14 +1786,21 @@ function App() {
                   />
                 )}
               </Card>
+              <Card title="核心完整性诊断" subtitle="手动核验本地缓存。损坏核心不会列入可用版本；隔离保留原文件，不删除或覆盖正在使用的核心。"
+                action={<Button disabled={!!working||problemBusy} onClick={()=>void scanVersionProblems()}><Shield size={15}/>{problemBusy?"正在检查…":"扫描损坏核心"}</Button>}>
+                {problemError&&<div role="alert" className="banner error">{problemError}</div>}
+                {versionProblems===null?<p className="muted small">按需扫描本地版本，不影响后台客户端。</p>:versionProblems.length===0?<p role="status" className="small">未发现损坏的本地核心。</p>:<div className="table-wrap"><table className="table"><thead><tr><th>版本</th><th>检测结果</th><th>恢复操作</th></tr></thead><tbody>{versionProblems.map(p=><tr key={p.version}><td>{p.version}</td><td>{redactDiagnostic(p.reason)}{p.blocked_by_profiles&&<p className="small muted">仍被配置引用（包括 latest）。先切换相应配置。</p>}</td><td><Button kind="danger" disabled={!!working||problemBusy||!p.can_quarantine||p.blocked_by_profiles} onClick={()=>{if(!window.confirm("隔离损坏核心 "+p.version+"？原文件会被保留而非删除；隔离后可重新下载可信版本。"))return;void action("quarantine",async()=>{await api("/versions/"+enc(p.version)+"/quarantine","POST");await scanVersionProblems()},"损坏核心已隔离，可重新下载")}}>隔离损坏核心</Button></td></tr>)}</tbody></table></div>}
+              </Card>
               <Card
                 title="官方发布版本"
-                subtitle="从官方发布源获取适用版本，仅在成功安装后列入已安装。"
+                subtitle="从官方发布源获取适用版本，仅在成功安装后列入已安装。旧版本可能缺少安全修复，建议优先使用新版。"
               >
                 {releaseError && (
                   <div className="banner error">{releaseError}</div>
                 )}
                 {releases.length ? (
+                  <>
+                  {releases.length>16&&<Field label="搜索核心版本"><input type="search" value={releaseSearch} onChange={e=>{setReleaseSearch(e.target.value);setReleasePage(0)}} placeholder="版本号，例如 0.50"/></Field>}
                   <div className="table-wrap">
                     <table className="table">
                       <thead>
@@ -1769,11 +1812,12 @@ function App() {
                         </tr>
                       </thead>
                       <tbody>
-                        {releases.map((v) => (
+                        {filteredReleases.slice(safeReleasePage*16,(safeReleasePage+1)*16).map((v) => (
                           <tr key={v.version}>
                             <td className="strong">
                               {v.version}{" "}
                               {v.is_latest && <Badge kind="good">最新</Badge>}
+                              {v.verification_source==="official_manifest_pending"&&<Badge>安装时校验官方清单</Badge>}
                             </td>
                             <td>{date(v.published_at)}</td>
                             <td>{size(v.asset_size)}</td>
@@ -1805,6 +1849,9 @@ function App() {
                       </tbody>
                     </table>
                   </div>
+                  {!filteredReleases.length&&<p className="muted small">没有匹配的核心版本。</p>}
+                  <Pagination label="核心发布分页" page={safeReleasePage} total={filteredReleases.length} limit={16} onPage={setReleasePage}/>
+                  </>
                 ) : (
                   <Empty
                     icon={CloudDownload}
@@ -1893,7 +1940,7 @@ function App() {
                     <strong>跟随最新日志</strong>
                   </label>
                   <Button disabled={!selectedLog} onClick={()=>setLogRefresh(x=>x+1)}>立即刷新</Button>
-                  <Button kind="danger" disabled={!selectedLog||!!working} onClick={()=>{if(!window.confirm("清空当前客户端的日志缓冲区？"))return;void action("clear-logs",async()=>{await api("/profiles/"+enc(selectedLog)+"/logs/clear","POST");setLogs([]);setLogRefresh(x=>x+1)},"当前客户端日志已清空")}}>清空日志</Button>
+                  <Button kind="danger" disabled={!selectedLog||!!working} onClick={()=>{if(!window.confirm("清空当前客户端的日志缓冲区？"))return;void action("clear-logs",async()=>{const id=selectedLog;await api("/profiles/"+enc(id)+"/logs/clear","POST");if(currentLog.current===id){setLogs([]);setLogRefresh(x=>x+1)}},"当前客户端日志已清空")}}>清空日志</Button>
                   <Button
                     kind={logPaused ? "primary" : ""}
                     onClick={() => setLogPaused(!logPaused)}
@@ -2407,10 +2454,13 @@ function App() {
             desktop={health?.mode==="desktop"}
             focusProxy={editor.focusProxy}
             versions={installed}
-            onClose={() => setEditor(null)}
+            onClose={() => setEditor(current=>current===editor?null:current)}
             onSave={async (v) => {
+              const epoch=authEpoch.current;
               const outcome=editor.id?await applyProfile(editor.id,v,editor.revision):(await api("/profiles","POST",v),"连接配置已保存");
+              if(epoch!==authEpoch.current)return;
               await refresh();
+              if(epoch!==authEpoch.current)return;
               setProfileRevision(x=>x+1);
               setNotice({ kind: outcome.includes("失败")?"error":"success", text: outcome });
             }}

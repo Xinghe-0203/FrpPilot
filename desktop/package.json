@@ -1,7 +1,7 @@
 {
   "name": "frp-pilot-desktop-build",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "scripts": {
     "build:linux": "tauri build --bundles deb -- --locked",
     "build:windows": "tauri build --bundles nsis -- --locked"

@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from "react";
 import { Activity, Network, Info, Check, AlertCircle } from "lucide-react";
 import { api, enc, ApiError } from "./api";
-import { Button, Badge } from "./components";
+import { Button, Badge, Field, Pagination } from "./components";
+import {usePageVisible} from "./hooks";
 import { redactDiagnostic } from "./operations";
 export type InspectorTab = "overview" | "proxies" | "telemetry";
 const inspectorTabs = [
@@ -160,6 +161,8 @@ export function ProfileProxyManager({
   onEdit?: (name:string)=>void;
   onDelete?: (name:string,revision?:string)=>void;
 }) {
+  const foreground=usePageVisible();
+  const [proxyQuery,setProxyQuery]=useState(""),[proxyPage,setProxyPage]=useState(0);
   const [proxies, setProxies] = useState<SavedProxy[] | null>(null),
     [selected, setSelected] = useState<string[]>([]),
     [busy, setBusy] = useState(false),
@@ -176,7 +179,7 @@ export function ProfileProxyManager({
   const [registry,setRegistry]=useState<Record<string,string>>({});
   useEffect(()=>{
     setRegistry({});
-    if(!onEdit||!(runtime?.admin_ready??runtime?.process_ready))return;
+    if(!foreground||!onEdit||!(runtime?.admin_ready??runtime?.process_ready))return;
     const ctrl=new AbortController();let timer:ReturnType<typeof setTimeout>;
     const poll=async()=>{
       try{const v=await api<{proxies:{name:string,status:string}[]}>("/profiles/"+enc(id)+"/client-status","GET",undefined,ctrl.signal);
@@ -184,7 +187,7 @@ export function ProfileProxyManager({
       }catch{if(!ctrl.signal.aborted)setRegistry({})}
       if(!ctrl.signal.aborted)timer=setTimeout(poll,7000)
     };void poll();return()=>{ctrl.abort();clearTimeout(timer)}
-  },[id,!!onEdit,runtime?.admin_ready,runtime?.process_ready]);
+  },[id,!!onEdit,runtime?.admin_ready,runtime?.process_ready,foreground]);
   useEffect(() => {
     const ctrl = new AbortController();
     setProxies(null);setRevision(undefined);
@@ -206,14 +209,17 @@ export function ProfileProxyManager({
       });
     return () => ctrl.abort();
   }, [id,reload]);
-  const all = proxies ?? [],
-    selection = new Set(selected),
-    every = all.length > 0 && all.every((p) => selection.has(p.name)),
+  const all=proxies??[],needle=proxyQuery.trim().toLowerCase();
+  const filtered=all.filter(p=>!needle||[p.name,p.type,p.local_ip??"",String(p.local_port??""),String(p.remote_port??""),...(p.remote_domains??[]),p.subdomain??""].some(v=>v.toLowerCase().includes(needle)));
+  const safePage=Math.min(proxyPage,Math.max(0,Math.ceil(filtered.length/24)-1));
+  const shown=filtered.slice(safePage*24,(safePage+1)*24);
+  const selection=new Set(selected),
+    every=filtered.length>0&&filtered.every(p=>selection.has(p.name)),
     checkbox = React.useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (checkbox.current)
-      checkbox.current.indeterminate = selected.length > 0 && !every;
-  }, [selected, every]);
+      checkbox.current.indeterminate = filtered.some(p=>selection.has(p.name)) && !every;
+  }, [selected, every,proxyQuery]);
   const max = 512; // Same bound as the backend proxy-batch contract.
   const transition = ["starting", "stopping", "restarting"].includes(
     runtime?.state ?? "",
@@ -318,6 +324,8 @@ export function ProfileProxyManager({
       {!proxies && !err && <p className="small muted">读取已保存代理配置…</p>}
       {!!all.length && (
         <>
+          {all.length>24&&<Field label="搜索代理"><input type="search" value={proxyQuery} onChange={e=>{setProxyQuery(e.target.value);setProxyPage(0)}} placeholder="名称、类型、地址或端口"/></Field>}
+          {all.length>24&&<p className="small muted">显示 {filtered.length} / {all.length} 个代理 · 选择跨页保留，表头选择当前筛选结果。</p>}
           <div className="batch-toolbar">
             <div className="batch-selection">
               <span className="batch-count">{selected.length}</span>
@@ -370,15 +378,15 @@ export function ProfileProxyManager({
                   <th className="profile-check-cell">
                     <input
                       type="checkbox"
-                      aria-label="选择全部配置代理"
+                      aria-label={proxyQuery?"选择全部筛选代理":"选择全部配置代理"}
                       ref={checkbox}
                       checked={every}
                       disabled={
-                        busy || globalBusy || (!every && all.length > max)
+                        busy || globalBusy || (!every && selected.length+filtered.filter(p=>!selection.has(p.name)).length>max)
                       }
                       onChange={() =>
                         setSelected(
-                          every ? [] : all.map((p) => p.name).slice(0, max),
+                          every ? selected.filter(n=>!filtered.some(p=>p.name===n)) : [...new Set([...selected,...filtered.map(p=>p.name)])].slice(0,max),
                         )
                       }
                     />
@@ -393,7 +401,7 @@ export function ProfileProxyManager({
                 </tr>
               </thead>
               <tbody>
-                {all.map((p) => (
+                {shown.map((p) => (
                   <tr
                     key={p.name}
                     className={selection.has(p.name) ? "row-checked" : ""}
@@ -475,6 +483,8 @@ export function ProfileProxyManager({
               </tbody>
             </table>
           </div>
+          {!filtered.length&&<p className="small muted">没有匹配的代理。</p>}
+          <Pagination label="代理分页" page={safePage} total={filtered.length} limit={24} onPage={setProxyPage}/>
           <p className="small muted" style={{ marginTop: 8 }}>
             仅支持已保存固定远端端口的 TCP 代理或具体 HTTP(S) 域名握手检测；不代表应用层可用、认证或业务数据成功。
           </p>

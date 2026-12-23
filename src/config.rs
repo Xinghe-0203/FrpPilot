@@ -958,14 +958,103 @@ pub fn secrets(raw: &str) -> Vec<String> {
     out
 }
 
-pub fn redact(text: &str, secrets: &[String]) -> String {
-    let mut out = text.to_owned();
-    for secret in secrets {
-        if !secret.is_empty() {
-            out = out.replace(secret, "[REDACTED]");
+/// Compile once for every owned child, then scan each bounded log line once.
+/// Never scan inserted markers (which could themselves contain a short secret).
+/// Overlapping original matches are merged rather than exposing suffixes of
+/// whichever credential happened to lose the match-order race.
+pub enum Redactor {
+    Empty,
+    Patterns(aho_corasick::AhoCorasick),
+    Omit,
+}
+impl Redactor {
+    pub fn new(secrets: &[String]) -> Self {
+        let patterns: Vec<&str> = secrets
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if patterns.is_empty() {
+            return Self::Empty;
+        }
+        // Protect process startup from huge automata. When the pattern budget
+        // cannot be honored, omit diagnostics, never print unredacted input.
+        if patterns.len() > 4096 || patterns.iter().map(|p| p.len()).sum::<usize>() > 64 * 1024 {
+            return Self::Omit;
+        }
+        match aho_corasick::AhoCorasick::builder()
+            .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
+            .build(patterns)
+        {
+            Ok(ac) => Self::Patterns(ac),
+            Err(_) => Self::Omit,
         }
     }
-    out
+
+    /// None means omit the complete line. Cap matches as well as output
+    /// because same-prefix credentials can overlap thousands of times.
+    pub fn redact_bounded(&self, text: &str, max: usize) -> Option<String> {
+        if text.len() > max {
+            return None;
+        }
+        let Self::Patterns(ac) = self else {
+            return match self {
+                Self::Empty => Some(text.to_owned()),
+                _ => None,
+            };
+        };
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for (i, m) in ac.find_overlapping_iter(text).enumerate() {
+            if i >= 16_384 {
+                return None;
+            }
+            let mut start = m.start();
+            let end = m.end();
+            // Aho-Corasick reports matches in ascending end position; merge
+            // adjacent ranges too, so repetitive one-byte secrets cannot
+            // amplify a line into thousands of replacement markers.
+            while ranges
+                .last()
+                .is_some_and(|&(_, last_end)| last_end >= start)
+            {
+                start = start.min(ranges.pop().unwrap().0);
+            }
+            ranges.push((start, end));
+        }
+        if ranges.is_empty() {
+            return Some(text.to_owned());
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut offset = 0;
+        const MARKER: &str = "[REDACTED]";
+        for (start, end) in ranges {
+            if !text.is_char_boundary(start)
+                || !text.is_char_boundary(end)
+                || out
+                    .len()
+                    .saturating_add(start - offset)
+                    .saturating_add(MARKER.len())
+                    > max
+            {
+                return None;
+            }
+            out.push_str(&text[offset..start]);
+            out.push_str(MARKER);
+            offset = end;
+        }
+        if out.len().saturating_add(text.len() - offset) > max {
+            return None;
+        }
+        out.push_str(&text[offset..]);
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+pub fn redact(text: &str, secrets: &[String]) -> String {
+    Redactor::new(secrets)
+        .redact_bounded(text, 4096)
+        .unwrap_or_else(|| "FRP diagnostic omitted".into())
 }
 
 #[cfg(test)]
@@ -1114,6 +1203,33 @@ useEncryption=true
         );
         assert!(preview.contains("serverPort = 7000") && preview.contains("useEncryption = true"));
     }
+    #[test]
+    fn redact_merges_overlap_without_rescanning_markers_and_bounds_output() {
+        let r = Redactor::new(&["abc".into(), "cdef".into(), "A".into(), "D".into()]);
+        assert_eq!(
+            r.redact_bounded("abcdef A", 100).unwrap(),
+            "[REDACTED] [REDACTED]"
+        );
+        let r = Redactor::new(&["é🙂".into(), "🙂中文".into()]);
+        assert_eq!(
+            r.redact_bounded("before é🙂中文 after", 100).unwrap(),
+            "before [REDACTED] after"
+        );
+        let r = Redactor::new(&["x".into()]);
+        assert_eq!(
+            r.redact_bounded(&"x".repeat(4096), 4096).unwrap(),
+            "[REDACTED]"
+        );
+        assert!(r.redact_bounded(&"x ".repeat(2048), 4096).is_none());
+        let overlap = Redactor::new(&(1..=128).map(|n| "a".repeat(n)).collect::<Vec<_>>());
+        assert!(overlap.redact_bounded(&"a".repeat(4096), 4096).is_none());
+        assert!(
+            Redactor::new(&["b".repeat(65 * 1024)])
+                .redact_bounded("safe", 4096)
+                .is_none()
+        );
+    }
+
     #[test]
     fn group_key_is_redacted_from_diagnostics() {
         let raw = "serverAddr='localhost'\n[[proxies]]\nname='a'\ntype='tcp'\nlocalPort=12\nremotePort=34\nloadBalancer.group='example'\nloadBalancer.groupKey='PRIVATE_GROUP_KEY'";

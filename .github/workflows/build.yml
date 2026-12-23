@@ -117,6 +117,10 @@ jobs:
         run: |
           python web/tests/browser_forwarding.py
           python web/tests/browser_telemetry.py
+          python tests/multi_profile_stress.py --archive "$FRP_ARCHIVE" --pilot target/release/frp-pilot --count 32 --seconds 30
+      - name: Linux Web installation transaction and injected failure rollback
+        if: matrix.platform == 'linux'
+        run: packaging/linux/test-install.sh
       - name: Verify fnOS lifecycle wrapper on Linux (not actual gateway acceptance)
         if: matrix.platform == 'linux'
         run: packaging/fnos/test-lifecycle.sh target/release/frp-pilot
@@ -143,13 +147,14 @@ jobs:
           python packaging/check_runtime.py /usr/bin/frp-pilot
           timeout 180s xvfb-run -a dbus-run-session -- env LIBGL_ALWAYS_SOFTWARE=1 frp-pilot-desktop --smoke-test
           timeout 180s xvfb-run -a dbus-run-session -- env LIBGL_ALWAYS_SOFTWARE=1 frp-pilot-desktop --autostart-test
+          timeout 180s xvfb-run -a dbus-run-session -- env LIBGL_ALWAYS_SOFTWARE=1 frp-pilot-desktop --recovery-test
           sudo apt-get install -y --reinstall "$PWD/$deb"
           timeout 180s xvfb-run -a dbus-run-session -- env LIBGL_ALWAYS_SOFTWARE=1 frp-pilot-desktop --smoke-test
           package="$(dpkg-deb -f "$deb" Package)"
           sudo apt-get remove -y "$package"
           if command -v frp-pilot-desktop; then echo "desktop executable left after uninstall"; exit 1; fi
           cp "$deb" "out/FRP-Pilot-linux-${{ matrix.arch }}.deb"
-          cp target/release/frp-pilot packaging/linux/*.sh packaging/linux/frp-pilot.service packaging/linux/README.md out/web/
+          cp target/release/frp-pilot packaging/linux/install-web.sh packaging/linux/uninstall-web.sh packaging/linux/frp-pilot.service packaging/linux/README.md out/web/
           tar -C out/web -czf "out/FRP-Pilot-web-linux-${{ matrix.arch }}.tar.gz" .
           rm -rf out/web
       - name: Qualify installed Linux Web service (actual systemd user manager)
@@ -211,6 +216,9 @@ jobs:
           $auto=Start-Process $exe -ArgumentList '--autostart-test' -PassThru
           if(-not $auto.WaitForExit(180000)){$auto.Kill();throw "Autostart test timed out"}
           if($auto.ExitCode -ne 0){throw "Autostart test failed"}
+          $recovery=Start-Process $exe -ArgumentList '--recovery-test' -PassThru
+          if(-not $recovery.WaitForExit(180000)){$recovery.Kill();throw "Recovery test timed out"}
+          if($recovery.ExitCode -ne 0){throw "Recovery test failed"}
           $again=Start-Process $setup[0].FullName -ArgumentList @('/S',"/D=$dest") -Wait -PassThru
           if($again.ExitCode -ne 0){throw "Reinstall failed"}
           $smoke2=Start-Process $exe -ArgumentList '--smoke-test' -PassThru
@@ -258,8 +266,14 @@ jobs:
           version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
           assert re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
           assert tomllib.loads(Path("desktop/Cargo.toml").read_text())["package"]["version"] == version
-          for path in ("desktop/tauri.conf.json", "desktop/package.json", "desktop/package-lock.json"):
+          for path in ("desktop/tauri.conf.json", "desktop/package.json", "web/package.json"):
               assert json.loads(Path(path).read_text())["version"] == version
+          for path in ("desktop/package-lock.json", "web/package-lock.json"):
+              lock=json.loads(Path(path).read_text())
+              assert lock["version"] == lock["packages"][""]["version"] == version
+          for path, package in (("Cargo.lock","frp-pilot"),("desktop/Cargo.lock","frp-pilot-desktop")):
+              assert next(x["version"] for x in tomllib.loads(Path(path).read_text())["package"] if x["name"]==package) == version
+          assert re.search(r"^version=(.+)$", Path("packaging/fnos/fpk/manifest").read_text(), re.M).group(1) == version
           print("v" + version)
           PY
           )"
@@ -340,6 +354,9 @@ jobs:
           lines += ["", f"[SHA-256 checksum manifest]({base}/SHA256SUMS)", "",
                     "Native Windows/Linux tests, installation and real loopback forwarding qualification passed for this commit.",
                     "Installers are not claimed to be code signed. fnOS is not distributed in this release."]
+          changelog = pathlib.Path("CHANGELOG.md")
+          if changelog.is_file():
+              lines += ["", f"[完整更新日志 / Changelog](https://github.com/{os.environ['GITHUB_REPOSITORY']}/blob/{tag}/CHANGELOG.md)", "", changelog.read_text(encoding="utf-8").replace("(docs/verification.md)", f"(https://github.com/{os.environ['GITHUB_REPOSITORY']}/blob/{tag}/docs/verification.md)")]
           pathlib.Path("release-notes.md").write_text("\n".join(lines)+"\n")
           PY
           gh release create "$tag" --verify-tag --draft --title "FRP Pilot $tag" --notes-file release-notes.md release-assets/*

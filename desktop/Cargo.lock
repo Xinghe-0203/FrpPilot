@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "frp-pilot-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "rand",
@@ -1051,6 +1051,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "url",
+ "windows-registry",
  "windows-sys 0.59.0",
 ]
 
