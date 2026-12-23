@@ -11,7 +11,7 @@
 
 管理多台 FRP 服务器、批量启停连接、编辑代理、更新内核，以及查看实际连接与流量。使用官方 [frpc](https://github.com/fatedier/frp) 执行业务转发；Rust 管理后台、TypeScript 界面和 Tauri 桌面壳独立设计，不另造 FRP 协议。
 
-> **源码版本 v1.0.0。** 正式安装包、校验值和测试记录以 [GitHub Releases](https://github.com/Xinghe-0203/FrpPilot/releases) 公布为准。[v0.1.0 已发布基线](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v0.1.0) 的四架构原生测试及独立安全审计均通过。每次发行均要求对应提交重新验收；开发构建不等同于正式发行。
+> **源码候选版本 v1.0.0（未正式发布）。** 正式安装包、校验值和测试记录以 [GitHub Releases](https://github.com/Xinghe-0203/FrpPilot/releases) 公布为准。[v0.1.0 已发布基线](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v0.1.0) 的四架构原生测试及独立安全审计均通过。每次发行均要求对应提交重新验收；开发构建不等同于正式发行。
 
 ![FRP Pilot 实际运行总览](docs/screenshots/overview.png)
 
@@ -76,7 +76,7 @@ transport.useEncryption = false
 | 运行日志 | 最近 300 条搜索、暂停、刷新、清空和脱敏导出 |
 | 监控源 | 多台 frps 监控、显式连接归属、实际区间流量增量及覆盖率 |
 | 设置 | 明暗主题、备份与安全恢复预览、密码、自身发行版检查及校验下载 |
-| 桌面后台 | 当前用户登录自启、托盘运行；v1.0.0 新增 Windows 登录前独立后台，明确停止；以目标平台验收为准 |
+| 桌面后台 | 当前用户登录自启、托盘运行；Windows 登录前独立后台为候选功能，尚未通过 Windows 原生验收，不属于已发行功能 |
 
 **真实流量而非估算：** 需要配置 frps 监控接口；TCP 统计可能在连接关闭后才入账，XTCP 直连流量通常不经过 frps。连接级数据仅统计归属验证后的连续采样增量，不等同于服务器历史累计流量。未知或失败显示不可用。[监控说明](docs/monitoring.md)。
 
@@ -112,7 +112,7 @@ transport.useEncryption = false
 - **无法连接？** 确认 frps 已运行、服务器监听端口可达、认证参数正确、TLS 证书可信；再检查代理注册及本地服务，不要只检查 PID。
 - **运行中能改配置吗？** 可以编辑，但应用前须明确确认严格校验与重启。该组连接可能中断；其他组不需要重启。
 - **更新会覆盖配置吗？** FRP 内核支持指定版本切换。管理器自身只校验并保存兼容安装包，不自动执行或提权；更新前应备份并退出。下载提交不等于已保存。
-- **电脑没登录也能自启吗？** v1.0.0 新增 Windows 登录前计划任务（首次登记需要同一用户的管理员授权），与登录后自启互斥；独立后台不依赖桌面窗口。Windows 原生实际验收与冷启动证据请见[验收矩阵](docs/verification.md#windows-登录前计划任务验收v100)。Linux Web 可由管理员配置 systemd 用户服务及 lingering。
+- **电脑没登录也能自启吗？** 已发布的 v0.1.0 桌面版仅支持登录后自启。Windows 登录前自动运行正在验证；候选计划任务尚未通过安全低权限与真实转发验收，不建议用于生产环境。进展及待验证的冷启动证据请见[验收矩阵](docs/verification.md#windows-登录前计划任务验收v100)。Linux Web 可由管理员配置 systemd 用户服务及 lingering。
 - **能备份迁移吗？** 支持脱敏模板和完整配置备份；恢复新配置默认禁用、不自动运行。完整备份可能含明文密钥，请私密保存。
 - **目前哪些功能经过验证？** 真实回环 TCP、UDP、HTTP、STCP、监控、恢复和首次自动下载已有 Linux 测试记录；HTTPS、SUDP、XTCP/NAT、TCPMUX 等虽支持配置，不能等同于已完成实际协议测试。以同一提交的[验收矩阵](docs/verification.md)及 [GitHub Actions](https://github.com/Xinghe-0203/FrpPilot/actions) 判断目标平台是否合格。
 

@@ -62,6 +62,8 @@ Linux x86-64 云环境（9 个可用逻辑 CPU），v1.0.0 优化编译，本地
 
 ## Windows 登录前计划任务验收（v1.0.0）
 
+**候选状态：未验收、未正式发布。** Windows x64 和 ARM64 实际任务注册后获得提升权限令牌，管理器拒绝运行（退出码 42）。独立系统保护程序对 S4U 和 PASSWORD 的比较均复现管理员高权限；另一次标准用户探针虽证明中等权限，但计划任务未运行。以上是 GitHub 托管测试机结果，不代表所有 Windows 环境。参见[管理员令牌诊断](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51413467850)与[标准用户补充诊断](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51415806920)。不能以任务注册成功代替真实 FRP 转发、桌面接管及重启前未登录的业务验证。
+
 新增 `tests/boot_daemon_e2e.py`。Linux x64 云端已通过独立后台先于桌面接入实际穿透、延迟启动 frps 后显式首连重试、一次性身份握手、重复进程锁与受控退出；这是实际 FRP 回环测试，不是 Windows 任务调度器实测。Windows S4U BootTrigger、原生桌面接管和安装清理仍以当前提交的 Windows runner 验收为准，实际重启前后由隔离 Windows 虚拟机另行验收。
 
 Microsoft 文档规定，注册 BootTrigger 需要管理员权限；不存储密码的 S4U 登录类型有网络和 EFS 权限限制。不能仅凭计划任务登记成功推断可进行 FRP 转发，也不能以 LocalSystem 运行可由普通用户修改的程序及配置，造成权限提升。参考 [任务注册](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/nf-taskschd-itaskfolder-registertaskdefinition)、[任务登录类型](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type)、[任务安全上下文](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks)。
