@@ -245,13 +245,21 @@ export type PreparedUpdate = {
 
 /** Same-origin authenticated, session-bound attachment; avoids Blob downloads
  * that native WebKit may save without invoking its download handler. */
-export async function exportText(name: string, text?: string): Promise<void> {
+export function attachmentUrl(kind:"exports"|"app-update", ticket:string,desktop=false): URL {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(ticket)) throw Error("无效下载凭据");
+  // Native launcher intercepts this exact, same-window local route. Headless
+  // web/NAS uses ordinary HTTP Content-Disposition on the service endpoint.
+  return desktop
+    ? new URL("__native/download/"+kind+"/"+enc(ticket),document.baseURI)
+    : apiUrl("/"+kind+"/download/"+enc(ticket));
+}
+export async function exportText(name: string, text?: string,desktop=false): Promise<void> {
   const result = await api<{ticket:string;name:string;expires_in_seconds:number}>("/exports/prepare","POST",{name,text});
   if (!/^[A-Za-z0-9_-]{43}$/.test(result.ticket) || result.name !== name) {
     throw new Error("导出凭据不匹配，已停止下载");
   }
   const link = document.createElement("a");
-  link.href = apiUrl("/exports/download/"+enc(result.ticket)).href;
+  link.href = attachmentUrl("exports",result.ticket,desktop).href;
   link.hidden = true;
   document.body.appendChild(link);
   try { link.click(); } finally { link.remove(); }

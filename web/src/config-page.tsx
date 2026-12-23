@@ -5,8 +5,8 @@ import {Button,Card,Field} from "./components";
 import {readConfig} from "./config";
 import {redactDiagnostic} from "./operations";
 
-export function ConfigPage({profile,runtime,onSaved}:{
-  profile:Profile;runtime?:Runtime;onSaved:()=>Promise<void>
+export function ConfigPage({profile,runtime,onSaved,desktop=false}:{
+  profile:Profile;runtime?:Runtime;onSaved:()=>Promise<void>;desktop?:boolean
 }) {
   const [preview,setPreview]=useState(""),[raw,setRaw]=useState<string|null>(null),[err,setErr]=useState(""),[busy,setBusy]=useState(false),[revision,setRevision]=useState(0),[outcome,setOutcome]=useState("");
   const file=useRef<HTMLInputElement>(null);
@@ -40,7 +40,7 @@ export function ConfigPage({profile,runtime,onSaved}:{
   async function download(value:string,name:string){
     if(busy)return;
     setBusy(true);setErr("");
-    try{await exportText(name,value);setOutcome("已提交配置文件下载，请检查保存结果。")}
+    try{await exportText(name,value,desktop);setOutcome("已提交配置文件下载，请检查保存结果。")}
     catch(e){setErr("导出失败："+redactDiagnostic(String(e)))}
     finally{setBusy(false)}
   }

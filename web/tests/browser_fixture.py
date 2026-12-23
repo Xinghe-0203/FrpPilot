@@ -9,6 +9,7 @@ telemetry_sources, telemetry_bindings = [], {}
 proxy_states = {}
 cleared_logs = set()
 export_tickets = {}
+desktop_mode = False
 def bump(p):p["revision"]=hashlib.sha256((p.get("revision","")+str(time.time_ns())).encode()).hexdigest()
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self,*a,**k): super().__init__(*a,directory=str(ROOT),**k)
@@ -40,7 +41,7 @@ class Handler(SimpleHTTPRequestHandler):
             ticket=secrets.token_urlsafe(32);export_tickets[ticket]=body
             result={'ticket':ticket,'name':body['name'],'size':len(body['text'].encode()),'expires_in_seconds':60}
         elif path=='/session': result={'authenticated':True,'csrf_token':'fixture-token','setup_required':False}
-        elif path=='/health': result={'version':'fixture-test','platform':'linux','arch':'x86_64','setup_required':False}
+        elif path=='/health': result={'version':'fixture-test','platform':'linux','arch':'x86_64','setup_required':False,'mode':'desktop' if desktop_mode else 'web'}
         elif path=='/runtime':result=list(runtime.values())
         elif path=='/metrics':result={'source':'fixture','sampled_at':int(time.time()*1000),'proxies':[],'warning':'测试：未设置服务器统计'}
         elif path=='/metrics/settings':result={'server_url':'','username':''}
@@ -118,6 +119,7 @@ class Handler(SimpleHTTPRequestHandler):
         data=json.dumps(result).encode()
         self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
 def main():
+    global desktop_mode
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     try:
@@ -359,6 +361,25 @@ def main():
         expect(page.get_by_text('没有匹配的连接')).to_be_visible()
         assert not errors, errors
         print('PASS: rendered dashboard, CRUD create/transport flags, start/logs, versions, theme, batch select across pages, 32 cap, partial failure, batch start/restart/stop, metadata, server/proxy TCP probes, confirmed proxy toggles, verified update ticket, contrast/reduced-motion, two telemetry sources and explicit binding, no unbound polls, partial/XTCP unknown, backup preview+import, update link check, redacted export, log filtering/redaction/pause, 36-profile pagination/filter, mobile keyboard focus and 320px no overflow')
+        # Desktop mode deliberately delegates through native route, not WebKit downloads.
+        desktop_mode=True
+        native=browser.new_page(viewport={'width':1280,'height':800})
+        intercepted=[]
+        def intercept(route):
+            intercepted.append(route.request.url);route.fulfill(status=204,body="")
+        native.route('**/__native/download/**',intercept)
+        native.goto(f'http://127.0.0.1:{server.server_port}/')
+        expect(native.get_by_role('heading',name='连接总览')).to_be_visible()
+        native.get_by_role('button',name='设置 / 关于').click()
+        native.get_by_role('tab',name='备份与更新').click()
+        native.get_by_role('button',name='脱敏模板').click()
+        native.wait_for_timeout(500)
+        assert len(intercepted)==1 and '/__native/download/exports/' in intercepted[0],intercepted
+        native.get_by_role('button',name='检查软件更新').click()
+        native.get_by_role('button',name='下载并校验安装包').click()
+        expect(native.get_by_role('link',name='保存已校验安装包')).to_have_attribute('href',f'http://127.0.0.1:{server.server_port}/__native/download/app-update/'+('a'*43))
+        native.close()
+        print('PASS desktop native same-origin download route delegation, browser /apps/pilot HTTP attachment unchanged')
         browser.close()
     finally: server.shutdown()
 if __name__=='__main__':main()

@@ -3,8 +3,7 @@ import { CloudDownload, Shield, RefreshCw } from "lucide-react";
 import {
   api,
   exportText,
-  apiUrl,
-  enc,
+  attachmentUrl,
   type PreparedUpdate,
   date,
   size,
@@ -38,7 +37,9 @@ function safeOfficialRelease(raw: string | null | undefined) {
 }
 export function BackupPanel({
   onImported,
+  desktop=false,
 }: {
+  desktop?:boolean;
   onImported: () => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false),
@@ -60,7 +61,7 @@ export function BackupPanel({
     setNotification(null);
     try {
       // Server builds backups directly: never re-upload plaintext backup content.
-      await exportText("frp-pilot-" + (redacted ? "template" : "private-backup") + ".json");
+      await exportText("frp-pilot-" + (redacted ? "template" : "private-backup") + ".json",undefined,desktop);
       setNotification({
         kind: "success",
         text: redacted
@@ -386,10 +387,8 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
                     <a
                       className="btn primary"
                       href={
-                        apiUrl("/app-update/download/" + enc(prepared.ticket))
-                          .href
+                        attachmentUrl("app-update",prepared.ticket,desktop).href
                       }
-                      download={prepared.name}
                       onClick={() => setTimeout(() => setPrepared(null), 1000)}
                     >
                       <CloudDownload size={15} />

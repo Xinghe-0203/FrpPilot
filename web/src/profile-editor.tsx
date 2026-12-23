@@ -15,12 +15,14 @@ import { Modal, Button, Field } from "./components";
 import { AdvancedTransport, AdvancedProxy, AdvancedVisitor, OidcFields, ListField } from "./advanced-config-editor";
 export function ProfileEditor({
   initial,
+  desktop=false,
   focusProxy,
   versions,
   onSave,
   onClose,
 }: {
   initial: Input;
+  desktop?:boolean;
   focusProxy?:string;
   versions: Version[];
   onSave: (input: Input) => Promise<void>;
@@ -151,7 +153,7 @@ export function ProfileEditor({
               )
                 return;
               setBusy(true);setErr("");
-              try { await exportText("frpc.toml",v.config_toml); }
+              try { await exportText("frpc.toml",v.config_toml,desktop); }
               catch (e) {setErr("导出失败："+String(e));}
               finally{setBusy(false);}
             }}

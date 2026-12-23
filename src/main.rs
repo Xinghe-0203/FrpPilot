@@ -1072,6 +1072,19 @@ async fn download_app_update(
             "Invalid verified application attachment name".into(),
         ));
     }
+    // The native desktop saver verifies the received bytes independently
+    // against the official manifest digest retained by this verified ticket.
+    if download.sha256.len() != 64
+        || !download
+            .sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Invalid verified application attachment digest".into(),
+        ));
+    }
     // The AsyncRead implementation retains the verified unnamed file and its
     // transfer permit until the response body completes or is dropped.
     Response::builder()
@@ -1081,6 +1094,7 @@ async fn download_app_update(
             format!("attachment; filename=\"{}\"", download.name),
         )
         .header(header::CONTENT_LENGTH, download.size.to_string())
+        .header("x-frp-pilot-sha256", &download.sha256)
         .header(header::CACHE_CONTROL, "no-store")
         .body(axum::body::Body::from_stream(
             tokio_util::io::ReaderStream::new(download),
@@ -1828,8 +1842,14 @@ mod app_update_route_tests {
             response.headers()[header::CONTENT_DISPOSITION],
             format!("attachment; filename=\"{}\"", ticket.name)
         );
+        assert_eq!(response.headers()["x-frp-pilot-sha256"], ticket.sha256);
         let delivered = to_bytes(response.into_body(), 4096).await.unwrap();
         assert_eq!(delivered.as_ref(), bytes);
+        use sha2::Digest;
+        assert_eq!(
+            format!("{:x}", sha2::Sha256::digest(&delivered)),
+            ticket.sha256
+        );
         let replay = router
             .clone()
             .oneshot(request(Method::GET, &url, Some(&cookie_a), None, None))

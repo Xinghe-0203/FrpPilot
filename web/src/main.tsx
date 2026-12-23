@@ -707,7 +707,7 @@ function App() {
     try {
       const text = safeLogText(visibleLogs);
       if (save) {
-        await exportText("frp-pilot-diagnostics.txt",text);
+        await exportText("frp-pilot-diagnostics.txt",text,health?.mode==="desktop");
       } else if (navigator.clipboard) {
         await navigator.clipboard.writeText(text);
       } else {
@@ -1613,7 +1613,7 @@ function App() {
           <Card title="选择客户端" action={<div className="actions">{workspaceProfile&&<>
             <Button disabled={!!working||!workspaceProfile.enabled||["running","starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"start")}><Play size={15}/>启动客户端</Button>
             <Button disabled={!!working||!["running","starting","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"stop")}><Square size={15}/>停止客户端</Button></>}<Button onClick={create}><Plus size={15}/>新建配置</Button></div>}><Field label="当前配置"><select value={workspaceProfile?.id??""} onChange={e=>setSelectedProfileId(e.target.value)}>{profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></Field></Card>
-          {workspaceProfile&&page==="config"&&<ConfigPage key={workspaceProfile.id} profile={workspaceProfile} runtime={rt(workspaceProfile)} onSaved={async()=>{await refresh();setProfileRevision(x=>x+1)}}/>}
+          {workspaceProfile&&page==="config"&&<ConfigPage desktop={health?.mode==="desktop"} key={workspaceProfile.id} profile={workspaceProfile} runtime={rt(workspaceProfile)} onSaved={async()=>{await refresh();setProfileRevision(x=>x+1)}}/>}
           {workspaceProfile&&page==="proxies"&&<Card title="代理工作区" subtitle="运行中修改代理需确认重启；转换状态期间禁止修改。">
             <div className="proxy-quick-add">{["tcp","udp","http","https","stcp","xtcp","sudp","tcpmux"].map(t=><Button key={t} disabled={!!working||["starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void edit(workspaceProfile,undefined,t)}><Plus size={15}/>{t.toUpperCase()}</Button>)}</div>
             <ProfileProxyManager key={workspaceProfile.id+"-"+profileRevision} id={workspaceProfile.id} runtime={rt(workspaceProfile)} globalBusy={!!working} onBusy={v=>setWorking(v?"proxy":"")} onRefresh={()=>refresh()} onEdit={name=>void edit(workspaceProfile,name)} onDelete={(name,revision)=>{if(!window.confirm("删除代理 "+name+"？"))return;void action("delete-proxy",async()=>{const p=await api<Profile>("/profiles/"+enc(workspaceProfile.id));if(p.revision!==revision)throw Error("配置已在其他窗口修改，请刷新并重新检查后操作。");const c=readConfig(p.config_toml??"");c.proxies=c.proxies.filter((q:any)=>q.name!==name);if(Array.isArray(c.start)){const prior=c.start;c.start=prior.filter((q:any)=>q!==name);if(prior.length&&!c.start.length)c.start=["__frp_pilot_no_proxy__"];}const outcome=await applyProfile(p.id,{name:p.name,version:p.version,enabled:p.enabled,auto_start:p.auto_start,config_toml:writeConfig(c)},revision);setProfileRevision(x=>x+1);if(outcome.includes("失败"))throw Error(outcome)},"代理已删除")}}/>
@@ -2333,7 +2333,7 @@ function App() {
               aria-labelledby="settings-tab-backup"
               hidden={settingsTab !== "backup"}
             >
-              <BackupPanel onImported={() => refresh()} />
+              <BackupPanel desktop={health?.mode==="desktop"} onImported={() => refresh()} />
               <AppUpdatePanel desktop={health?.mode === "desktop"} />
             </div>
             <div
@@ -2404,6 +2404,7 @@ function App() {
         {editor && (
           <ProfileEditor
             initial={editor.input}
+            desktop={health?.mode==="desktop"}
             focusProxy={editor.focusProxy}
             versions={installed}
             onClose={() => setEditor(null)}
