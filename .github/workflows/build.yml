@@ -32,6 +32,21 @@ jobs:
           test "$GITHUB_REF" = refs/heads/main
           [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
           test "$EXPECTED_SHA" = "$GITHUB_SHA"
+  windows-boot-environment:
+    name: Windows boot environment (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Inspect actual UAC and ordinary same-user split-token capability
+        shell: pwsh
+        run: tests/windows_boot_user_fixture.ps1 -DiagnosticOnly
   native:
     needs: preflight
     strategy:
@@ -232,7 +247,7 @@ jobs:
           } else {
             foreach($line in $statusOutput){
               $safe=[string]$line
-              if($safe -match '^FRP_TASK_ERROR (preflight|identity|paths|scheduler|lookup|ownership|mutation|snapshot) -?[0-9]+$'){Write-Output $safe}
+              if($safe -match '^FRP_TASK_ERROR (preflight|identity|paths|scheduler|lookup|ownership|mutation|snapshot) -?[0-9]+$' -or $safe -match '^FRP_TASK_IDENTITY match=(true|false) ordinary=(true|false) rid500=(true|false)$'){Write-Output $safe}
               elseif($safe -match 'FullyQualifiedErrorId\s*:\s*([A-Za-z0-9_.-]{1,80})'){Write-Output "Direct Status error id=$($Matches[1])"}
             }
           }
@@ -249,8 +264,7 @@ jobs:
           if($recovery.ExitCode -ne 0){throw "Recovery test failed"}
           try {
             $env:FRP_PILOT_CI_METADATA_TOKEN=$bootMetadata
-            python tests/boot_daemon_e2e.py --pilot $sidecar --archive $env:FRP_ARCHIVE --scheduler-script desktop/src/windows_boot_task.ps1 --desktop $exe
-            if($LASTEXITCODE -ne 0){throw "Scheduled background task qualification failed"}
+            & tests/windows_boot_user_fixture.ps1 -Pilot $sidecar -Desktop $exe -Archive $env:FRP_ARCHIVE
           } finally {
             Remove-Item Env:FRP_PILOT_CI_METADATA_TOKEN -ErrorAction SilentlyContinue
             $bootMetadata=$null
@@ -273,7 +287,7 @@ jobs:
           if-no-files-found: error
   release:
     if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
-    needs: native
+    needs: [native, windows-boot-environment]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

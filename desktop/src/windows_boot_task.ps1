@@ -14,7 +14,11 @@ trap { Write-Output ('FRP_TASK_ERROR '+$script:FrpPhase+' '+[string]$_.Exception
 $script:FrpPhase = 'identity'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value
-if ($sid -cne $ExpectedSid -or $sid -notmatch '^S-1-5-21-(\d+-){3}\d+$' -or $sid.EndsWith('-500')) {
+$sidMatch = $sid -ceq $ExpectedSid
+$ordinarySid = $sid -match '^S-1-5-21-(\d+-){3}\d+$'
+$builtinAdmin = $sid.EndsWith('-500')
+if (-not $sidMatch -or -not $ordinarySid -or $builtinAdmin) {
+    Write-Output ("FRP_TASK_IDENTITY match={0} ordinary={1} rid500={2}" -f $sidMatch.ToString().ToLowerInvariant(),$ordinarySid.ToString().ToLowerInvariant(),$builtinAdmin.ToString().ToLowerInvariant())
     throw 'Current non-built-in user identity does not match intended task owner.'
 }
 if ($TestId -ne '' -and $TestId -cnotmatch '^[a-f0-9]{32}$') { throw 'Invalid isolated test ID.' }

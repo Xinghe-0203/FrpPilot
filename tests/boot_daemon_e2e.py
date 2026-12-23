@@ -5,6 +5,7 @@ registers a disposable, least-privilege same-user S4U BootTrigger task and
 starts it on demand in Session 0. This is NOT a cold-boot/reboot test.
 """
 import argparse
+import base64
 import hashlib
 import hmac
 import http.cookiejar
@@ -104,12 +105,36 @@ def action(d,what,opener=None):
     return None
 
 
-def powershell(script,env=None):
-    result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],env=env,
-                          capture_output=True,text=True,timeout=60)
+def powershell(script, env=None, phase="command"):
+    # Fixed phase, exception type and inner HRESULT only; never raw paths,
+    # credentials, script bodies or arbitrary error text.
+    wrapped = ("$ErrorActionPreference='Stop'; try { & {"+script+
+        "} } catch { $e=$_.Exception; while($null -ne $e.InnerException){$e=$e.InnerException}; "
+        "Write-Output ('FRP_FIXTURE_ERROR "+phase+" '+$e.GetType().Name+' '+[string]$e.HResult); exit 1 }")
+    result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",wrapped],env=env,
+                          capture_output=True,text=True,timeout=120)
     if result.returncode:
-        raise RuntimeError(f"PowerShell fixture command failed ({result.returncode})")
+        for line in result.stdout.splitlines():
+            if re.fullmatch(r"FRP_FIXTURE_ERROR [a-z-]{1,40} [A-Za-z0-9_.]{1,80} -?[0-9]+",line):
+                print(line,flush=True)
+        raise RuntimeError(f"PowerShell fixture {phase} failed (exit={result.returncode})")
     return result.stdout.strip()
+
+def ps_quote(value):
+    return "'" + str(value).replace("'","''") + "'"
+
+def elevated_scheduler(script, op, pilot, service, sid, test_id):
+    # Same-user UAC registration uses the unmodified production script.
+    # No account password, token or key is passed to the elevated process.
+    args = ("& "+ps_quote(script)+" -Operation "+ps_quote(op)+" -ExecutablePath "+ps_quote(pilot)+
+            " -DataDir "+ps_quote(service)+" -ExpectedSid "+ps_quote(sid)+" -TestId "+ps_quote(test_id))
+    encoded=base64.b64encode(("try { "+args+"; exit 0 } catch { exit 1 }").encode("utf-16-le")).decode("ascii")
+    wrapper=(r"$p=Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') "
+             "-ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','"+encoded+
+             "') -Verb RunAs -WindowStyle Hidden -PassThru; "
+             "if(-not $p.WaitForExit(90000)){throw 'Same-user UAC task operation timed out'}; "
+             "if($p.ExitCode -ne 0){throw 'Same-user UAC task operation failed'}")
+    powershell(wrapper,phase="scheduler-elevated")
 
 
 def main():
@@ -121,20 +146,30 @@ def main():
         if os.environ.get("GITHUB_ACTIONS")!="true" or not args.scheduler_script or not args.desktop:
             p.error("Windows task fixture is restricted to disposable GitHub Actions runners")
         script=args.scheduler_script.resolve(strict=True);desktop=args.desktop.resolve(strict=True)
-        test_id=secrets.token_hex(16);sid=powershell('[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value')
-        assert re.fullmatch(r"S-1-5-21-(?:[0-9]+-){3}[0-9]+",sid),"Expected ordinary user SID"
-        fixture=Path(os.environ["LOCALAPPDATA"])/"io.frppilot.desktop"/("boot-test-"+test_id)
+        if os.environ.get("FRP_BOOT_FIXTURE_WORKER")!="1":
+            p.error("Windows S4U qualification requires the ordinary-user CI wrapper")
+        test_id=os.environ.get("FRP_BOOT_TEST_ID","")
+        assert re.fullmatch(r"[a-f0-9]{32}",test_id),"Invalid isolated task ID"
+        identity=json.loads(powershell("""$id=[Security.Principal.WindowsIdentity]::GetCurrent(); $p=[Security.Principal.WindowsPrincipal]::new($id); @{sid=$id.User.Value;admin=$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator);local=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)}|ConvertTo-Json -Compress""",phase="identity"))
+        sid=identity["sid"]
+        assert re.fullmatch(r"S-1-5-21-(?:[0-9]+-){3}[0-9]+",sid) and not sid.endswith("-500"),"Expected non-built-in local user"
+        assert sid==os.environ.get("FRP_BOOT_EXPECTED_SID") and not identity["admin"],"Expected same-user medium worker"
+        assert os.path.normcase(identity["local"])==os.path.normcase(os.environ["LOCALAPPDATA"]),"Worker known-folder mismatch"
+        fixture=Path(identity["local"])/"io.frppilot.desktop"/("boot-test-"+test_id)
         service=fixture/"service";assert not fixture.exists()
-        # An elevated CI seed may default to Administrators owning its newly
-        # created files. Explicitly set only this disposable test root to the
-        # current user's SID before seeding; production never relaxes ownership.
-        acl_env=dict(os.environ,BOOT_TEST_FIXTURE=str(fixture),BOOT_TEST_SID=sid)
-        powershell(r"""$ErrorActionPreference='Stop'; $sid=[Security.Principal.SecurityIdentifier]::new($env:BOOT_TEST_SID); $paths=@($env:BOOT_TEST_FIXTURE,(Join-Path $env:BOOT_TEST_FIXTURE 'service')); foreach($path in $paths){$null=New-Item -ItemType Directory -Path $path -Force; $acl=[Security.AccessControl.DirectorySecurity]::new(); $acl.SetOwner($sid); $acl.SetAccessRuleProtection($true,$false); foreach($who in @($sid,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'),[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))){$rule=[Security.AccessControl.FileSystemAccessRule]::new($who,'FullControl','ContainerInherit,ObjectInherit','None','Allow');$acl.AddAccessRule($rule)};Set-Acl -LiteralPath $path -AclObject $acl; if ((Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value){throw 'Fixture owner mismatch'}}""",acl_env)
+        # The ordinary medium account creates the private root via the actual
+        # manager. Do not synthesize an elevated ACL or change system ACLs.
         task=f"FRP-Pilot-Boot-{sid}-test-{test_id}"
-        def scheduler(op):
+        def scheduler(op, elevated=False):
+            if elevated:
+                elevated_scheduler(script,op,pilot,service,sid,test_id)
+                return scheduler("Status")
             result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",str(script),"-Operation",op,"-ExecutablePath",str(pilot),"-DataDir",str(service),"-ExpectedSid",sid,"-TestId",test_id],capture_output=True,text=True,timeout=90)
             if result.returncode:
-                raise RuntimeError(f"Production scheduler {op} failed: {result.stderr[:400]}")
+                for line in result.stdout.splitlines():
+                    if re.fullmatch(r"FRP_TASK_ERROR (preflight|identity|paths|scheduler|lookup|ownership|mutation|snapshot) -?[0-9]+",line) or re.fullmatch(r"FRP_TASK_IDENTITY match=(true|false) ordinary=(true|false) rid500=(true|false)",line):
+                        print(line,flush=True)
+                raise RuntimeError(f"Production scheduler {op} failed (exit={result.returncode})")
             return json.loads(result.stdout.strip().splitlines()[-1])
     else:
         if args.scheduler_script or args.desktop:p.error("Windows native flags not supported on Linux")
@@ -176,6 +211,11 @@ def main():
                 eventually(lambda:listening(server_port))
                 seed=subprocess.Popen([str(pilot),"--bind",f"127.0.0.1:{api_port}","--data-dir",str(service),"--no-auto-download"],env=env,stdin=subprocess.DEVNULL,stdout=sl,stderr=subprocess.STDOUT)
                 eventually(lambda:seed_api("GET","/health"))
+                if windows:
+                    probe=dict(os.environ,BOOT_TEST_SERVICE=str(service))
+                    owner_ok=powershell("""$acl=Get-Acl -LiteralPath $env:BOOT_TEST_SERVICE; $same=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; if($same){'owner-ok'}else{'owner-mismatch'}""",probe,phase="private-root-owner")
+                    assert owner_ok=="owner-ok","Seed root owner differs from ordinary test account"
+                    print("PASS actual medium-user seed private root owner",flush=True)
                 seed_api("POST","/login",{"password":password});csrf=seed_api("GET","/session")["csrf_token"]
                 seed_api("POST","/versions/install",{"version":VERSION},csrf)
                 eventually(lambda:any(x["version"]==VERSION for x in seed_api("GET","/versions/installed")),timeout=180)
@@ -187,7 +227,7 @@ def main():
                 terminate(server);server=None
                 if windows:
                     created=True
-                    scheduler("Register");scheduler("Start")
+                    scheduler("Register",elevated=True);scheduler("Start")
                 else:
                     direct=subprocess.Popen([str(pilot),"--desktop-background","--bind","127.0.0.1:0","--data-dir",str(service)],env=env,stdin=subprocess.DEVNULL,stdout=dl,stderr=subprocess.STDOUT)
                 d=eventually(lambda:descriptor(service/"desktop-endpoint.json"),timeout=60)
@@ -229,7 +269,7 @@ def main():
                     assert attached.returncode==0,"Native GUI boot attach qualification failed"
                     # Closing the desktop must not stop the independently scheduled service.
                     assert forward()
-                    scheduler("Disable")
+                    scheduler("Disable",elevated=True)
                 else:
                     duplicate=subprocess.Popen([str(pilot),"--desktop-background","--bind","127.0.0.1:0","--data-dir",str(service)],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                     try:assert duplicate.wait(timeout=15)!=0,"Duplicate daemon acquired singleton"
@@ -247,14 +287,14 @@ def main():
                         probe=dict(os.environ,BOOT_DAEMON_PID=str(task_pid))
                         assert powershell('''if (Get-Process -Id ([int]$env:BOOT_DAEMON_PID) -ErrorAction SilentlyContinue) { 'alive' } else { 'gone' }''',probe)=="gone", "Original task daemon still running"
                     assert not scheduler("Status")["enabled"]
-                    scheduler("Enable");scheduler("Start")
+                    scheduler("Enable",elevated=True);scheduler("Start")
                     next_d=eventually(lambda:descriptor(service/"desktop-endpoint.json"),timeout=60)
                     assert next_d["key"]!=d["key"],"Stale descriptor key reused"
                     d=next_d;eventually(forward,timeout=60)
-                    scheduler("Disable");action(d,"stop");eventually(task_stopped,timeout=40)
+                    scheduler("Disable",elevated=True);action(d,"stop");eventually(task_stopped,timeout=40)
                     eventually(lambda:not (service/"desktop-endpoint.json").exists(),timeout=40)
                     eventually(lambda:not forward(),timeout=30)
-                    scheduler("Remove");created=False
+                    scheduler("Remove",elevated=True);created=False
                     assert scheduler("Status")["state"]=="missing"
                 print("PASS authenticated desktop attach and independently owned graceful shutdown",flush=True)
                 if windows:print("PASS registered S4U BootTrigger on-demand in noninteractive Session 0, verified SID, actual native desktop attach, active-task overwrite/remove rejection, disable/stop/re-enable/start/remove (not cold reboot)",flush=True)
@@ -265,9 +305,9 @@ def main():
                 if windows and created:
                     try:
                         if scheduler("Status")["state"]!="missing":
-                            scheduler("Disable")
+                            scheduler("Disable",elevated=True)
                             eventually(lambda:scheduler("Status")["state"] in ("disabled","ready","missing"),timeout=20)
-                            if scheduler("Status")["state"]!="missing":scheduler("Remove")
+                            if scheduler("Status")["state"]!="missing":scheduler("Remove",elevated=True)
                         created=scheduler("Status")["state"]!="missing"
                     except Exception:print("WARNING disposable task cleanup requires runner teardown",flush=True)
                 terminate(seed);terminate(direct);terminate(server);echo.shutdown();echo.server_close()

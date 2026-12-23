@@ -194,25 +194,44 @@ fn direct(encoded: &str, mutating: bool) -> Result<Snapshot, &'static str> {
     if !exited.success() {
         // Only known static phase and numeric HRESULT, never raw exception,
         // command line, user path or script output.
-        let line = String::from_utf8_lossy(&bytes);
-        let mut fields = line.split_whitespace();
-        if fields.next() == Some("FRP_TASK_ERROR") {
-            if let (Some(phase), Some(code)) = (fields.next(), fields.next()) {
-                if matches!(
-                    phase,
-                    "preflight"
-                        | "identity"
-                        | "paths"
-                        | "scheduler"
-                        | "lookup"
-                        | "ownership"
-                        | "mutation"
-                        | "snapshot"
-                ) && code.parse::<i32>().is_ok()
-                    && fields.next().is_none()
-                {
-                    eprintln!("Task Scheduler operation failed: phase={phase}, HRESULT={code}");
+        for line in String::from_utf8_lossy(&bytes).lines().take(8) {
+            let mut fields = line.split_whitespace();
+            match fields.next() {
+                Some("FRP_TASK_ERROR") => {
+                    if let (Some(phase), Some(code)) = (fields.next(), fields.next()) {
+                        if matches!(
+                            phase,
+                            "preflight"
+                                | "identity"
+                                | "paths"
+                                | "scheduler"
+                                | "lookup"
+                                | "ownership"
+                                | "mutation"
+                                | "snapshot"
+                        ) && code.parse::<i32>().is_ok()
+                            && fields.next().is_none()
+                        {
+                            eprintln!(
+                                "Task Scheduler operation failed: phase={phase}, HRESULT={code}"
+                            );
+                        }
+                    }
                 }
+                Some("FRP_TASK_IDENTITY") => {
+                    if let (Some(matched), Some(ordinary), Some(rid500)) =
+                        (fields.next(), fields.next(), fields.next())
+                    {
+                        if matches!(matched, "match=true" | "match=false")
+                            && matches!(ordinary, "ordinary=true" | "ordinary=false")
+                            && matches!(rid500, "rid500=true" | "rid500=false")
+                            && fields.next().is_none()
+                        {
+                            eprintln!("Task Scheduler identity: {matched} {ordinary} {rid500}");
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         return Err("计划任务操作失败或存在冲突登记");
