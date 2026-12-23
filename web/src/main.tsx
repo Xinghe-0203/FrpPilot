@@ -34,6 +34,7 @@ import {
 } from "lucide-react";
 import {
   api,
+  exportText,
   ApiError,
   enc,
   date,
@@ -706,14 +707,7 @@ function App() {
     try {
       const text = safeLogText(visibleLogs);
       if (save) {
-        const url = URL.createObjectURL(
-          new Blob([text], { type: "text/plain;charset=utf-8" }),
-        );
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = "frp-pilot-diagnostics.txt";
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        await exportText("frp-pilot-diagnostics.txt",text);
       } else if (navigator.clipboard) {
         await navigator.clipboard.writeText(text);
       } else {
@@ -722,7 +716,7 @@ function App() {
       setNotice({
         kind: "success",
         text: save
-          ? "已下载脱敏诊断日志，请检查后再分享"
+          ? "已提交脱敏日志下载，请检查保存结果后再分享"
           : "已复制脱敏诊断日志，请检查后再分享",
       });
     } catch (e) {

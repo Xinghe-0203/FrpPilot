@@ -25,7 +25,11 @@ with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
     def api(path,method='GET',data=None):
       return page.evaluate("""async ([path,method,data])=>{const s=await (await fetch('/api/v1/session')).json();const headers={'Content-Type':'application/json','X-CSRF-Token':s.csrf_token};if(method==='DELETE'&&/^\/profiles\/[^/]+$/.test(path)){const v=await (await fetch('/api/v1'+path)).json();headers['If-Match']='"'+v.revision+'"';}const r=await fetch('/api/v1'+path,{method,headers,...(data===null?{}:{body:JSON.stringify(data)})});const v=await r.json();if(!r.ok)throw Error(v.error);return v}""",[path,method,data])
     api('/versions/install','POST',{'version':'0.72.1'});api('/metrics/settings','PUT',{'server_url':f'http://127.0.0.1:{mp}/metrics','username':'monitor','password':pw})
-    page.get_by_role('button',name='新建连接').first.click();page.get_by_label('配置名称').fill('本地回环连接 · TCP');page.get_by_label('服务器地址').fill('127.0.0.1');page.get_by_label('服务器端口').fill(str(sp));page.get_by_label('Token',exact=True).fill(tok);page.get_by_role('button',name='添加',exact=True).click();page.get_by_label('名称',exact=True).fill('loopback-echo');page.get_by_label('本地端口').fill(str(echo.server_address[1]));page.get_by_label('远程端口').fill(str(rp));page.get_by_label('代理传输压缩').check();page.get_by_label('代理传输加密').check();page.locator('.modal').evaluate('(el) => el.scrollTop = 0');page.wait_for_timeout(200);page.screenshot(path=str(dest/'editor.png'));page.get_by_role('button',name='保存配置').click();expect(page.get_by_text('连接配置已保存')).to_be_visible()
+    page.get_by_role('button',name='新建连接').first.click();page.get_by_label('配置名称').fill('本地回环连接 · TCP');page.get_by_label('服务器地址').fill('127.0.0.1');page.get_by_label('服务器端口').fill(str(sp));page.get_by_label('Token',exact=True).fill(tok);page.get_by_role('button',name='添加',exact=True).click();page.get_by_label('名称',exact=True).fill('loopback-echo');page.get_by_label('本地端口').fill(str(echo.server_address[1]));page.get_by_label('远程端口').fill(str(rp));page.get_by_label('代理传输压缩').check();page.get_by_label('代理传输加密').check();page.locator('.modal').evaluate('(el) => el.scrollTop = 0');page.wait_for_timeout(200);page.screenshot(path=str(dest/'editor.png'));page.once('dialog',lambda d:d.accept())
+    with page.expect_download() as editor_export:
+     page.get_by_role('button',name='导出 TOML').click()
+    assert editor_export.value.suggested_filename=='frpc.toml' and tok in editor_export.value.path().read_text()
+    page.get_by_role('button',name='保存配置').click();expect(page.get_by_text('连接配置已保存')).to_be_visible()
     row=api('/profiles')[0];pid=row['id'];page.get_by_role('button',name='连接与隧道').click();page.get_by_role('button',name='启动',exact=True).click()
     def forward():
      payload=secrets.token_bytes(131072)
@@ -82,10 +86,17 @@ with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
     preview=page.get_by_role('region',name='脱敏配置预览')
     expect(preview).to_contain_text('serverPort',timeout=15000)
     assert tok not in preview.inner_text() and pw not in preview.inner_text()
+    with page.expect_download() as masked:
+     page.get_by_role('button',name='导出脱敏').click()
+    assert masked.value.suggested_filename=='frpc.redacted.toml'
+    assert tok not in masked.value.path().read_text() and 'serverPort' in masked.value.path().read_text()
     if page.get_by_role('button',name='关闭通知').is_visible():page.get_by_role('button',name='关闭通知').click()
     page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'config-preview.png'),full_page=True)
     page.get_by_role('button',name='查看 / 编辑完整 TOML').click()
     raw=page.get_by_label('完整 frpc.toml');assert tok in raw.input_value()
+    with page.expect_download() as raw_export:
+     page.get_by_role('button',name='导出完整配置').click()
+    assert raw_export.value.suggested_filename=='frpc.toml' and raw_export.value.path().read_text()==raw.input_value()
     page.get_by_role('button',name='隐藏 / 放弃编辑').click()
     expect(preview).to_be_visible()
     page.remove_listener('dialog',accept_dialog)
@@ -94,6 +105,9 @@ with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
     page.get_by_role('button',name='切换明暗主题').click();page.wait_for_timeout(350);page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'overview-dark.png'),full_page=True)
     page.get_by_role('button',name='切换明暗主题').click();page.get_by_role('button',name='FRP 版本').click();expect(page.get_by_text('0.72.1',exact=True).first).to_be_visible();page.wait_for_timeout(4000);page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'versions.png'),full_page=True)
     page.get_by_role('button',name='运行日志').click();page.wait_for_timeout(2500);assert page.locator('.log-box').inner_text().find(tok)<0 and page.locator('.log-box').inner_text().find(pw)<0;page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'logs.png'))
+    with page.expect_download() as diagnostics:
+     page.get_by_role('button',name='下载脱敏日志').click()
+    assert diagnostics.value.suggested_filename=='frp-pilot-diagnostics.txt' and tok not in diagnostics.value.path().read_text()
     page.get_by_role('button',name='暂停轮询').click()
     page.get_by_role('button',name='立即刷新').click()
     page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='清空日志').click()
@@ -105,6 +119,11 @@ with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
      page.get_by_role('button',name='脱敏模板').click()
     dl=download.value;assert dl.suggested_filename.endswith('template.json')
     exported=json.loads(dl.path().read_text());assert exported['redacted'] and tok not in json.dumps(exported)
+    page.once('dialog',lambda d:d.accept())
+    with page.expect_download() as private_backup:
+     page.get_by_role('button',name='完整私有备份').click()
+    assert private_backup.value.suggested_filename=='frp-pilot-private-backup.json'
+    assert tok in private_backup.value.path().read_text()
     backup=api('/backup?redacted=false');assert backup['schema_version']==1 and len(backup['profiles'])==1 and not backup['redacted']
     page.get_by_label('选择 JSON 备份').set_input_files({'name':'local-private-backup.json','mimeType':'application/json','buffer':json.dumps(backup).encode()})
     page.get_by_label('重复名称处理').select_option('rename');page.get_by_role('button',name='检查 / 预演').click()

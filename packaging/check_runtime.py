@@ -1,5 +1,6 @@
 """Native service smoke test; deliberately uses a disposable private directory."""
 import collections
+import json
 import os
 import queue
 import re
@@ -104,7 +105,46 @@ with tempfile.TemporaryDirectory(prefix="frp-pilot-smoke-") as data:
         except urllib.error.HTTPError as e:
             response2 = e
         assert not response2.headers.get("Set-Cookie"), "bootstrap secret reused"
-        print("native daemon and one-time bootstrap smoke passed")
+        # Exercise the same actual HTTP attachment that native WebViews save.
+        # The GUI qualification separately verifies bytes written by the native
+        # download handler into its own private reservation.
+        auth = {"Cookie": cookie.split(";", 1)[0]}
+        fixture = b"FRP Pilot native save fixture"
+        def call(path, method="GET", headers=None, data=None):
+            req = urllib.request.Request(url + path, data=data, method=method,
+                                         headers=headers or {})
+            try:
+                return opener.open(req, timeout=10)
+            except urllib.error.HTTPError as error:
+                return error
+            except OSError:
+                raise RuntimeError("Native export HTTP request failed") from None
+
+        with call("api/v1/session", headers=auth) as session:
+            assert session.status == 200
+            csrf = json.load(session)["csrf_token"]
+        with call("api/v1/exports/prepare", "POST",
+                  dict(auth, **{"X-CSRF-Token": csrf, "Content-Type": "application/json"}),
+                  json.dumps({"name": "frp-pilot-diagnostics.txt",
+                              "text": fixture.decode()}).encode()) as prepared:
+            assert prepared.status == 200, f"native export prepare HTTP {prepared.status}"
+            export = json.load(prepared)
+        assert export["name"] == "frp-pilot-diagnostics.txt"
+        assert re.fullmatch(r"[a-zA-Z0-9_-]{43}", export["ticket"])
+        path = "api/v1/exports/download/" + export["ticket"]
+        with call(path) as denied:
+            assert denied.status == 401
+        with call(path, method="HEAD", headers=auth) as head:
+            assert head.status == 405
+        with call(path, headers=auth) as attachment:
+            assert attachment.status == 200
+            assert attachment.headers["Content-Disposition"] == 'attachment; filename="frp-pilot-diagnostics.txt"'
+            assert attachment.headers["Content-Type"] == "application/octet-stream"
+            assert attachment.headers["Cache-Control"] == "no-store"
+            assert attachment.read() == fixture
+        with call(path, headers=auth) as reused:
+            assert reused.status == 400
+        print("native daemon bootstrap and one-time exact-byte HTTP attachment smoke passed")
     except BaseException:
         failed = True
         raise

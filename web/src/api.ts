@@ -242,3 +242,17 @@ export type PreparedUpdate = {
   sha256: string;
   expires_in_seconds: number;
 };
+
+/** Same-origin authenticated, session-bound attachment; avoids Blob downloads
+ * that native WebKit may save without invoking its download handler. */
+export async function exportText(name: string, text?: string): Promise<void> {
+  const result = await api<{ticket:string;name:string;expires_in_seconds:number}>("/exports/prepare","POST",{name,text});
+  if (!/^[A-Za-z0-9_-]{43}$/.test(result.ticket) || result.name !== name) {
+    throw new Error("导出凭据不匹配，已停止下载");
+  }
+  const link = document.createElement("a");
+  link.href = apiUrl("/exports/download/"+enc(result.ticket)).href;
+  link.hidden = true;
+  document.body.appendChild(link);
+  try { link.click(); } finally { link.remove(); }
+}

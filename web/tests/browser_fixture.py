@@ -1,5 +1,5 @@
 """Browser integration test against a TEST-ONLY contract fixture. Never ships or contacts network."""
-import json, threading, time, os, tempfile, hashlib
+import json, threading, time, os, tempfile, hashlib, secrets
 from pathlib import Path
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from playwright.sync_api import sync_playwright, expect
@@ -8,6 +8,7 @@ profiles, runtime, calls = [], {}, []
 telemetry_sources, telemetry_bindings = [], {}
 proxy_states = {}
 cleared_logs = set()
+export_tickets = {}
 def bump(p):p["revision"]=hashlib.sha256((p.get("revision","")+str(time.time_ns())).encode()).hexdigest()
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self,*a,**k): super().__init__(*a,directory=str(ROOT),**k)
@@ -26,7 +27,19 @@ class Handler(SimpleHTTPRequestHandler):
         calls.append((self.command,path))
         if self.command != 'GET': assert self.headers.get('X-CSRF-Token')=='fixture-token'
         result={}
-        if path=='/session': result={'authenticated':True,'csrf_token':'fixture-token','setup_required':False}
+        if path.startswith('/exports/download/'):
+            item=export_tickets.pop(path.rsplit('/',1)[1],None)
+            if item is None:self.send_error(410);return
+            data=item['text'].encode()
+            self.send_response(200);self.send_header('Content-Type','application/octet-stream');self.send_header('Content-Disposition',f'attachment; filename="{item["name"]}"');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
+        if path=='/exports/prepare':
+            if body['name'] in ('frp-pilot-template.json','frp-pilot-private-backup.json'):
+                assert set(body)=={'name'}
+                body={**body,'text':json.dumps({'schema_version':1,'redacted':body['name']=='frp-pilot-template.json','profiles':[]})}
+            else:assert set(body)=={'name','text'}
+            ticket=secrets.token_urlsafe(32);export_tickets[ticket]=body
+            result={'ticket':ticket,'name':body['name'],'size':len(body['text'].encode()),'expires_in_seconds':60}
+        elif path=='/session': result={'authenticated':True,'csrf_token':'fixture-token','setup_required':False}
         elif path=='/health': result={'version':'fixture-test','platform':'linux','arch':'x86_64','setup_required':False}
         elif path=='/runtime':result=list(runtime.values())
         elif path=='/metrics':result={'source':'fixture','sampled_at':int(time.time()*1000),'proxies':[],'warning':'测试：未设置服务器统计'}
@@ -126,6 +139,11 @@ def main():
         page.get_by_label('本地端口').fill('9090')
         page.get_by_label('代理传输加密').check()
         page.get_by_label('代理传输压缩').check()
+        page.once('dialog',lambda d:d.accept())
+        with page.expect_download() as editor_export:
+            page.get_by_role('button',name='导出 TOML').click()
+        assert editor_export.value.suggested_filename=='frpc.toml'
+        assert 'useCompression = true' in editor_export.value.path().read_text()
         page.get_by_role('button',name='保存配置').click()
         expect(page.get_by_text('连接配置已保存')).to_be_visible()
         assert 'fixture-user' in profiles[0]['config_toml'] and 'fixture-client' in profiles[0]['config_toml']
@@ -219,14 +237,31 @@ def main():
         page.get_by_label('搜索日志').fill('不存在的日志')
         expect(page.get_by_text('没有匹配的日志记录。')).to_be_visible()
         page.get_by_label('搜索日志').fill('')
+        with page.expect_download() as diagnostics:
+            page.get_by_role('button',name='下载脱敏日志').click()
+        assert diagnostics.value.suggested_filename=='frp-pilot-diagnostics.txt'
+        assert 'fixture-secret' not in diagnostics.value.path().read_text()
         page.get_by_role('button',name='立即刷新').click()
         page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='清空日志').click()
         expect(page.get_by_text('没有日志记录。')).to_be_visible()
         page.get_by_role('button',name='配置文件',exact=True).click()
         expect(page.get_by_role('region',name='脱敏配置预览')).to_contain_text('<redacted>')
+        with page.expect_download() as masked:
+            page.get_by_role('button',name='导出脱敏').click()
+        assert masked.value.suggested_filename=='frpc.redacted.toml'
+        assert '<redacted>' in masked.value.path().read_text()
         page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='查看 / 编辑完整 TOML').click()
         expect(page.get_by_label('完整 frpc.toml')).to_be_visible()
         original=profiles[0].get('config_toml');old=page.get_by_label('完整 frpc.toml').input_value()
+        page.once('dialog',lambda d:d.dismiss())
+        before=sum(path=='/exports/prepare' for method,path in calls)
+        page.get_by_role('button',name='导出完整配置').click()
+        assert sum(path=='/exports/prepare' for method,path in calls)==before
+        page.once('dialog',lambda d:d.accept())
+        with page.expect_download() as raw_export:
+            page.get_by_role('button',name='导出完整配置').click()
+        assert raw_export.value.suggested_filename=='frpc.toml' and raw_export.value.path().read_text()==old
+
         page.get_by_label('完整 frpc.toml').fill(old+'\n# stale edit test')
         bump(profiles[0])
         page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='保存配置',exact=True).click()
@@ -261,7 +296,13 @@ def main():
         assert not next(x for x in profiles if x['id']=='backup-restore')['enabled']
         with page.expect_download() as download:
             page.get_by_role('button',name='脱敏模板').click()
-        assert download.value.suggested_filename=='frp-pilot-template.json'
+        assert download.value.suggested_filename=='frp-pilot-template.json' and json.loads(download.value.path().read_text())['redacted']
+        page.once('dialog',lambda d:d.accept())
+        with page.expect_download() as backup_export:
+            page.get_by_role('button',name='完整私有备份').click()
+        assert backup_export.value.suggested_filename=='frp-pilot-private-backup.json' and not json.loads(backup_export.value.path().read_text())['redacted']
+        assert not export_tickets
+
         profiles[:]=[x for x in profiles if x['id']!='backup-restore']
         assert page.locator('html').get_attribute('data-theme')=='dark'
         def contrast_token(fg,bg):

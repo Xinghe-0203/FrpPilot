@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { CloudDownload, Shield, RefreshCw } from "lucide-react";
 import {
   api,
+  exportText,
   apiUrl,
   enc,
   type PreparedUpdate,
@@ -35,14 +36,6 @@ function safeOfficialRelease(raw: string | null | undefined) {
   } catch {}
   return null;
 }
-function localDownload(text: string, type: string, name: string) {
-  const url = URL.createObjectURL(new Blob([text], { type }));
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 export function BackupPanel({
   onImported,
 }: {
@@ -66,18 +59,13 @@ export function BackupPanel({
     setBusy(true);
     setNotification(null);
     try {
-      const v = await api<Backup>("/backup?redacted=" + redacted);
-      if (v.redacted !== redacted) throw Error("备份类型不匹配，已停止下载");
-      localDownload(
-        JSON.stringify(v),
-        "application/json",
-        "frp-pilot-" + (redacted ? "template" : "private-backup") + ".json",
-      );
+      // Server builds backups directly: never re-upload plaintext backup content.
+      await exportText("frp-pilot-" + (redacted ? "template" : "private-backup") + ".json");
       setNotification({
         kind: "success",
         text: redacted
-          ? "已导出脱敏模板（不是完整备份）"
-          : "已导出完整私有备份，请妥善保管",
+          ? "已提交脱敏模板下载（不是完整备份）"
+          : "已提交完整私有备份下载，请妥善保管",
       });
     } catch (e) {
       setNotification({ kind: "error", text: String(e) });

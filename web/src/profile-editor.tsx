@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Plus, Trash2, Check } from "lucide-react";
-import { ApiError,type Input, type Version } from "./api";
+import { ApiError,exportText,type Input, type Version } from "./api";
 import {
   readConfig,
   writeConfig,
@@ -142,22 +142,18 @@ export function ProfileEditor({
             />
           </label>
           <Button
-            kind="ghost"
-            onClick={() => {
+            kind="ghost" disabled={busy}
+            onClick={async () => {
               if (
                 !window.confirm(
                   "配置可能包含 Token 等明文凭据。仅下载到您信任的设备，继续？",
                 )
               )
                 return;
-              const url = URL.createObjectURL(
-                new Blob([v.config_toml], { type: "text/plain" }),
-              );
-              const a = document.createElement("a");
-              a.href = url;
-              a.download = "frpc.toml";
-              a.click();
-              setTimeout(() => URL.revokeObjectURL(url), 1000);
+              setBusy(true);setErr("");
+              try { await exportText("frpc.toml",v.config_toml); }
+              catch (e) {setErr("导出失败："+String(e));}
+              finally{setBusy(false);}
             }}
           >
             导出 TOML

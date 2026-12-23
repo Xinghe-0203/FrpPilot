@@ -1,6 +1,6 @@
 import React, {useEffect,useState,useRef} from "react";
 import {CloudDownload,FileText,Eye,Edit3,RefreshCw} from "lucide-react";
-import {api,enc,ApiError,type Profile,type Runtime} from "./api";
+import {api,enc,ApiError,exportText,type Profile,type Runtime} from "./api";
 import {Button,Card,Field} from "./components";
 import {readConfig} from "./config";
 import {redactDiagnostic} from "./operations";
@@ -37,11 +37,17 @@ export function ConfigPage({profile,runtime,onSaved}:{
     else{await api("/profiles/"+enc(profile.id),"PATCH",input,undefined,saved.revision);setRaw(null);setRevision(x=>x+1);await onSaved();setOutcome("配置已保存")}}
     catch(e){setErr(e instanceof ApiError&&e.status===409?"配置已在别处修改。保留当前未保存内容；请先导出草稿，再重新加载和核对。":redactDiagnostic(String(e)));}finally{setBusy(false);}
   }
-  function download(value:string, name:string){const u=URL.createObjectURL(new Blob([value],{type:"text/plain"}));const a=document.createElement("a");a.href=u;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)}
+  async function download(value:string,name:string){
+    if(busy)return;
+    setBusy(true);setErr("");
+    try{await exportText(name,value);setOutcome("已提交配置文件下载，请检查保存结果。")}
+    catch(e){setErr("导出失败："+redactDiagnostic(String(e)))}
+    finally{setBusy(false)}
+  }
   return <Card title="frpc.toml" subtitle="默认仅显示服务端生成的脱敏副本。完整配置可能包含明文凭据；运行中保存需确认验证、停止和重启客户端。"
     action={<div className="actions">
       <Button disabled={busy} onClick={()=>{setRaw(null);setRevision(x=>x+1)}}><RefreshCw size={15}/>刷新脱敏预览</Button>
-      <Button disabled={!preview||busy} onClick={()=>download(preview,"frpc.redacted.toml")}><CloudDownload size={15}/>导出脱敏</Button>
+      <Button disabled={!preview||busy} onClick={()=>void download(preview,"frpc.redacted.toml")}><CloudDownload size={15}/>导出脱敏</Button>
       <Button kind="primary" disabled={raw!==null||busy} onClick={()=>void reveal()}><Eye size={15}/>查看 / 编辑完整 TOML</Button>
     </div>}>
     {outcome&&<div role="status" className={"banner "+(outcome.includes("失败")?"error":"success")}>{outcome}</div>}
@@ -54,7 +60,7 @@ export function ConfigPage({profile,runtime,onSaved}:{
       <div className="actions" style={{marginTop:12}}>
         <Button disabled={locked||busy} onClick={()=>file.current?.click()}><FileText size={15}/>导入 TOML</Button>
         <input ref={file} type="file" accept=".toml,text/plain" hidden onChange={async e=>{const f=e.target.files?.[0];e.target.value="";if(!f||locked)return;if(f.size>262144){setErr("文件超出 256 KiB 限制");return}if(window.confirm("导入文件将替换当前编辑内容，尚未保存。继续？"))setRaw(await f.text())}}/>
-        <Button onClick={()=>{if(window.confirm("完整配置含潜在明文凭据。确认导出到可信设备？"))download(raw,"frpc.toml")}}><CloudDownload size={15}/>导出完整配置</Button>
+        <Button disabled={busy} onClick={()=>{if(window.confirm("完整配置含潜在明文凭据。确认导出到可信设备？"))void download(raw,"frpc.toml")}}><CloudDownload size={15}/>导出完整配置</Button>
         <Button onClick={()=>setRaw(null)}>隐藏 / 放弃编辑</Button>
         <Button kind="primary" disabled={busy||locked} onClick={()=>void save()}><Edit3 size={15}/>保存配置</Button>
       </div>

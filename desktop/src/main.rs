@@ -3,7 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use rand::{distributions::Alphanumeric, Rng};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
@@ -419,54 +419,61 @@ fn download_destination(
     if &url.origin() != origin {
         return None;
     }
-    let installer = url
-        .path()
-        .strip_prefix("/api/v1/app-update/download/")
-        .is_some_and(|ticket| {
+    let valid_ticket = |prefix: &str| {
+        url.path().strip_prefix(prefix).is_some_and(|ticket| {
             url.scheme() == "http"
+                && url.username().is_empty()
+                && url.password().is_none()
                 && url.query().is_none()
                 && url.fragment().is_none()
                 && ticket.len() == 43
                 && ticket
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        });
-    let name = suggested.file_name()?.to_str()?;
-    // Platform download engines sometimes append (1) before the suffix. Strip
-    // that suffix only for allowlist comparison; never trust a directory path.
-    let (stem, ext) = name.rsplit_once('.')?;
-    let base_stem = stem
-        .rsplit_once(" (")
-        .filter(|(_, n)| {
-            n.strip_suffix(')')
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         })
-        .map(|(s, _)| s)
-        .unwrap_or(stem);
-    let canonical = format!("{base_stem}.{ext}");
-    let allowed = if installer {
-        matches!(
-            canonical.as_str(),
-            "FRP-Pilot-windows-x64.exe"
-                | "FRP-Pilot-windows-arm64.exe"
-                | "FRP-Pilot-linux-x64.deb"
-                | "FRP-Pilot-linux-arm64.deb"
-        )
-    } else if url.scheme() == "blob" {
-        matches!(
-            canonical.as_str(),
-            "frpc.toml"
-                | "frpc.redacted.toml"
-                | "frp-pilot-diagnostics.txt"
-                | "frp-pilot-template.json"
-                | "frp-pilot-private-backup.json"
-        )
-    } else {
-        false
     };
-    if !allowed {
+    let installer = valid_ticket("/api/v1/app-update/download/");
+    let export = valid_ticket("/api/v1/exports/download/");
+    let name = suggested.file_name()?.to_str()?;
+    // Wry/GTK appends "(1)" before the *first* extension; WebView2
+    // inserts before the last extension. Resolve only to an exact allowed name.
+    let names: &[&str] = if installer {
+        &[
+            "FRP-Pilot-windows-x64.exe",
+            "FRP-Pilot-windows-arm64.exe",
+            "FRP-Pilot-linux-x64.deb",
+            "FRP-Pilot-linux-arm64.deb",
+        ]
+    } else if export {
+        &[
+            "frpc.toml",
+            "frpc.redacted.toml",
+            "frp-pilot-diagnostics.txt",
+            "frp-pilot-template.json",
+            "frp-pilot-private-backup.json",
+        ]
+    } else {
         return None;
-    }
+    };
+    let canonical = names.iter().copied().find(|allowed| {
+        if name == *allowed {
+            return true;
+        }
+        [allowed.split_once('.'), allowed.rsplit_once('.')]
+            .into_iter()
+            .flatten()
+            .any(|(stem, ext)| {
+                name.strip_prefix(stem)
+                    .and_then(|s| s.strip_prefix(" ("))
+                    .and_then(|s| s.split_once(")."))
+                    .is_some_and(|(n, suffix)| {
+                        !n.is_empty()
+                            && n.len() <= 10
+                            && n.bytes().all(|b| b.is_ascii_digit())
+                            && suffix == ext
+                    })
+            })
+    })?;
     let dir = trusted_download_dir(root).ok()?;
     // Reserve an independent private transfer directory atomically, retaining
     // the canonical installer/export filename. No two downloads share a path.
@@ -478,7 +485,7 @@ fn download_destination(
             .collect();
         let transfer = dir.join(id);
         match create_private_download_child(&transfer) {
-            Ok(()) => return Some(transfer.join(&canonical)),
+            Ok(()) => return Some(transfer.join(canonical)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
             Err(_) => return None,
         }
@@ -747,7 +754,9 @@ fn main() {
                 let h = handle.clone();
                 let navigation_app = handle.clone();
                 let download_app = handle.clone();
-                let download_test_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+                // Track only actual native destination reservations. A Finished
+                // callback alone does not prove bytes reached our private directory.
+                let downloads: Arc<Mutex<HashMap<Url, PathBuf>>> = Arc::new(Mutex::new(HashMap::new()));
                 // Tauri dispatches native window creation internally; build on this
                 // worker rather than a synchronous UI event callback (WebView2 deadlock).
                 {
@@ -792,11 +801,15 @@ fn main() {
                                             url.scheme(), url.origin() == download_origin,
                                             destination.file_name().and_then(|n| n.to_str()).filter(|s| s.len() <= 80 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b" .-_()".contains(&c))));
                                     }
+                                    let mut active = downloads.lock().unwrap();
+                                    if active.len() >= 32 || active.contains_key(&url) {
+                                        return false;
+                                    }
                                     if let Some(path) = download_destination(&download_root, &url, &download_origin, destination) {
                                         if test {
                                             eprintln!("Native smoke download destination reserved");
-                                            *download_test_path.lock().unwrap() = Some(path.clone());
                                         }
+                                        active.insert(url, path.clone());
                                         *destination = path;
                                         true
                                     } else {
@@ -807,16 +820,17 @@ fn main() {
                                         false
                                     }
                                 }
-                                tauri::webview::DownloadEvent::Finished { success, .. } => {
-                                    let title = if success {"FRP Pilot - 已保存至本地数据目录/downloads"} else {"FRP Pilot - 下载未完成"};
+                                tauri::webview::DownloadEvent::Finished { url, success, .. } => {
+                                    let path = downloads.lock().unwrap().remove(&url);
+                                    let saved = path.as_ref().is_some_and(|p| {
+                                        std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+                                    });
+                                    let title = if success && saved {"FRP Pilot - 已保存至本地数据目录/downloads"} else {"FRP Pilot - 下载未完成"};
                                     let _ = webview.window().set_title(title);
                                     if test {
-                                        let path = download_test_path.lock().unwrap().take();
-                                        if test {
-                                            eprintln!("Native smoke download finished: success={success}, reserved={}, saved_file={}",
-                                                path.is_some(), path.as_ref().is_some_and(|p| p.is_file()));
-                                        }
-                                        let verified = success && path.as_ref().is_some_and(|p| {
+                                        eprintln!("Native smoke download finished: success={success}, reserved={}, saved_file={saved}, scheme={}, origin_match={}",
+                                            path.is_some(), url.scheme(), url.origin() == download_origin);
+                                        let verified = success && saved && path.as_ref().is_some_and(|p| {
                                             p.file_name().and_then(|n| n.to_str()) == Some("frp-pilot-diagnostics.txt")
                                                 && p.parent().and_then(|parent| parent.parent()) == Some(download_root.join("downloads").as_path())
                                                 && std::fs::read(p).ok().as_deref() == Some(b"FRP Pilot native save fixture")
@@ -846,10 +860,9 @@ fn main() {
                             {
                                 // Verify real embedded JS renders the authenticated dashboard,
                                 // and that the browser can call the live session/profile APIs.
-                                // Do not navigate the browser before starting the test download.
-                                // A rejected navigation and immediate Rust-side eval can invalidate
-                                // the blob context on WebKit; exercise the same in-page anchor path
-                                // used by the UI's actual exports.
+                                // Exercise the real session-bound HTTP attachment path shared
+                                // by every UI export, not a platform-dependent Blob URL.
+                                // WebKit Blob downloads may never invoke decide-destination.
                                 let script = r#"(() => {
                                   if (window.__pilotSmokeStarted) return;
                                   window.__pilotSmokeStarted = true;
@@ -867,14 +880,19 @@ fn main() {
                                     if (!session.ok || !profiles.ok) return fail();
                                     const data = await session.json();
                                     if (data.authenticated !== true || typeof data.csrf_token !== 'string') return fail();
-                                    // Let rendering and the page-load/navigation callbacks settle.
-                                    setTimeout(() => {
-                                      const u=URL.createObjectURL(new Blob(['FRP Pilot native save fixture'],{type:'text/plain'}));
-                                      const a=document.createElement('a');a.href=u;a.download='frp-pilot-diagnostics.txt';
-                                      document.body.append(a);a.click();a.remove();
-                                      // WebKit may not consume blob data immediately. Keep this tiny
-                                      // fixture alive until the verified native save test exits.
-                                    }, 500);
+                                    const prepared = await fetch('/api/v1/exports/prepare', {
+                                      method:'POST', credentials:'same-origin',
+                                      headers:{'Content-Type':'application/json','X-CSRF-Token':data.csrf_token},
+                                      body:JSON.stringify({name:'frp-pilot-diagnostics.txt',text:'FRP Pilot native save fixture'})
+                                    });
+                                    if (!prepared.ok) return fail();
+                                    const body = await prepared.json();
+                                    if (!/^[a-zA-Z0-9_-]{43}$/.test(body.ticket) || body.name !== 'frp-pilot-diagnostics.txt') return fail();
+                                    // Content-Disposition forces a real HTTP attachment and can
+                                    // invoke the native private-directory destination policy.
+                                    const a=document.createElement('a');
+                                    a.href='/api/v1/exports/download/' + body.ticket;
+                                    document.body.append(a);a.click();a.remove();
                                   })().catch(fail);
                                 })();"#;
                                 if w.eval(script).is_err() {
@@ -979,18 +997,40 @@ mod tests {
         assert_eq!(std::fs::read(&first).unwrap(), b"keep");
         let blob =
             Url::parse("blob:http://127.0.0.1:12345/77b25318-b17a-4c8b-a481-0b89122be58f").unwrap();
-        assert!(download_destination(
-            &root,
-            &blob,
-            &origin,
-            Path::new("frp-pilot-private-backup.json")
-        )
-        .is_some());
+        let export = base
+            .join(&format!("api/v1/exports/download/{}", "B".repeat(43)))
+            .unwrap();
+        for name in [
+            "frp-pilot-private-backup.json",
+            "frpc.redacted.toml",
+            "frpc.toml",
+            "frp-pilot-template.json",
+            "frp-pilot-diagnostics.txt",
+        ] {
+            assert!(download_destination(&root, &export, &origin, Path::new(name)).is_some());
+            assert!(download_destination(&root, &blob, &origin, Path::new(name)).is_none());
+        }
+        for duplicate in ["frpc (1).redacted.toml", "frpc.redacted (1).toml"] {
+            let path = download_destination(&root, &export, &origin, Path::new(duplicate)).unwrap();
+            assert_eq!(path.file_name().unwrap(), "frpc.redacted.toml");
+        }
         assert!(
-            download_destination(&root, &blob, &origin, Path::new("frpc.redacted.toml")).is_some()
+            download_destination(&root, &export, &origin, Path::new("frpc (x).redacted.toml"))
+                .is_none()
         );
         assert!(
-            download_destination(&root, &blob, &origin, Path::new("unapproved.toml")).is_none()
+            download_destination(&root, &export, &origin, Path::new("unapproved.toml")).is_none()
+        );
+        assert!(download_destination(&root, &export, &origin, suggested).is_none());
+        assert!(download_destination(&root, &ticket, &origin, Path::new("frpc.toml")).is_none());
+        let mut invalid_export = export.clone();
+        invalid_export.set_query(Some("extra=1"));
+        assert!(
+            download_destination(&root, &invalid_export, &origin, Path::new("frpc.toml")).is_none()
+        );
+        let wrong_export = base.join("api/v1/exports/download/short").unwrap();
+        assert!(
+            download_destination(&root, &wrong_export, &origin, Path::new("frpc.toml")).is_none()
         );
         assert!(
             download_destination(&root, &ticket, &origin, Path::new("unexpected.bat")).is_none()

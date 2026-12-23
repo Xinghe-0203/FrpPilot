@@ -2,6 +2,7 @@ mod app_updates;
 mod auth;
 mod backup;
 mod config;
+mod exports;
 mod metrics;
 mod store;
 mod supervisor;
@@ -68,6 +69,7 @@ struct App {
     root: PathBuf,
     update_mode: app_updates::UpdateMode,
     updates: app_updates::UpdateDownloads,
+    exports: exports::ExportDownloads,
     shutdown: watch::Sender<bool>,
     mutation: Arc<RwLock<()>>,
     profile_ops: Arc<Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>>,
@@ -1091,6 +1093,76 @@ async fn download_app_update(
         })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportPrepareRequest {
+    name: String,
+    text: Option<String>,
+}
+async fn prepare_export(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(req): Json<ExportPrepareRequest>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, true)?;
+    let name = exports::ExportName::parse(&req.name)?;
+    let binding = update_session_binding(&a, &h)?;
+    let _slot = a.exports.preparation_slot()?;
+    let bytes = if let Some(redacted) = name.backup() {
+        if req.text.is_some() {
+            return Err(ApiError(StatusCode::BAD_REQUEST,"Generate backup directly from the saved profiles; do not upload private backup text".into()));
+        }
+        let backup = backup::export(&a.store, redacted).await?;
+        serde_json::to_vec(&backup).map_err(|_| anyhow!("Unable to serialize backup export"))?
+    } else {
+        let text = req
+            .text
+            .ok_or_else(|| anyhow!("Text is required for this attachment"))?;
+        if text.len() > exports::MAX_TEXT {
+            return Err(ApiError(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Text export exceeds 512 KiB".into(),
+            ));
+        }
+        text.into_bytes()
+    };
+    ensure_running(&a)?;
+    response(a.exports.issue(name, bytes, &binding)?)
+}
+async fn download_export(
+    State(a): State<App>,
+    method: Method,
+    h: HeaderMap,
+    ApiPath(ticket): ApiPath<String>,
+) -> ApiResult<Response> {
+    guard(&a, &h, false)?;
+    if method != Method::GET {
+        return Err(ApiError(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Export downloads require GET".into(),
+        ));
+    }
+    let binding = update_session_binding(&a, &h)?;
+    let payload = a.exports.take(&ticket, &binding)?;
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{}\"", payload.name),
+        )
+        .header(header::CONTENT_LENGTH, payload.size.to_string())
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from_stream(
+            tokio_util::io::ReaderStream::new(payload),
+        ))
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Unable to stream export attachment".into(),
+            )
+        })
+}
+
 fn router(a: App) -> Router {
     let api = Router::new()
         .route("/health", get(health))
@@ -1127,6 +1199,11 @@ fn router(a: App) -> Router {
         .route("/app-update", get(app_update))
         .route("/app-update/prepare", post(prepare_app_update))
         .route("/app-update/download/{ticket}", get(download_app_update))
+        .route(
+            "/exports/prepare",
+            post(prepare_export).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
+        )
+        .route("/exports/download/{ticket}", get(download_export))
         .route("/telemetry/settings", get(telemetry_settings))
         .route("/telemetry/sources", post(add_telemetry_source))
         .route(
@@ -1351,6 +1428,7 @@ async fn main() -> Result<()> {
         telemetry: telemetry::TelemetryManager::new(root.join("telemetry.json"))?,
         versions: VersionManager::new(root.join("versions"))?,
         updates: app_updates::UpdateDownloads::new(root.join("updates"))?,
+        exports: exports::ExportDownloads::new(),
         root: root.clone(),
         update_mode: if args.desktop {
             app_updates::UpdateMode::Desktop
@@ -1649,6 +1727,7 @@ mod app_update_route_tests {
             telemetry: telemetry::TelemetryManager::new(root.join("telemetry.json")).unwrap(),
             versions: VersionManager::new(root.join("versions")).unwrap(),
             updates: app_updates::UpdateDownloads::new(root.join("updates")).unwrap(),
+            exports: exports::ExportDownloads::new(),
             root,
             update_mode: app_updates::UpdateMode::Desktop,
             shutdown: watch::channel(false).0,
@@ -1775,5 +1854,146 @@ mod app_update_route_tests {
             .await
             .unwrap();
         assert_eq!(invalidated.status(), StatusCode::BAD_REQUEST);
+        // Same-origin text export routes, including real server-side backup.
+        let prep = "/api/v1/exports/prepare";
+        let request_body = json!({"name":"frpc.toml","text":"# Non-secret native export fixture"});
+        let denied = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                prep,
+                None,
+                None,
+                Some(request_body.clone()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let denied = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                prep,
+                Some(&cookie_a),
+                None,
+                Some(request_body.clone()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let invalid = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                prep,
+                Some(&cookie_a),
+                Some(&csrf_a),
+                Some(json!({"name":"../danger.exe","text":"fixture"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let prepared = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                prep,
+                Some(&cookie_a),
+                Some(&csrf_a),
+                Some(request_body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(prepared.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(prepared.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(value["name"], "frpc.toml");
+        assert_eq!(value["expires_in_seconds"], 60);
+        let ticket = value["ticket"].as_str().unwrap();
+        assert_eq!(ticket.len(), 43);
+        let url = format!("/api/v1/exports/download/{ticket}");
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request(Method::GET, &url, None, None, None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request(Method::HEAD, &url, Some(&cookie_a), None, None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request(Method::GET, &url, Some(&cookie_b), None, None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let response = router
+            .clone()
+            .oneshot(request(Method::GET, &url, Some(&cookie_a), None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"frpc.toml\""
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            to_bytes(response.into_body(), 4096).await.unwrap().as_ref(),
+            b"# Non-secret native export fixture"
+        );
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request(Method::GET, &url, Some(&cookie_a), None, None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let backup = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                prep,
+                Some(&cookie_a),
+                Some(&csrf_a),
+                Some(json!({"name":"frp-pilot-template.json"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(backup.status(), StatusCode::OK);
+        let ticket: Value =
+            serde_json::from_slice(&to_bytes(backup.into_body(), 4096).await.unwrap()).unwrap();
+        let url = format!(
+            "/api/v1/exports/download/{}",
+            ticket["ticket"].as_str().unwrap()
+        );
+        let backup = router
+            .clone()
+            .oneshot(request(Method::GET, &url, Some(&cookie_a), None, None))
+            .await
+            .unwrap();
+        assert_eq!(backup.status(), StatusCode::OK);
+        let payload: Value =
+            serde_json::from_slice(&to_bytes(backup.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(payload["redacted"], true);
+        assert_eq!(payload["profiles"].as_array().unwrap().len(), 0);
     }
 }
