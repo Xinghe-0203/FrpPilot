@@ -1,0 +1,1 @@
+try{$s=New-Object -ComObject Schedule.Service;$s.Connect();$n='FRP-Pilot-Boot-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;try{$null=$s.GetFolder('\').GetTask($n);exit 2}catch{$e=$_.Exception;while($e){if($e.HResult -in @(-2147024894,-2147216625)){exit 0};$e=$e.InnerException};exit 3}}catch{exit 3}

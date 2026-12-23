@@ -24,13 +24,19 @@ use tauri_plugin_autostart::ManagerExt;
 use url::Url;
 mod native_download;
 #[cfg(windows)]
+mod windows_background;
+#[cfg(windows)]
+mod windows_boot_task;
+#[cfg(windows)]
 mod windows_privacy;
 #[cfg(windows)]
 mod windows_startup;
 
 struct Backend {
-    child: Child,
+    child: Option<Child>,
     stdin: Option<ChildStdin>,
+    #[cfg(windows)]
+    background: Option<windows_background::Endpoint>,
 }
 // Keep the outer bound comfortably above the daemon's bounded HTTP drain and
 // parallel child cleanup. A second quit request never shortens this interval.
@@ -41,14 +47,19 @@ struct ShutdownState {
     starting: AtomicBool,
     daemon_failed: AtomicBool,
     recovering: AtomicBool,
+    boot_transition: AtomicBool,
 }
 
 impl Backend {
     fn shutdown(&mut self) -> bool {
         drop(self.stdin.take());
+        // A detached Scheduler-owned manager is never killed on GUI exit.
+        let Some(child) = self.child.as_mut() else {
+            return true;
+        };
         let until = Instant::now() + SHUTDOWN_GRACE;
         loop {
-            match self.child.try_wait() {
+            match child.try_wait() {
                 Ok(Some(status)) => return status.success(),
                 Ok(None) | Err(_) if Instant::now() < until => {
                     thread::sleep(Duration::from_millis(50))
@@ -56,12 +67,10 @@ impl Backend {
                 _ => break,
             }
         }
-        // Last resort: daemon exceeded its shutdown contract. Report failure,
-        // and bound even the post-kill wait (kernel I/O can delay reaping).
-        let _ = self.child.kill();
+        let _ = child.kill();
         let until = Instant::now() + FORCE_REAP_GRACE;
         while Instant::now() < until {
-            match self.child.try_wait() {
+            match child.try_wait() {
                 Ok(None) => thread::sleep(Duration::from_millis(50)),
                 _ => break,
             }
@@ -81,6 +90,16 @@ impl Drop for Backend {
 // Keep the native message loop responsive while the daemon drains and stops
 // child connections. The process owns this state, never the external WebView.
 fn request_shutdown<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if app
+        .state::<ShutdownState>()
+        .boot_transition
+        .load(Ordering::Acquire)
+    {
+        if let Some(w) = app.get_webview_window("preferences") {
+            let _ = w.eval("document.getElementById('boot-result').textContent='正在完成计划任务操作，请稍后退出。'");
+        }
+        return;
+    }
     request_shutdown_with_code(app, 0);
 }
 fn request_shutdown_with_code<R: tauri::Runtime>(app: &tauri::AppHandle<R>, code: i32) {
@@ -93,7 +112,17 @@ fn request_shutdown_with_code<R: tauri::Runtime>(app: &tauri::AppHandle<R>, code
         return;
     }
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.set_title("FRP Pilot - 正在安全停止连接…");
+        let attached = app
+            .state::<Mutex<Option<Backend>>>()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|b| b.child.is_none());
+        let _ = w.set_title(if attached {
+            "FRP Pilot - 关闭界面，保留后台连接…"
+        } else {
+            "FRP Pilot - 正在安全停止连接…"
+        });
     }
     let app = app.clone();
     thread::spawn(move || {
@@ -132,13 +161,27 @@ fn owned_daemon_running<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
         return false;
     }
     let state = app.state::<Mutex<Option<Backend>>>();
-    let Ok(mut backend) = state.lock() else {
+    let Ok(mut guard) = state.lock() else {
         return false;
     };
-    backend
-        .as_mut()
-        .is_some_and(|b| matches!(b.child.try_wait(), Ok(None)))
-        && app.state::<ShutdownState>().phase.load(Ordering::Acquire) == 0
+    let Some(backend) = guard.as_mut() else {
+        return false;
+    };
+    if let Some(child) = backend.child.as_mut() {
+        return matches!(child.try_wait(), Ok(None))
+            && lifecycle.phase.load(Ordering::Acquire) == 0;
+    }
+    #[cfg(windows)]
+    {
+        let endpoint = backend.background.clone();
+        drop(guard);
+        // Do not leak the browser session to a new listener: verify proof for
+        // the exact attached origin and key before considering it owned.
+        return endpoint.is_some_and(|endpoint| endpoint.probe())
+            && lifecycle.phase.load(Ordering::Acquire) == 0;
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 fn ready_url(line: &str) -> Option<Url> {
@@ -238,6 +281,27 @@ fn refresh_startup_tray<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 fn set_autostart<R: tauri::Runtime>(app: &tauri::AppHandle<R>, desired: bool) -> bool {
     #[cfg(windows)]
     {
+        if desired {
+            let state = app
+                .path()
+                .app_local_data_dir()
+                .ok()
+                .and_then(|root| executable().ok().map(|exe| (root.join("service"), exe)))
+                .and_then(|(root, exe)| {
+                    windows_boot_task::call(
+                        windows_boot_task::Operation::Status,
+                        &exe,
+                        &root,
+                        "",
+                        false,
+                    )
+                    .ok()
+                });
+            if !state.is_some_and(|s| !s.enabled && !s.active()) {
+                refresh_startup_tray(app);
+                return false;
+            }
+        }
         let result = windows_startup::set(&app.package_info().name, desired).is_ok();
         refresh_startup_tray(app);
         return result;
@@ -278,7 +342,7 @@ fn show_dashboard_or_startup<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         .state::<ShutdownState>()
         .daemon_failed
         .load(Ordering::Acquire);
-    for label in ["recovery", "main", "startup"] {
+    for label in ["recovery", "main", "startup", "preferences"] {
         // A dead manager's localhost origin is permanently stale. Never show
         // its original WebView again, even during recovery-window creation.
         if label == "main" && failed {
@@ -296,18 +360,34 @@ fn monitor_daemon<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     test: bool,
     recovery_test: Option<(PathBuf, u16)>,
+    attached_background: bool,
 ) {
     std::thread::spawn(move || {
         loop {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(if attached_background {
+                1000
+            } else {
+                500
+            }));
             let lifecycle = app.state::<ShutdownState>();
             if lifecycle.phase.load(Ordering::Acquire) != 0 {
                 return;
+            }
+            if lifecycle.boot_transition.load(Ordering::Acquire) {
+                continue;
             }
             if owned_daemon_running(&app) {
                 continue;
             }
             if lifecycle.phase.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            if lifecycle.boot_transition.load(Ordering::Acquire) {
+                continue;
+            }
+            if lifecycle.daemon_failed.load(Ordering::Acquire)
+                && app.get_webview_window("main").is_none()
+            {
                 return;
             }
             if test {
@@ -389,7 +469,7 @@ fn monitor_daemon<R: tauri::Runtime>(
                             // isolated backend/data once the child is reaped.
                             let state = app.state::<Mutex<Option<Backend>>>();
                             let mut backend = state.lock().unwrap();
-                            let exited = backend.as_mut().is_some_and(|b| matches!(b.child.try_wait(), Ok(Some(_))));
+                            let exited = backend.as_mut().is_some_and(|b| b.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))));
                             if exited {
                                 let mut child = backend.take().unwrap();
                                 drop(child.stdin.take());
@@ -469,6 +549,337 @@ fn update_startup_window<R: tauri::Runtime>(
     ));
 }
 
+#[cfg(windows)]
+fn render_boot_status<R: tauri::Runtime>(app: &tauri::AppHandle<R>, result: Option<&str>) {
+    use windows_boot_task::{call, Operation};
+    let state = (|| {
+        let dir = app
+            .path()
+            .app_local_data_dir()
+            .map_err(|_| "无法读取本地数据目录")?
+            .join("service");
+        let exe = executable().map_err(|_| "无法定位程序")?;
+        call(Operation::Status, &exe, &dir, "", false)
+    })();
+    let Some(w) = app.get_webview_window("preferences") else {
+        return;
+    };
+    let (status, registration, runtime, last, can_enable, can_start, can_stop, can_disable) =
+        match state {
+            Ok(s) if s.missing() => (
+                "未登记".to_owned(),
+                "无".to_owned(),
+                "未运行".to_owned(),
+                "无".to_owned(),
+                true,
+                false,
+                false,
+                false,
+            ),
+            Ok(s) => {
+                let running = s.active();
+                let runtime = if running {
+                    "计划任务活动（不代表 FRP 登录）"
+                } else {
+                    "任务未运行"
+                };
+                (
+                    if s.enabled {
+                        "已登记开机任务"
+                    } else {
+                        "任务已禁用"
+                    }
+                    .to_owned(),
+                    "当前用户所有".to_owned(),
+                    runtime.to_owned(),
+                    format!("0x{:08X}", s.result as u32),
+                    !s.enabled,
+                    !running && s.enabled,
+                    running,
+                    true,
+                )
+            }
+            Err(_) => (
+                "任务状态未知或登记冲突".to_owned(),
+                "未核实".to_owned(),
+                "未核实".to_owned(),
+                "未核实".to_owned(),
+                false,
+                false,
+                false,
+                false,
+            ),
+        };
+    let value = serde_json::json!({"status":status,"registration":registration,"runtime":runtime,"last":last,
+        "result":result.unwrap_or(""),"enable":can_enable,"start":can_start,"stop":can_stop,"disable":can_disable});
+    let script = format!(
+        r#"(() => {{const v={value};
+        document.getElementById('boot-panel').hidden=false;
+        document.getElementById('boot-facts').hidden=false;
+        for (const [id,text] of Object.entries({{'boot-state':v.status,'boot-registration':v.registration,
+            'boot-runtime':v.runtime,'boot-last-result':v.last,'boot-result':v.result}})) document.getElementById(id).textContent=text;
+        for (const id of ['enable','start','stop','disable']) document.getElementById('boot-'+id).hidden=!v[id];
+    }})();"#
+    );
+    let _ = w.eval(&script);
+}
+
+fn refresh_boot_ui<R: tauri::Runtime>(w: &tauri::WebviewWindow<R>) {
+    #[cfg(windows)]
+    {
+        let app = w.app_handle().clone();
+        std::thread::spawn(move || render_boot_status(&app, None));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = w.eval("document.getElementById('boot-unavailable').hidden=false");
+    }
+}
+
+#[cfg(windows)]
+fn discard_dashboard<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(), &'static str> {
+    // Mark old origin permanently stale BEFORE any manager stop, never hide it.
+    app.state::<ShutdownState>()
+        .daemon_failed
+        .store(true, Ordering::Release);
+    if let Some(w) = app.get_webview_window("main") {
+        w.destroy().map_err(|_| "无法安全关闭旧界面")?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.get_webview_window("main").is_some() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    if app.get_webview_window("main").is_some() {
+        return Err("旧界面尚未安全关闭");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn boot_operation<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    action: &'static str,
+) -> Result<bool, &'static str> {
+    use windows_boot_task::{call, Operation};
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "无法读取本地数据目录")?
+        .join("service");
+    let exe = executable().map_err(|_| "无法定位程序")?;
+    let status = || call(Operation::Status, &exe, &root, "", false);
+    let prior = status()?;
+    if action == "refresh" {
+        return Ok(false);
+    }
+    if action == "enable" || action == "start" {
+        if action == "start" && (prior.missing() || !prior.enabled) {
+            return Err("请先启用开机任务");
+        }
+        if prior.active() {
+            let endpoint = wait_background_endpoint(&root, 8)?;
+            let has_manual = app
+                .state::<Mutex<Option<Backend>>>()
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|b| b.child.is_some());
+            if has_manual {
+                return Err("发现冲突管理器；请先核对当前连接");
+            }
+            if !prior.enabled {
+                call(Operation::Enable, &exe, &root, "", true)?;
+            }
+            if startup_enabled(app)? && !set_autostart(app, false) {
+                if !prior.enabled {
+                    let _ = call(Operation::Disable, &exe, &root, "", true);
+                }
+                return Err("无法关闭登录自启");
+            }
+            if app.get_webview_window("main").is_none() {
+                *app.state::<Mutex<Option<Backend>>>().lock().unwrap() =
+                    Some(background_backend(endpoint));
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let old_login = startup_enabled(app)?;
+        if old_login && !set_autostart(app, false) {
+            return Err("无法关闭原登录自启登记");
+        }
+        let register = if prior.missing() {
+            Some(Operation::Register)
+        } else if !prior.enabled {
+            Some(Operation::Enable)
+        } else {
+            None
+        };
+        if let Some(op) = register {
+            if call(op, &exe, &root, "", true).is_err() {
+                if old_login {
+                    let unchanged = status().is_ok_and(|s| {
+                        s.missing() == prior.missing() && s.enabled == prior.enabled && !s.active()
+                    });
+                    if !unchanged || windows_startup::set(&app.package_info().name, true).is_err() {
+                        return Err("计划任务登记未确认且原登录自启恢复未确认，请手动核对");
+                    }
+                    refresh_startup_tray(app);
+                }
+                return Err("计划任务登记未确认成功，请检查当前状态");
+            }
+        }
+        let attempted = (|| {
+            // Transfer ownership only after successful registration. Stop the
+            // interactive manager through its private stdin, not taskkill.
+            discard_dashboard(app)?;
+            let backend = app.state::<Mutex<Option<Backend>>>().lock().unwrap().take();
+            if let Some(mut backend) = backend {
+                if !backend.shutdown() {
+                    return Err("原管理服务未能安全停止");
+                }
+            }
+            call(Operation::Start, &exe, &root, "", false)?;
+            let endpoint = wait_background_endpoint(&root, 35)?;
+            *app.state::<Mutex<Option<Backend>>>().lock().unwrap() =
+                Some(background_backend(endpoint));
+            Ok(true)
+        })();
+        if attempted.is_ok() {
+            return attempted;
+        }
+        // Fail closed: disable restart before attempting authenticated stop.
+        // Never force-kill a Scheduler task or delete an active registration.
+        let rollback = (|| {
+            let current = status()?;
+            if !current.missing() {
+                call(Operation::Disable, &exe, &root, "", true)?;
+                if current.active() {
+                    let endpoint = wait_background_endpoint(&root, 8)?;
+                    endpoint.stop()?;
+                    wait_task_stopped(&exe, &root)?;
+                }
+                if prior.missing() {
+                    call(Operation::Remove, &exe, &root, "", true)?;
+                } else if prior.enabled {
+                    call(Operation::Enable, &exe, &root, "", true)?;
+                }
+            }
+            if old_login {
+                windows_startup::set(&app.package_info().name, true)?;
+                refresh_startup_tray(app);
+            }
+            Ok::<(), &'static str>(())
+        })();
+        if rollback.is_err() {
+            return Err("后台启动失败且回滚未确认，请核对系统计划任务；不会重复启动");
+        }
+        return Err("后台启动失败，已尝试恢复原有登记；请重新打开程序");
+    }
+    if action == "stop" || action == "disable" {
+        if prior.missing() {
+            return Ok(false);
+        }
+        // Temporarily disable boot/restart policy before graceful stop.
+        if prior.enabled {
+            call(Operation::Disable, &exe, &root, "", true)?;
+        }
+        let attempted = (|| {
+            let disabled = status()?;
+            if disabled.enabled {
+                return Err("未确认后台任务已禁用");
+            }
+            let was_active = disabled.active();
+            if was_active {
+                let endpoint = wait_background_endpoint(&root, 8)?;
+                let has_manual = app
+                    .state::<Mutex<Option<Backend>>>()
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|b| b.child.is_some());
+                if has_manual {
+                    return Err("发现冲突管理器；不会停止其他进程");
+                }
+                discard_dashboard(app)?;
+                let backend = app.state::<Mutex<Option<Backend>>>().lock().unwrap().take();
+                drop(backend); // Attached only; never kill Scheduler process.
+                endpoint.stop()?;
+                wait_task_stopped(&exe, &root)?;
+            } else if !matches!(std::fs::symlink_metadata(root.join("desktop-endpoint.json")), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+            {
+                return Err("后台身份文件仍存在，请核对任务状态");
+            }
+            if action == "disable" {
+                call(Operation::Remove, &exe, &root, "", true)?;
+            } else if prior.enabled {
+                call(Operation::Enable, &exe, &root, "", true)?;
+            }
+            // Disable returns to manual ownership on next GUI launch.
+            // Stop preserves the boot registration without restarting now.
+            Ok(action == "disable" && was_active)
+        })();
+        if attempted.is_err() && prior.enabled {
+            if call(Operation::Enable, &exe, &root, "", true).is_err() {
+                return Err("后台停止失败且原登记恢复未确认，请手动核对");
+            }
+        }
+        return attempted;
+    }
+    Err("无效的后台任务操作")
+}
+
+#[cfg(windows)]
+fn wait_task_stopped(exe: &Path, root: &Path) -> Result<(), &'static str> {
+    use windows_boot_task::{call, Operation};
+    let deadline = Instant::now() + Duration::from_secs(95);
+    while Instant::now() < deadline {
+        let state = call(Operation::Status, exe, root, "", false)?;
+        if !state.active()
+            && matches!(std::fs::symlink_metadata(root.join("desktop-endpoint.json")), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    Err("后台服务未在安全时限内停止，保留任务记录")
+}
+
+#[cfg(windows)]
+fn handle_boot_action<R: tauri::Runtime>(app: &tauri::AppHandle<R>, action: &'static str) {
+    let lifecycle = app.state::<ShutdownState>();
+    if lifecycle.phase.load(Ordering::Acquire) != 0
+        || lifecycle
+            .boot_transition
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return;
+    }
+    let app = app.clone();
+    if let Some(w) = app.get_webview_window("preferences") {
+        let _ = w.eval("document.getElementById('boot-result').textContent='正在核实并操作系统计划任务，请稍候…'");
+    }
+    thread::spawn(move || {
+        let result = boot_operation(&app, action);
+        let restart = result.as_ref().is_ok_and(|v| *v);
+        render_boot_status(
+            &app,
+            Some(match result {
+                Ok(_) if restart => "任务状态已验证。管理界面将重新打开。",
+                Ok(_) => "任务状态已验证。",
+                Err(error) => error,
+            }),
+        );
+        app.state::<ShutdownState>()
+            .boot_transition
+            .store(false, Ordering::Release);
+        if restart {
+            thread::sleep(Duration::from_millis(500));
+            app.restart();
+        }
+    });
+}
+
 fn open_startup_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     open_startup_window_internal(app, false);
 }
@@ -478,6 +889,7 @@ fn open_startup_window_internal<R: tauri::Runtime>(app: &tauri::AppHandle<R>, te
     thread::spawn(move || {
         if let Some(existing) = app.get_webview_window("preferences") {
             update_startup_window(&existing, None);
+            refresh_boot_ui(&existing);
             let _ = existing.show();
             let _ = existing.set_focus();
             return;
@@ -489,7 +901,7 @@ fn open_startup_window_internal<R: tauri::Runtime>(app: &tauri::AppHandle<R>, te
             WebviewUrl::App("preferences.html".into()),
         )
         .title("FRP Pilot · 系统启动设置")
-        .inner_size(580.0, 430.0)
+        .inner_size(580.0, 650.0)
         .resizable(false)
         .on_navigation(move |url| {
             // Local bundled app protocol only; dashboard has no capability
@@ -502,6 +914,21 @@ fn open_startup_window_internal<R: tauri::Runtime>(app: &tauri::AppHandle<R>, te
             );
             if !local || url.query().is_some() || url.fragment().is_some() {
                 return false;
+            }
+            #[cfg(windows)]
+            {
+                let action = match url.path() {
+                    "/preferences-boot-enable" => Some("enable"),
+                    "/preferences-boot-start" => Some("start"),
+                    "/preferences-boot-stop" => Some("stop"),
+                    "/preferences-boot-disable" => Some("disable"),
+                    "/preferences-boot-refresh" => Some("refresh"),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    if !test { handle_boot_action(&navigation_app, action); }
+                    return false;
+                }
             }
             let desired = match url.path() {
                 "/preferences-enable" => Some(true),
@@ -518,10 +945,16 @@ fn open_startup_window_internal<R: tauri::Runtime>(app: &tauri::AppHandle<R>, te
                 _ => return false,
             };
             if let Some(desired) = desired {
-                let result = set_autostart(&navigation_app, desired);
-                if let Some(window) = navigation_app.get_webview_window("preferences") {
-                    update_startup_window(&window, Some(result));
-                }
+                let app = navigation_app.clone();
+                thread::spawn(move || {
+                    let lifecycle = app.state::<ShutdownState>();
+                    if lifecycle.boot_transition.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() { return; }
+                    let result = set_autostart(&app, desired);
+                    lifecycle.boot_transition.store(false, Ordering::Release);
+                    if let Some(window) = app.get_webview_window("preferences") {
+                        update_startup_window(&window, Some(result));
+                    }
+                });
             }
             false
         })
@@ -529,6 +962,7 @@ fn open_startup_window_internal<R: tauri::Runtime>(app: &tauri::AppHandle<R>, te
         .on_page_load(move |w, event| {
             if event.event() == tauri::webview::PageLoadEvent::Finished {
                 update_startup_window(&w, None);
+                refresh_boot_ui(&w);
                 if test {
                     let script = r#"setTimeout(() => {
                         const s = document.getElementById('startup-state');
@@ -686,7 +1120,12 @@ fn launch(data_dir: &Path, smoke_test: bool) -> Result<(Backend, Url), Box<dyn s
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().ok_or("missing service stdout")?;
     let stderr = child.stderr.take().ok_or("missing service stderr")?;
-    let backend = Backend { child, stdin };
+    let backend = Backend {
+        child: Some(child),
+        stdin,
+        #[cfg(windows)]
+        background: None,
+    };
     let diagnostics = Arc::new(Mutex::new(VecDeque::<String>::new()));
     let stderr_buffer = diagnostics.clone();
     let redact = token.clone();
@@ -738,11 +1177,93 @@ fn launch(data_dir: &Path, smoke_test: bool) -> Result<(Backend, Url), Box<dyn s
     Ok((backend, url))
 }
 
+#[cfg(windows)]
+fn background_backend(endpoint: windows_background::Endpoint) -> Backend {
+    Backend {
+        child: None,
+        stdin: None,
+        background: Some(endpoint),
+    }
+}
+
+#[cfg(windows)]
+fn wait_background_endpoint(
+    root: &Path,
+    seconds: u64,
+) -> Result<windows_background::Endpoint, &'static str> {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < deadline {
+        if let Ok(endpoint) = windows_background::read_endpoint(root) {
+            if endpoint.probe() {
+                return Ok(endpoint);
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Err("后台任务服务未通过身份与就绪验证")
+}
+#[cfg(windows)]
+fn wait_background(
+    root: &Path,
+    seconds: u64,
+) -> Result<(windows_background::Endpoint, Url), &'static str> {
+    let endpoint = wait_background_endpoint(root, seconds)?;
+    let url = endpoint.attach()?;
+    Ok((endpoint, url))
+}
+
+#[cfg(windows)]
+fn launch_or_attach(
+    root: &Path,
+    test: bool,
+    recovery_test: bool,
+    boot_test_id: &str,
+) -> Result<(Backend, Url), Box<dyn std::error::Error>> {
+    use windows_boot_task::{call, Operation};
+    if test || recovery_test {
+        return launch(root, true);
+    }
+    let exe = executable()?;
+    let status =
+        call(Operation::Status, &exe, root, boot_test_id, false).map_err(std::io::Error::other)?;
+    if status.active() || (!status.missing() && status.enabled) || !boot_test_id.is_empty() {
+        if status.missing() || !status.enabled && !status.active() {
+            return Err(std::io::Error::other("已登记后台任务未启用或不存在").into());
+        }
+        if !status.active() {
+            call(Operation::Start, &exe, root, boot_test_id, false)
+                .map_err(std::io::Error::other)?;
+        }
+        let (endpoint, url) = wait_background(root, 35).map_err(std::io::Error::other)?;
+        return Ok((background_backend(endpoint), url));
+    }
+    launch(root, false)
+}
+
 fn main() {
+    #[cfg(windows)]
+    let boot_test_id = std::env::args()
+        .skip_while(|v| v != "--boot-attach-test")
+        .nth(1)
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    let boot_test_id = String::new();
+    let boot_attach_test = !boot_test_id.is_empty();
+    if boot_attach_test
+        && (boot_test_id.len() != 32
+            || !boot_test_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    {
+        std::process::exit(12);
+    }
     let test = std::env::args().any(|v| v == "--smoke-test");
     let recovery_test = !test && std::env::args().any(|v| v == "--recovery-test");
     let quit_only = std::env::args().any(|v| v == "--quit");
-    let tray_only = !test && !recovery_test && std::env::args().any(|v| v == "--tray-only");
+    let tray_only = !test
+        && !recovery_test
+        && !boot_attach_test
+        && std::env::args().any(|v| v == "--tray-only");
     let startup_test = std::env::args().any(|v| v == "--autostart-test");
     let startup_disable = std::env::args().any(|v| v == "--autostart-disable");
     let backend: Mutex<Option<Backend>> = Mutex::new(None);
@@ -758,6 +1279,7 @@ fn main() {
             starting: AtomicBool::new(false),
             daemon_failed: AtomicBool::new(false),
             recovering: AtomicBool::new(false),
+            boot_transition: AtomicBool::new(false),
         })
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if args.iter().any(|v| v == "--quit") {
@@ -766,6 +1288,7 @@ fn main() {
             }
             if args.iter().any(|v| v == "--tray-only") { return; }
             if args.iter().any(|v| v == "--autostart-disable") {
+                if app.state::<ShutdownState>().boot_transition.load(Ordering::Acquire) { return; }
                 let result = set_autostart(app, false);
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.set_title(if result { "FRP Pilot" } else { "FRP Pilot - 自动启动设置失败" });
@@ -794,9 +1317,13 @@ fn main() {
             }
             // Tauri/WebView may create its own app-local root with inherited
             // ACLs. The daemon owns a dedicated child created with private ACLs.
-            let dir = app.path().app_local_data_dir()?.join(if recovery_test {
-                format!("recovery-test-{}", rand::random::<u128>())
-            } else { "service".into() });
+            let dir = if boot_attach_test {
+                app.path().app_local_data_dir()?.join(format!("boot-test-{boot_test_id}")).join("service")
+            } else {
+                app.path().app_local_data_dir()?.join(if recovery_test {
+                    format!("recovery-test-{}", rand::random::<u128>())
+                } else { "service".into() })
+            };
             if recovery_test && !matches!(std::fs::symlink_metadata(&dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
                 return Err(std::io::Error::other("Recovery test requires new private state").into());
             }
@@ -825,16 +1352,18 @@ fn main() {
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show" => show_dashboard_or_startup(app),
                     "autostart" => {
-                        // Resolve the actual OS state, rather than assuming the checkbox is authoritative.
-                        let result = startup_enabled(app).ok().is_some_and(|current| set_autostart(app, !current));
-                        let _ = login.set_checked(startup_enabled(app).unwrap_or(false));
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.set_title(if result {
-                                "FRP Pilot"
-                            } else {
-                                "FRP Pilot - 自动启动设置失败"
-                            });
-                        }
+                        let app = app.clone();
+                        let login = login.clone();
+                        thread::spawn(move || {
+                            let lifecycle = app.state::<ShutdownState>();
+                            if lifecycle.boot_transition.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() { return; }
+                            let result = startup_enabled(&app).ok().is_some_and(|current| set_autostart(&app, !current));
+                            lifecycle.boot_transition.store(false, Ordering::Release);
+                            let _ = login.set_checked(startup_enabled(&app).unwrap_or(false));
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.set_title(if result {"FRP Pilot"} else {"FRP Pilot - 自动启动设置失败"});
+                            }
+                        });
                     }
                     "startup-preferences" => open_startup_window(app),
                     "quit" => request_shutdown(app),
@@ -852,8 +1381,13 @@ fn main() {
             app.state::<ShutdownState>()
                 .starting
                 .store(true, Ordering::Release);
+            let boot_id = boot_test_id.clone();
             thread::spawn(move || {
-                let (backend, url) = match launch(&dir, test || recovery_test) {
+                #[cfg(windows)]
+                let launched = launch_or_attach(&dir, test, recovery_test, &boot_id);
+                #[cfg(not(windows))]
+                let launched = launch(&dir, test || recovery_test);
+                let (backend, url) = match launched {
                     Ok(value) => value,
                     Err(error) => {
                         handle
@@ -864,13 +1398,22 @@ fn main() {
                         let message: String = error.to_string().chars().take(180).collect();
                         let _ = startup.set_title(&format!("FRP Pilot - 启动失败：{message}"));
                         let _ = startup.show();
-                        if test || recovery_test {
+                        if test || recovery_test || boot_attach_test {
                             eprintln!("Installed desktop launch failure: {message}");
                             handle.exit(2);
                         }
                         return;
                     }
                 };
+                let attached_background = backend.child.is_none();
+                if boot_attach_test && !attached_background {
+                    handle.state::<ShutdownState>().starting.store(false, Ordering::Release);
+                    handle.exit(12);
+                    return;
+                }
+                if attached_background {
+                    let _ = quit.set_text("退出界面（保留后台连接）");
+                }
                 {
                     let state = handle.state::<Mutex<Option<Backend>>>();
                     let mut guard = state.lock().unwrap();
@@ -981,20 +1524,24 @@ fn main() {
                                 open_data_dir(&navigation_app);
                                 return false;
                             }
+                            if boot_attach_test && next.path() == "/__desktop_boot_attach_ok" && next.query().is_none() && next.fragment().is_none() {
+                                request_shutdown(&navigation_app);
+                                return false;
+                            }
                             if recovery_test && next.path() == "/__desktop_recovery_test" && next.query().is_none() && next.fragment().is_none() {
                                 let app = navigation_app.clone();
                                 thread::spawn(move || {
                                     // Test-only manager launched into fresh random private state.
                                     let state = app.state::<Mutex<Option<Backend>>>();
                                     let mut backend = state.lock().unwrap();
-                                    if !backend.as_mut().is_some_and(|b| b.child.kill().is_ok()) {
+                                    if !backend.as_mut().is_some_and(|b| b.child.as_mut().is_some_and(|c| c.kill().is_ok())) {
                                         drop(backend);
                                         request_shutdown_with_code(&app, 9);
                                     }
                                 });
                                 return false;
                             }
-                            if test || recovery_test {
+                            if test || recovery_test || boot_attach_test {
                                 let code = match next.path() {
                                     "/__desktop_smoke_fail" => Some(6),
                                     _ => None,
@@ -1021,7 +1568,7 @@ fn main() {
                             }
                         })
                         .on_page_load(move |w, event| {
-                            if (test || recovery_test)
+                            if (test || recovery_test || boot_attach_test)
                                 && event.event() == tauri::webview::PageLoadEvent::Finished
                                 && event.url().origin() == expected_origin
                                 && event.url().path() == "/"
@@ -1048,6 +1595,11 @@ fn main() {
                                     if (!session.ok || !profiles.ok) return fail();
                                     const data = await session.json();
                                     if (data.authenticated !== true || typeof data.csrf_token !== 'string') return fail();
+                                    if (__BOOT_ATTACH_TEST__) {
+                                      if (!Array.isArray(await profiles.json())) return fail();
+                                      location.replace('/__desktop_boot_attach_ok');
+                                      return;
+                                    }
                                     if (__RECOVERY_TEST__) {
                                       location.replace('/__desktop_recovery_test');
                                       return;
@@ -1067,7 +1619,8 @@ fn main() {
                                     document.body.append(a);a.click();a.remove();
                                   })().catch(fail);
                                 })();"#;
-                                let script = script.replace("__RECOVERY_TEST__", if recovery_test { "true" } else { "false" });
+                                let script = script.replace("__RECOVERY_TEST__", if recovery_test { "true" } else { "false" })
+                                    .replace("__BOOT_ATTACH_TEST__", if boot_attach_test { "true" } else { "false" });
                                 if w.eval(&script).is_err() {
                                     request_shutdown_with_code(w.app_handle(), 6);
                                 }
@@ -1084,7 +1637,7 @@ fn main() {
                                 }
                             });
                             let _ = startup.close();
-                            monitor_daemon(h.clone(), test, recovery_fixture);
+                            monitor_daemon(h.clone(), test || boot_attach_test, recovery_fixture, attached_background);
                         }
                         Err(_) => {
                             let state = h.state::<Mutex<Option<Backend>>>();
@@ -1092,7 +1645,7 @@ fn main() {
                             drop(backend);
                             let _ = startup.set_title("FRP Pilot - 界面启动失败");
                             let _ = startup.show();
-                            if test || recovery_test {
+                            if test || recovery_test || boot_attach_test {
                                 h.exit(3);
                             }
                         }
@@ -1107,7 +1660,10 @@ fn main() {
         RunEvent::ExitRequested { api, .. } => {
             let closing = app.state::<ShutdownState>();
             let phase = closing.phase.load(Ordering::Acquire);
-            if phase == 0 && closing.recovering.load(Ordering::Acquire) {
+            if phase == 0
+                && (closing.recovering.load(Ordering::Acquire)
+                    || closing.boot_transition.load(Ordering::Acquire))
+            {
                 api.prevent_exit();
                 return;
             }

@@ -46,7 +46,7 @@ pub struct Auth {
     path: PathBuf,
     initial_path: PathBuf,
     sessions: Arc<Mutex<HashMap<[u8; 32], Session>>>,
-    desktop: Arc<Mutex<Option<(String, Instant)>>>,
+    desktop: Arc<Mutex<Vec<(String, Instant)>>>,
     attempts: Arc<Mutex<Vec<Instant>>>,
     change_attempts: Arc<Mutex<Vec<Instant>>>,
     password_workers: Arc<Semaphore>,
@@ -113,7 +113,7 @@ impl Auth {
             path,
             initial_path,
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            desktop: Arc::new(Mutex::new(bootstrap)),
+            desktop: Arc::new(Mutex::new(bootstrap.into_iter().collect())),
             attempts: Arc::new(Mutex::new(Vec::new())),
             change_attempts: Arc::new(Mutex::new(Vec::new())),
             password_workers: Arc::new(Semaphore::new(PASSWORD_WORKERS)),
@@ -264,6 +264,28 @@ impl Auth {
             .clear();
         self.issue()
     }
+    /// Only the private, signed background-control endpoint can request
+    /// these additional one-use desktop tokens. No password or cookie is
+    /// exposed through the control channel.
+    pub fn issue_desktop_bootstrap(&self) -> Result<String> {
+        let _hash = self
+            .hash
+            .lock()
+            .map_err(|_| anyhow!("authentication unavailable"))?;
+        let mut pending = self
+            .desktop
+            .lock()
+            .map_err(|_| anyhow!("bootstrap unavailable"))?;
+        let now = Instant::now();
+        pending.retain(|(_, expires)| *expires > now);
+        if pending.len() >= 8 {
+            bail!("too many pending desktop attachments");
+        }
+        let token = random();
+        pending.push((token.clone(), now + Duration::from_secs(30)));
+        Ok(token)
+    }
+
     pub fn bootstrap(&self, t: &str) -> Result<HeaderValue> {
         let _hash = self
             .hash
@@ -273,13 +295,12 @@ impl Auth {
             .desktop
             .lock()
             .map_err(|_| anyhow!("bootstrap unavailable"))?;
-        if !b
-            .as_ref()
-            .is_some_and(|(x, expires)| *expires > Instant::now() && eq(x, t))
-        {
-            bail!("invalid or consumed desktop launch token")
-        }
-        *b = None;
+        b.retain(|(_, expires)| *expires > Instant::now());
+        let index = b
+            .iter()
+            .position(|(token, _)| eq(token, t))
+            .ok_or_else(|| anyhow!("invalid or consumed desktop launch token"))?;
+        b.swap_remove(index);
         let (c, _) = self.issue()?;
         Ok(c)
     }
@@ -337,10 +358,10 @@ impl Auth {
             .lock()
             .map_err(|_| anyhow!("session store busy"))?
             .clear();
-        *self
-            .desktop
+        self.desktop
             .lock()
-            .map_err(|_| anyhow!("bootstrap unavailable"))? = None;
+            .map_err(|_| anyhow!("bootstrap unavailable"))?
+            .clear();
         // A successful change revokes every old session and resets this
         // endpoint's short-lived retry budget; login has its own independent
         // budget. No permanent lockout or account disable is introduced.

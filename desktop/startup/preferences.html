@@ -1,1 +1,51 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>FRP Pilot · 系统启动设置</title><link rel="stylesheet" href="style.css"><main><h1>系统启动</h1><p id="startup-state">正在读取系统登记状态…</p><p>登录当前用户后，在托盘中启动管理器；不需要管理员权限。退出程序会安全停止其管理的连接。</p><div class="actions"><a href="./preferences-enable">启用登录自启</a><a href="./preferences-disable">关闭登录自启</a></div><p id="startup-result" aria-live="polite"></p><p>登录前的开机任务及独立后台引擎的逐配置托盘控制尚未支持；请在管理界面操作连接。</p></main></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>FRP Pilot · 系统启动设置</title>
+  <link rel="stylesheet" href="preferences.css">
+</head>
+<body>
+  <main>
+    <header class="page-header">
+      <p class="eyebrow">FRP PILOT · 本机管理</p>
+      <h1>系统启动设置</h1>
+      <p>选择客户端何时启动，并核查 Windows 或当前系统实际登记状态。</p>
+    </header>
+    <section class="panel" aria-labelledby="login-heading">
+      <div class="section-head"><h2 id="login-heading">登录后启动</h2><span id="startup-state" class="status" role="status">正在读取系统登记状态…</span></div>
+      <p>当前用户登录后，在托盘中启动管理器。此方式不需要管理员权限，也不会在登录前启动连接。</p>
+      <div class="actions">
+        <a href="./preferences-enable" class="primary">启用登录自启</a>
+        <a href="./preferences-disable">关闭登录自启</a>
+      </div>
+      <p id="startup-result" class="result" role="status" aria-live="polite"></p>
+    </section>
+    <section class="panel" id="boot-panel" hidden aria-labelledby="boot-heading">
+      <div class="section-head"><h2 id="boot-heading">开机启动（登录前）</h2><span id="boot-state" class="status" role="status">正在读取开机任务…</span></div>
+      <p id="boot-description">Windows 使用当前用户 S4U 的最低权限计划任务，登录前启动独立后台服务，不保存账户密码。仅自动运行已启用且设置随服务启动的连接。登录后启动与登录前启动互斥。</p>
+      <dl class="facts" id="boot-facts" hidden>
+        <div><dt>任务登记</dt><dd id="boot-registration">未核实</dd></div>
+        <div><dt>任务运行状态</dt><dd id="boot-runtime">未核实</dd></div>
+        <div><dt>最近运行结果</dt><dd id="boot-last-result">未核实</dd></div>
+      </dl>
+      <details id="boot-consent">
+        <summary>启用前：权限与运行说明</summary>
+        <p>开机任务在系统登录之前运行。注册或修复可能需要同一 Windows 用户的管理员授权及 UAC 确认；请只在您有权管理的设备上启用。S4U 任务不保存账户密码，部分网络资源可能不适用，请实际验证业务连接。关闭界面或退出托盘不等于停止独立后台服务。使用「停止当前后台」才能明确停止服务与其连接；关闭开机任务后仍应核对后台状态。</p>
+        <a href="./preferences-boot-enable" id="boot-enable" class="primary">确认并启用开机任务</a>
+      </details>
+      <div class="actions" id="boot-actions">
+        <a href="./preferences-boot-start" id="boot-start">立即启动后台</a>
+        <a href="./preferences-boot-refresh" id="boot-refresh">刷新状态</a>
+        <a href="./preferences-boot-stop" id="boot-stop">停止当前后台</a>
+        <a href="./preferences-boot-disable" id="boot-disable" class="danger">关闭开机任务</a>
+        <a href="./preferences-boot-repair" id="boot-repair" hidden>修复任务</a>
+      </div>
+      <p id="boot-result" class="result" role="status" aria-live="polite"></p>
+    </section>
+    <p id="boot-unavailable" class="small" hidden>当前系统不提供 Windows 登录前计划任务；Linux Web 版可通过操作系统服务管理后台运行。</p>
+    <footer id="startup-note">退出登录后的后台运行取决于已启用的系统启动方式。系统启动登记不等于 FRP 登录或真实转发成功；请在管理页面核对连接状态。</footer>
+  </main>
+</body>
+</html>

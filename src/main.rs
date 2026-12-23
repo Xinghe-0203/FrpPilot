@@ -2,6 +2,7 @@ mod app_updates;
 mod auth;
 mod backup;
 mod config;
+mod desktop_boot;
 mod exports;
 mod metrics;
 mod store;
@@ -45,8 +46,12 @@ struct Args {
     unix_socket: Option<PathBuf>,
     #[arg(long)]
     allow_remote: bool,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "desktop_background")]
     desktop: bool,
+    /// Same-user managed background mode; no stdin dependency. Windows boot
+    /// integration is registered separately by the desktop launcher.
+    #[arg(long, conflicts_with = "desktop")]
+    desktop_background: bool,
     #[arg(long, default_value = "/", env = "FRP_PILOT_COOKIE_PATH")]
     cookie_path: String,
     #[arg(long, env = "FRP_PILOT_SECURE_COOKIE")]
@@ -62,6 +67,7 @@ struct DownloadState {
 #[derive(Clone)]
 struct App {
     auth: Auth,
+    desktop_boot: Option<desktop_boot::DesktopBoot>,
     store: Store,
     supervisor: Supervisor,
     telemetry: telemetry::TelemetryManager,
@@ -201,6 +207,96 @@ async fn bootstrap(
         .bootstrap(&q.token)
         .map_err(|e| ApiError(StatusCode::FORBIDDEN, e.to_string()))?;
     Ok(([(header::SET_COOKIE, c)], Redirect::to("./")).into_response())
+}
+async fn desktop_probe(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(req): Json<desktop_boot::ChallengeRequest>,
+) -> ApiResult<Json<Value>> {
+    let control = a
+        .desktop_boot
+        .as_ref()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Unknown API endpoint".into()))?;
+    if *a.shutdown.borrow() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service is shutting down".into(),
+        ));
+    }
+    auth::same_origin(&h).map_err(|_| {
+        ApiError(
+            StatusCode::FORBIDDEN,
+            "Desktop control authentication refused".into(),
+        )
+    })?;
+    let proof = control.probe(req).map_err(|_| {
+        ApiError(
+            StatusCode::FORBIDDEN,
+            "Desktop control authentication refused".into(),
+        )
+    })?;
+    response(proof)
+}
+async fn desktop_challenge(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(req): Json<desktop_boot::ChallengeRequest>,
+) -> ApiResult<Json<Value>> {
+    let control = a
+        .desktop_boot
+        .as_ref()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Unknown API endpoint".into()))?;
+    if *a.shutdown.borrow() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service is shutting down".into(),
+        ));
+    }
+    auth::same_origin(&h).map_err(|_| {
+        ApiError(
+            StatusCode::FORBIDDEN,
+            "Desktop control authentication refused".into(),
+        )
+    })?;
+    let challenge = control.challenge(req).map_err(|_| {
+        ApiError(
+            StatusCode::FORBIDDEN,
+            "Desktop control authentication refused".into(),
+        )
+    })?;
+    response(challenge)
+}
+async fn desktop_control(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(req): Json<desktop_boot::ControlRequest>,
+) -> ApiResult<Json<Value>> {
+    let control = a
+        .desktop_boot
+        .as_ref()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Unknown API endpoint".into()))?;
+    if *a.shutdown.borrow() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service is shutting down".into(),
+        ));
+    }
+    auth::same_origin(&h).map_err(|_| {
+        ApiError(
+            StatusCode::FORBIDDEN,
+            "Desktop control authentication refused".into(),
+        )
+    })?;
+    let (proof, stop) = control.control(req, &a.auth).map_err(|_| {
+        ApiError(
+            StatusCode::FORBIDDEN,
+            "Desktop control authentication refused".into(),
+        )
+    })?;
+    if stop {
+        a.shutdown.send_replace(true);
+    }
+    response(proof)
 }
 async fn list_profiles(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
     guard(&a, &h, false)?;
@@ -1215,6 +1311,18 @@ async fn download_export(
 
 fn router(a: App) -> Router {
     let api = Router::new()
+        .route(
+            "/desktop/probe",
+            post(desktop_probe).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/desktop/challenge",
+            post(desktop_challenge).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/desktop/control",
+            post(desktop_control).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
         .route("/health", get(health))
         .route("/session", get(session))
         .route("/login", post(login))
@@ -1410,7 +1518,10 @@ where
 {
     let server = server.into_future();
     tokio::pin!(server);
-    tokio::select! {r=&mut server=>{a.shutdown.send_replace(true);r?;},_=signal(desktop)=>{
+    let stop = async {
+        tokio::select! {_=signal(desktop)=>{},_=wait_shutdown(a.shutdown.subscribe())=>{}}
+    };
+    tokio::select! {r=&mut server=>{a.shutdown.send_replace(true);r?;},_=stop=>{
      a.shutdown.send_replace(true);
      match tokio::time::timeout(Duration::from_secs(18),&mut server).await{Ok(r)=>r?,Err(_)=>tracing::warn!("HTTP drain deadline exceeded; proceeding with owned process cleanup")}
     }}
@@ -1429,7 +1540,21 @@ async fn main() -> Result<()> {
     if args.desktop && (!args.bind.ip().is_loopback() || args.unix_socket.is_some()) {
         bail!("desktop requires loopback TCP")
     }
+    if args.desktop_background
+        && (args.bind.ip() != std::net::Ipv4Addr::LOCALHOST
+            || args.bind.port() != 0
+            || args.unix_socket.is_some()
+            || args.allow_remote
+            || args.secure_cookie
+            || args.cookie_path != "/")
+    {
+        bail!("background desktop requires ephemeral 127.0.0.1 TCP and default local cookies");
+    }
     let root = data_path(args.data_dir)?;
+    #[cfg(windows)]
+    if args.desktop_background {
+        store::verify_desktop_background_user(&root)?;
+    }
     let lockpath = root.join("instance.lock");
     match fs::symlink_metadata(&lockpath) {
         Ok(_) => check_private_file(&lockpath)?,
@@ -1471,9 +1596,19 @@ async fn main() -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
+    let boot_listener = if args.desktop_background {
+        Some(tokio::net::TcpListener::bind(args.bind).await?)
+    } else {
+        None
+    };
+    let desktop_boot = boot_listener
+        .as_ref()
+        .map(|l| desktop_boot::DesktopBoot::new(l.local_addr()?))
+        .transpose()?;
     let (shutdown, _) = watch::channel(false);
     let a = App {
         auth,
+        desktop_boot,
         shutdown,
         store: Store::open(root.join("profiles"))?,
         supervisor: Supervisor::new(root.join("runtime")),
@@ -1482,7 +1617,7 @@ async fn main() -> Result<()> {
         updates: app_updates::UpdateDownloads::new(root.join("updates"))?,
         exports: exports::ExportDownloads::new(),
         root: root.clone(),
-        update_mode: if args.desktop {
+        update_mode: if args.desktop || args.desktop_background {
             app_updates::UpdateMode::Desktop
         } else if args.unix_socket.is_some() {
             app_updates::UpdateMode::Nas
@@ -1541,7 +1676,13 @@ async fn main() -> Result<()> {
             bail!("Unix socket mode is only supported on Unix")
         }
     } else {
-        let listener = tokio::net::TcpListener::bind(args.bind).await?;
+        let listener = match boot_listener {
+            Some(listener) => listener,
+            None => tokio::net::TcpListener::bind(args.bind).await?,
+        };
+        if let Some(control) = &a.desktop_boot {
+            control.publish(&root)?;
+        }
         println!("FRP_PILOT_READY http://{}/", listener.local_addr()?);
         if root.join("initial-admin-password.txt").exists() {
             tracing::info!("initial credential file exists in private application directory")
@@ -1573,6 +1714,11 @@ async fn main() -> Result<()> {
     let cleanup = tokio::time::timeout(Duration::from_secs(30), a.supervisor.stop_all()).await;
     match (mutation, cleanup) {
         (Ok(_guard), Ok(Ok(()))) => {
+            // Keep endpoint publication and singleton lock together until
+            // all owned clients have stopped and durable writes drained.
+            if let Some(control) = &a.desktop_boot {
+                control.remove_owned(&root)?;
+            }
             drop(lock);
             server_result
         }
@@ -1773,6 +1919,7 @@ mod app_update_route_tests {
         let root = temp.path().join("private");
         private_dir(&root).unwrap();
         let app = App {
+            desktop_boot: None,
             auth: Auth::open(&root, Some(PASSWORD.into()), None, "/".into(), false).unwrap(),
             store: Store::open(root.join("profiles")).unwrap(),
             supervisor: Supervisor::new(root.join("runtime")),
@@ -2067,6 +2214,7 @@ mod version_recovery_route_tests {
         private_dir(&root).unwrap();
         let password = "fixture-only-password";
         let app = App {
+            desktop_boot: None,
             auth: Auth::open(&root, Some(password.into()), None, "/".into(), false).unwrap(),
             store: Store::open(root.join("profiles")).unwrap(),
             supervisor: Supervisor::new(root.join("runtime")),

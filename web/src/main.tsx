@@ -2079,7 +2079,7 @@ function App() {
                 <div style={{ marginTop: 16 }}>
                   <Card
                     title="桌面启动与存储"
-                    subtitle="使用本机系统设置管理真实的登录启动、托盘和数据目录。"
+                    subtitle="使用本机系统设置管理真实启动登记、后台服务、托盘及数据目录。"
                   >
                     <div className="actions">
                       <a className="btn" href="./__native/startup">
@@ -2090,7 +2090,7 @@ function App() {
                       </a>
                     </div>
                     <p className="small muted" style={{ marginTop: 8 }}>
-                      桌面模式支持登录后启动；系统登录前的后台服务依平台部署方式设置。
+                      {health.platform.toLowerCase()==="windows"?"Windows 支持登录后或登录前开机任务；请在本机设置中核对真实登记、后台状态，并明确停止后台连接。":"桌面模式支持登录后启动；Windows 登录前任务不适用于 Linux，Linux Web 版可使用系统服务。"}
                     </p>
                   </Card>
                 </div>

@@ -9,7 +9,10 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, HANDLE, INVALID_HANDLE_VALUE},
+    Foundation::{
+        CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, HANDLE,
+        INVALID_HANDLE_VALUE,
+    },
     Security::{
         AclSizeInformation,
         Authorization::{
@@ -23,8 +26,9 @@ use windows_sys::Win32::{
         PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
-        CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+        CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -191,7 +195,7 @@ fn open_security(path: &Path, directory: bool, access: u32) -> Result<Handle> {
     }
     Ok(Handle(raw))
 }
-fn check_handle(handle: &Handle, directory: bool) -> Result<()> {
+fn check_handle(handle: &Handle, directory: bool, strict_owner: bool) -> Result<()> {
     let current = CurrentSid::new()?;
     let mut owner: PSID = null_mut();
     let mut acl: *mut ACL = null_mut();
@@ -210,7 +214,7 @@ fn check_handle(handle: &Handle, directory: bool) -> Result<()> {
     };
     let _allocation = LocalAllocation(descriptor);
     win_result(result).context("read Windows storage owner and DACL")?;
-    if !current.trusted(owner) {
+    if !current.trusted(owner) || (strict_owner && unsafe { EqualSid(current.sid(), owner) } == 0) {
         bail!("Windows managed storage owner is not the service user, SYSTEM or Administrators");
     }
     // NULL or absent DACL permits unrestricted access. Check actual ACL, not
@@ -277,7 +281,44 @@ pub(crate) fn check_directory(path: &Path) -> Result<()> {
         bail!("not a regular Windows directory");
     }
     let handle = open_security(path, true, READ_CONTROL)?;
-    check_handle(&handle, true)
+    check_handle(&handle, true, false)
+}
+
+pub(crate) fn check_boot_directory(path: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0 {
+        bail!("not a regular Windows boot directory");
+    }
+    let handle = open_security(path, true, READ_CONTROL)?;
+    check_handle(&handle, true, true)
+}
+
+pub(crate) fn read_private_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    use std::{io::Read, os::windows::io::FromRawHandle};
+    let raw = open_security(path, false, READ_CONTROL | GENERIC_READ)?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(raw.0, &mut info) } == 0 {
+        return Err(last_error());
+    }
+    // FILE_ATTRIBUTE_DIRECTORY | REPARSE_POINT; disallow hardlinks.
+    if info.dwFileAttributes & (0x10 | 0x400) != 0 || info.nNumberOfLinks != 1 {
+        bail!("not a private regular single-link file");
+    }
+    check_handle(&raw, false, true)?;
+    let handle = raw.0;
+    std::mem::forget(raw);
+    let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        bail!("private file exceeds size limit");
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn current_sid_string() -> Result<String> {
+    CurrentSid::new()?.string()
 }
 
 #[cfg(test)]

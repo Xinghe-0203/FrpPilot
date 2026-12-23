@@ -309,6 +309,20 @@ pub fn check_private_file(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// The optional scheduled desktop daemon must remain in the same ordinary
+/// account as the interactive desktop, even if Task Scheduler ignores LUA.
+#[cfg(windows)]
+pub fn verify_desktop_background_user(root: &Path) -> Result<()> {
+    win_privacy::verify_background_token()?;
+    private_dir(root)?;
+    win_privacy::check_current_owner(root, true)
+}
+#[cfg(windows)]
+pub fn verify_desktop_descriptor_owner(path: &Path) -> Result<()> {
+    check_private_file(path)?;
+    win_privacy::check_current_owner(path, false)
+}
+
 pub fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(|| anyhow!("file has no parent"))?;
     private_dir(parent)?;
@@ -492,6 +506,111 @@ mod win_privacy {
         }
         Ok(LocalAllocation(raw))
     }
+    pub(super) fn verify_background_token() -> Result<()> {
+        use windows_sys::Win32::Security::{
+            GetSidSubAuthority, GetSidSubAuthorityCount, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL,
+            TokenElevation, TokenIntegrityLevel, WinAccountAdministratorSid, WinLocalServiceSid,
+            WinNetworkServiceSid,
+        };
+        let current = CurrentSid::new()?;
+        let sid_string = current.string()?;
+        if unsafe {
+            IsWellKnownSid(current.sid(), WinLocalSystemSid) != 0
+                || IsWellKnownSid(current.sid(), WinLocalServiceSid) != 0
+                || IsWellKnownSid(current.sid(), WinNetworkServiceSid) != 0
+                || IsWellKnownSid(current.sid(), WinAccountAdministratorSid) != 0
+        } || (sid_string.starts_with("S-1-5-21-") && sid_string.ends_with("-500"))
+        {
+            bail!("background desktop requires the ordinary interactive user's account");
+        }
+        let mut raw = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+            return Err(last_error());
+        }
+        let token = Handle(raw);
+        let mut elevation: TOKEN_ELEVATION = unsafe { std::mem::zeroed() };
+        let mut returned = 0u32;
+        if unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+        } == 0
+            || returned != std::mem::size_of::<TOKEN_ELEVATION>() as u32
+        {
+            bail!("unable to verify background desktop token elevation");
+        }
+        if elevation.TokenIsElevated != 0 {
+            bail!("background desktop refuses an elevated Windows token");
+        }
+        let mut needed = 0u32;
+        if unsafe { GetTokenInformation(token.0, TokenIntegrityLevel, null_mut(), 0, &mut needed) }
+            != 0
+            || std::io::Error::last_os_error().raw_os_error()
+                != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+            || needed < std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32
+            || needed > 64 * 1024
+        {
+            bail!("unable to determine background desktop token integrity");
+        }
+        let mut buffer = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+        if unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenIntegrityLevel,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            bail!("unable to verify background desktop token integrity");
+        }
+        let label = unsafe { &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
+        let sid = label.Label.Sid;
+        if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            bail!("invalid background desktop token integrity SID");
+        }
+        let count = unsafe { GetSidSubAuthorityCount(sid) };
+        if count.is_null() || unsafe { *count } == 0 {
+            bail!("invalid background desktop token integrity SID");
+        }
+        let rid = unsafe { GetSidSubAuthority(sid, u32::from(*count) - 1) };
+        if rid.is_null() || unsafe { *rid } > 0x2000 {
+            bail!("background desktop refuses Windows integrity above medium");
+        }
+        Ok(())
+    }
+    pub(super) fn check_current_owner(path: &Path, directory: bool) -> Result<()> {
+        let handle = open_security(path, directory, READ_CONTROL)?;
+        let current = CurrentSid::new()?;
+        let mut owner: PSID = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        let result = unsafe {
+            GetSecurityInfo(
+                handle.0,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        let _allocation = LocalAllocation(descriptor);
+        win_result(result)?;
+        if owner.is_null()
+            || unsafe { IsValidSid(owner) == 0 || EqualSid(owner, current.sid()) == 0 }
+        {
+            bail!("background desktop storage owner differs from the current Windows account");
+        }
+        Ok(())
+    }
+
     fn private_descriptor(directory: bool) -> Result<LocalAllocation> {
         let sid = CurrentSid::new()?.string()?;
         let flags = if directory { "OICI" } else { "" };

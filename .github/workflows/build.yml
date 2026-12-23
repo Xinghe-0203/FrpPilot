@@ -107,6 +107,7 @@ jobs:
           export SCREENSHOT_DIR="$RUNNER_TEMP/frp-pilot-browser"
           printf 'CHROMIUM=%s\nPILOT_BINARY=%s\nSCREENSHOT_DIR=%s\n' "$CHROMIUM" "$PILOT_BINARY" "$SCREENSHOT_DIR" >> "$GITHUB_ENV"
           python web/tests/browser_fixture.py
+          python web/tests/browser_startup_preferences.py
           test -x "$FRPC_VERIFY"
           python web/tests/browser_advanced_editor.py
       - name: Real Chromium forwarding and telemetry (Linux x64)
@@ -118,6 +119,7 @@ jobs:
           python web/tests/browser_forwarding.py
           python web/tests/browser_telemetry.py
           python tests/multi_profile_stress.py --archive "$FRP_ARCHIVE" --pilot target/release/frp-pilot --count 32 --seconds 30
+          python tests/boot_daemon_e2e.py --pilot target/release/frp-pilot --archive "$FRP_ARCHIVE"
       - name: Linux Web installation transaction and injected failure rollback
         if: matrix.platform == 'linux'
         run: packaging/linux/test-install.sh
@@ -192,8 +194,12 @@ jobs:
           test -d "$state_dir"
       - if: matrix.platform == 'windows'
         shell: pwsh
+        env:
+          FRP_PILOT_CI_METADATA_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.token || '' }}
         run: |
           $ErrorActionPreference='Stop'
+          $bootMetadata=$env:FRP_PILOT_CI_METADATA_TOKEN
+          Remove-Item Env:FRP_PILOT_CI_METADATA_TOKEN -ErrorAction SilentlyContinue
           $setup=@(Get-ChildItem desktop/target/release/bundle/nsis/*.exe)
           if($setup.Count -ne 1){throw "Expected one installer"}
           $dest=Join-Path $env:LOCALAPPDATA 'FRP Pilot'
@@ -219,6 +225,15 @@ jobs:
           $recovery=Start-Process $exe -ArgumentList '--recovery-test' -PassThru
           if(-not $recovery.WaitForExit(180000)){$recovery.Kill();throw "Recovery test timed out"}
           if($recovery.ExitCode -ne 0){throw "Recovery test failed"}
+          try {
+            $env:FRP_PILOT_CI_METADATA_TOKEN=$bootMetadata
+            python tests/boot_daemon_e2e.py --pilot $sidecar --archive $env:FRP_ARCHIVE --scheduler-script desktop/src/windows_boot_task.ps1 --desktop $exe
+            if($LASTEXITCODE -ne 0){throw "Scheduled background task qualification failed"}
+          } finally {
+            Remove-Item Env:FRP_PILOT_CI_METADATA_TOKEN -ErrorAction SilentlyContinue
+            $bootMetadata=$null
+          }
+          & tests/windows_boot_guard.ps1 -Installer $setup[0].FullName -InstallDir $dest
           $again=Start-Process $setup[0].FullName -ArgumentList @('/S',"/D=$dest") -Wait -PassThru
           if($again.ExitCode -ne 0){throw "Reinstall failed"}
           $smoke2=Start-Process $exe -ArgumentList '--smoke-test' -PassThru

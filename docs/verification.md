@@ -14,6 +14,7 @@
 | 安全备份恢复、配置预览和日志 | `src/backup.rs`、`src/store.rs` 等单元测试；实际 API 与浏览器 E2E | 原子恢复、脱敏、防止盲目覆盖和启动、授权完整编辑；日志清空当前客户端；仍需使用实际备份做目标机器迁移验收 |
 | 管理器自身更新和附件下载 | `src/app_updates.rs`、桌面 `native_download.rs` 单元测试、桌面 `--smoke-test`；发布后 `tests/public_update_e2e.py` | 测试校验、会话票据、下载拒绝及本地真实写盘；公开 v0.1.0 已发布；v1.0.0 正式发布后再使用真实公共安装包验证版本检测与下载保存，不自动执行升级 |
 | 桌面安装、卸载、托盘及登录项 | Native qualification 四架构安装、运行、再安装、卸载和 `--autostart-test` | 需同一提交各原生 runner 实际通过；登录项注册不等于真实注销/再登录、冷启动 |
+| Windows 登录前独立后台 | `tests/boot_daemon_e2e.py`；Windows 计划任务验收 | Linux x64 已有独立后台真实转发及认证、退出回归；Windows S4U、实际非交互任务及冷启动证据分别核对 |
 | Linux Web 服务、fnOS | Linux 安装后的 systemd-user 验收；`packaging/fnos/test-lifecycle.sh` | Linux 用户服务、安装回滚故障注入、NAS 包装层各有独立测试；必须分别确认当前提交；fnOS 真机网关、非 root 权限、签名包安装/卸载仍须实际 NAS 验收 |
 
 ## 性能与稳定性
@@ -58,3 +59,19 @@ Linux x86-64 云环境（9 个可用逻辑 CPU），v1.0.0 优化编译，本地
 更多流程见[发行操作手册](../packaging/RELEASING.md)。
 
 公开发行后可在隔离目录运行 `python tests/public_update_e2e.py --from-tag v0.1.0 --to-tag v1.0.0`（仅 Linux Web 架构），实际运行旧版、检查新版、下载并复核 SHA-256；不会安装或运行新版。
+
+## Windows 登录前计划任务验收（v1.0.0）
+
+新增 `tests/boot_daemon_e2e.py`。Linux x64 云端已通过独立后台先于桌面接入实际穿透、延迟启动 frps 后显式首连重试、一次性身份握手、重复进程锁与受控退出；这是实际 FRP 回环测试，不是 Windows 任务调度器实测。Windows S4U BootTrigger、原生桌面接管和安装清理仍以当前提交的 Windows runner 验收为准，实际重启前后由隔离 Windows 虚拟机另行验收。
+
+Microsoft 文档规定，注册 BootTrigger 需要管理员权限；不存储密码的 S4U 登录类型有网络和 EFS 权限限制。不能仅凭计划任务登记成功推断可进行 FRP 转发，也不能以 LocalSystem 运行可由普通用户修改的程序及配置，造成权限提升。参考 [任务注册](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/nf-taskschd-itaskfolder-registertaskdefinition)、[任务登录类型](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type)、[任务安全上下文](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks)。
+
+验收应仅在隔离、可恢复的 Windows 环境执行：
+
+1. 初始没有 FRP Pilot 进程、登录项、计划任务。安装目标架构，建立独立测试数据目录，使用随机测试凭据、已校验官方 frps/frpc 和只绑定回环的 TCP 服务。
+2. 显式同意管理员级登记，核查任务实际 Principal SID 与目标普通交互用户相同、BootTrigger、非交互登录类型、限制权限的 RunLevel、绝对程序路径、正确工作目录和数据目录；拒绝其他用户或异常任务。不要记录凭据或放在命令行。
+3. 关闭桌面，直接由任务调度器启动。证明后台进程来自任务、运行于非交互安全上下文，而不是仍存活的桌面子进程；通过官方 frps 与独立 TCP 访问端往返实际随机字节，核对代理注册。管理器健康检查、Task Scheduler 返回 0 或出现 PID 不能替代验证。
+4. 打开桌面，确认连接同一私有管理后台、无需第二个实例、不更换运行中 frpc PID，不暴露可由其他本地用户访问的管理凭据或非回环监听；按明确界面语义验证关闭窗口、退出前台、停止后台任务分别执行的动作。
+5. 使用真实任务验证手动停止、启用/停用启动模式、重新启动后实际转发、无遗留 PID 和端口。注入任务更新、启动回执或私有目录写入失败，验证原任务及旧状态不会被误删；不可恢复时明确报告错误，而不是声称成功。
+6. 在运行中按程序定义的安全流程重装、卸载；核查任务、系统登录项、后台和 frpc 清理，以及用户备份/私有数据保留策略。非本应用的任务不可更改。
+7. **实际冷启动另行验收：** 重启隔离 Windows 虚拟机，在不登录桌面前从独立授权访问端进行真实转发测试；再登录并附着同一后台。普通 runner 的任务手动启动即使为非交互，也不能证明冷启动已验收。公网和依赖域凭据、EFS 的场景分别验证，不对所有网络环境作保证。

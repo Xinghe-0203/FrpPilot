@@ -1,0 +1,387 @@
+//! Same-user background desktop control capability. The secret is published
+//! only in the private manager data directory, not in arguments, logs or URLs.
+use crate::{auth::Auth, store};
+use anyhow::{Result, anyhow, bail};
+use rand::{RngCore, rngs::OsRng};
+use ring::hmac;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::Read,
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+const DESCRIPTOR: &str = "desktop-endpoint.json";
+const MAX_DESCRIPTOR_BYTES: u64 = 1024;
+const MAX_PENDING: usize = 64;
+const CHALLENGE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Descriptor {
+    schema: u8,
+    origin: String,
+    key: String,
+}
+#[derive(Clone)]
+pub struct DesktopBoot {
+    descriptor: Descriptor,
+    signing_key: hmac::Key,
+    // one-use server-issued challenge, not user-chosen nonce
+    pending: Arc<Mutex<HashMap<String, Pending>>>,
+}
+struct Pending {
+    client_nonce: String,
+    expires: Instant,
+    used: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChallengeRequest {
+    nonce: String,
+    mac: String,
+}
+#[derive(Serialize)]
+pub struct ChallengeResponse {
+    nonce: String,
+    proof: String,
+}
+#[derive(Serialize)]
+pub struct ProbeResponse {
+    proof: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlRequest {
+    action: String,
+    nonce: String,
+    mac: String,
+}
+#[derive(Serialize)]
+pub struct ControlResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    proof: String,
+}
+fn random_hex() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+fn valid_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+impl DesktopBoot {
+    pub fn new(address: SocketAddr) -> Result<Self> {
+        if address.ip() != Ipv4Addr::LOCALHOST || address.port() == 0 {
+            bail!("background desktop control requires a loopback IPv4 listener");
+        }
+        let key = random_hex();
+        let bytes = hex::decode(&key)?;
+        Ok(Self {
+            descriptor: Descriptor {
+                schema: 1,
+                origin: format!("http://{address}"),
+                key,
+            },
+            signing_key: hmac::Key::new(hmac::HMAC_SHA256, &bytes),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+    fn message(&self, suffix: &str) -> String {
+        format!("frp-pilot-desktop-v1\n{}\n{suffix}", self.descriptor.origin)
+    }
+    fn verify(&self, suffix: &str, supplied: &str) -> Result<()> {
+        if !valid_hex(supplied)
+            || hmac::verify(
+                &self.signing_key,
+                self.message(suffix).as_bytes(),
+                &hex::decode(supplied)?,
+            )
+            .is_err()
+        {
+            bail!("invalid desktop control authentication");
+        }
+        Ok(())
+    }
+    fn proof(&self, suffix: &str) -> String {
+        hex::encode(hmac::sign(&self.signing_key, self.message(suffix).as_bytes()).as_ref())
+    }
+    // Called only while holding the same manager instance lock which protects
+    // profile storage. Existing files must satisfy strict owner/DACL/no-link
+    // requirements; stale private descriptors can only be replaced by owner.
+    pub fn publish(&self, root: &Path) -> Result<()> {
+        let path = root.join(DESCRIPTOR);
+        #[cfg(windows)]
+        if path.exists() {
+            store::verify_desktop_descriptor_owner(&path)?;
+        }
+        store::write_private_atomic(&path, &serde_json::to_vec(&self.descriptor)?)?;
+        #[cfg(windows)]
+        store::verify_desktop_descriptor_owner(&path)?;
+        Ok(())
+    }
+    pub fn remove_owned(&self, root: &Path) -> Result<()> {
+        let path = root.join(DESCRIPTOR);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        store::check_private_file(&path)?;
+        #[cfg(windows)]
+        store::verify_desktop_descriptor_owner(&path)?;
+        let mut bytes = Vec::new();
+        File::open(&path)?
+            .take(MAX_DESCRIPTOR_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_DESCRIPTOR_BYTES {
+            bail!("desktop endpoint descriptor changed; not removing");
+        }
+        let record: Descriptor = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow!("desktop endpoint descriptor changed; not removing"))?;
+        if record != self.descriptor {
+            bail!("desktop endpoint descriptor changed; not removing");
+        }
+        fs::remove_file(path)?;
+        Ok(())
+    }
+    /// Read-only proof of the same running daemon. This allocates no challenge
+    /// slots or credentials: frequent status/download checks must not exhaust
+    /// the short-lived control challenge budget. The fresh client nonce binds
+    /// the response, and a replayed probe can only obtain the same proof.
+    pub fn probe(&self, req: ChallengeRequest) -> Result<ProbeResponse> {
+        if !valid_hex(&req.nonce) {
+            bail!("invalid desktop control authentication");
+        }
+        self.verify(&format!("request\nprobe\n{}", req.nonce), &req.mac)?;
+        Ok(ProbeResponse {
+            proof: self.proof(&format!("response\nprobe\n{}", req.nonce)),
+        })
+    }
+
+    pub fn challenge(&self, req: ChallengeRequest) -> Result<ChallengeResponse> {
+        if !valid_hex(&req.nonce) {
+            bail!("invalid desktop control authentication");
+        }
+        self.verify(&format!("request\nchallenge\n{}", req.nonce), &req.mac)?;
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| anyhow!("desktop control unavailable"))?;
+        let now = Instant::now();
+        pending.retain(|_, item| item.expires > now);
+        // Replaying a captured signed client request cannot allocate more
+        // slots. The same pending client request is idempotent; a consumed
+        // request remains rejected for the remainder of its TTL.
+        let nonce = if let Some((nonce, item)) = pending
+            .iter()
+            .find(|(_, item)| item.client_nonce == req.nonce)
+        {
+            if item.used {
+                bail!("desktop control challenge already used");
+            }
+            nonce.clone()
+        } else {
+            if pending.len() >= MAX_PENDING {
+                bail!("too many pending desktop challenges");
+            }
+            let mut nonce = random_hex();
+            while pending.contains_key(&nonce) {
+                nonce = random_hex();
+            }
+            pending.insert(
+                nonce.clone(),
+                Pending {
+                    client_nonce: req.nonce.clone(),
+                    expires: now + CHALLENGE_TTL,
+                    used: false,
+                },
+            );
+            nonce
+        };
+        let proof = self.proof(&format!("response\nchallenge\n{}\n{nonce}", req.nonce));
+        Ok(ChallengeResponse { nonce, proof })
+    }
+    pub fn control(&self, req: ControlRequest, auth: &Auth) -> Result<(ControlResponse, bool)> {
+        if !valid_hex(&req.nonce) || !matches!(req.action.as_str(), "attach" | "stop") {
+            bail!("invalid desktop control authentication");
+        }
+        self.verify(&format!("request\n{}\n{}", req.action, req.nonce), &req.mac)?;
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| anyhow!("desktop control unavailable"))?;
+        let now = Instant::now();
+        pending.retain(|_, item| item.expires > now);
+        let item = pending
+            .get_mut(&req.nonce)
+            .filter(|item| !item.used)
+            .ok_or_else(|| anyhow!("desktop control challenge expired or already used"))?;
+        item.used = true;
+        drop(pending);
+        let stop = req.action == "stop";
+        let token = if stop {
+            None
+        } else {
+            Some(auth.issue_desktop_bootstrap()?)
+        };
+        let proof = self.proof(&format!(
+            "response\n{}\n{}\n{}",
+            req.action,
+            req.nonce,
+            token.as_deref().unwrap_or("")
+        ));
+        Ok((ControlResponse { token, proof }, stop))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_private_and_removed_only_by_owner() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("private");
+        store::private_dir(&root)?;
+        let a = DesktopBoot::new("127.0.0.1:12345".parse()?)?;
+        let b = DesktopBoot::new("127.0.0.1:12346".parse()?)?;
+        a.publish(&root)?;
+        store::check_private_file(&root.join(DESCRIPTOR))?;
+        assert!(b.remove_owned(&root).is_err());
+        assert!(root.join(DESCRIPTOR).exists());
+        b.publish(&root)?; // owner holding instance lock replaces stale data
+        assert!(a.remove_owned(&root).is_err());
+        b.remove_owned(&root)?;
+        assert!(!root.join(DESCRIPTOR).exists());
+        assert!(DesktopBoot::new("0.0.0.0:12345".parse()?).is_err());
+        Ok(())
+    }
+    #[test]
+    fn liveness_probe_does_not_allocate_control_challenges() -> Result<()> {
+        let a = DesktopBoot::new("127.0.0.1:12345".parse()?)?;
+        // Repeated native status polls must not exhaust the 64-slot budget.
+        for _ in 0..256 {
+            let nonce = random_hex();
+            let make_request = || ChallengeRequest {
+                nonce: nonce.clone(),
+                mac: a.proof(&format!("request\nprobe\n{nonce}")),
+            };
+            let response = a.probe(make_request())?;
+            a.verify(&format!("response\nprobe\n{nonce}"), &response.proof)?;
+            assert!(
+                a.challenge(make_request()).is_err(),
+                "probe proof cannot issue control challenges"
+            );
+        }
+        assert!(a.pending.lock().unwrap().is_empty());
+        let nonce = random_hex();
+        assert!(
+            a.probe(ChallengeRequest {
+                nonce: nonce.clone(),
+                mac: a.proof(&format!("request\nchallenge\n{nonce}"))
+            })
+            .is_err()
+        );
+        assert!(
+            a.probe(ChallengeRequest {
+                nonce: "invalid".into(),
+                mac: "0".repeat(64)
+            })
+            .is_err()
+        );
+        Ok(())
+    }
+    #[test]
+    fn challenge_proofs_actions_expiry_replay_and_multi_attach() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("private");
+        store::private_dir(&root)?;
+        let auth = Auth::open(
+            &root,
+            Some("test-password-do-not-use".into()),
+            None,
+            "/".into(),
+            false,
+        )?;
+        let a = DesktopBoot::new("127.0.0.1:12345".parse()?)?;
+        let other = DesktopBoot::new("127.0.0.1:12346".parse()?)?;
+        let challenge = |a: &DesktopBoot| {
+            let nonce = random_hex();
+            let mac = a.proof(&format!("request\nchallenge\n{nonce}"));
+            let result = a.challenge(ChallengeRequest {
+                nonce: nonce.clone(),
+                mac,
+            })?;
+            a.verify(
+                &format!("response\nchallenge\n{nonce}\n{}", result.nonce),
+                &result.proof,
+            )?;
+            Ok::<_, anyhow::Error>(result.nonce)
+        };
+        let send = |action: &str, nonce: &str| {
+            let mac = a.proof(&format!("request\n{action}\n{nonce}"));
+            a.control(
+                ControlRequest {
+                    action: action.into(),
+                    nonce: nonce.into(),
+                    mac,
+                },
+                &auth,
+            )
+        };
+        let client_nonce = random_hex();
+        let issue = || {
+            a.challenge(ChallengeRequest {
+                nonce: client_nonce.clone(),
+                mac: a.proof(&format!("request\nchallenge\n{client_nonce}")),
+            })
+        };
+        let nonce = issue()?.nonce;
+        for _ in 0..128 {
+            assert_eq!(issue()?.nonce, nonce);
+        }
+        assert_eq!(a.pending.lock().unwrap().len(), 1);
+        assert!(
+            a.control(
+                ControlRequest {
+                    action: "stop".into(),
+                    nonce: nonce.clone(),
+                    mac: other.proof(&format!("request\nstop\n{nonce}"))
+                },
+                &auth
+            )
+            .is_err()
+        );
+        let (first, stop) = send("attach", &nonce)?;
+        assert!(!stop);
+        assert!(issue().is_err());
+        assert!(send("attach", &nonce).is_err());
+        let nonce2 = challenge(&a)?;
+        let (second, _) = send("attach", &nonce2)?;
+        let t1 = first.token.unwrap();
+        let t2 = second.token.unwrap();
+        assert_ne!(t1, t2);
+        a.verify(&format!("response\nattach\n{nonce}\n{t1}"), &first.proof)?;
+        auth.bootstrap(&t1)?;
+        assert!(auth.bootstrap(&t1).is_err());
+        auth.bootstrap(&t2)?;
+        let expired = challenge(&a)?;
+        a.pending.lock().unwrap().get_mut(&expired).unwrap().expires = Instant::now();
+        assert!(send("stop", &expired).is_err());
+        let stop_nonce = challenge(&a)?;
+        let (response, stop) = send("stop", &stop_nonce)?;
+        assert!(stop && response.token.is_none());
+        a.verify(&format!("response\nstop\n{stop_nonce}\n"), &response.proof)?;
+        assert!(send("stop", &stop_nonce).is_err());
+        Ok(())
+    }
+}
