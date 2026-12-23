@@ -1,0 +1,85 @@
+name: Dependency security audit
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dependency-security-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  rust:
+    name: RustSec (${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: service
+            lock: Cargo.lock
+          - label: desktop
+            lock: desktop/Cargo.lock
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # official v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned official RustSec scanner
+        run: |
+          rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu --profile minimal
+          cd "$RUNNER_TEMP"
+          cargo +1.100.1 install cargo-audit --version '=0.23.0' --locked
+          cargo audit --version
+      - name: Scan every locked Rust dependency against current RustSec advisories
+        env:
+          LOCKFILE: ${{ matrix.lock }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          cargo audit --file "$GITHUB_WORKSPACE/$LOCKFILE" --json > audit-rust.json
+      - name: Preserve the full advisory report, including findings
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # official v4
+        with:
+          name: security-rust-${{ matrix.label }}
+          path: ${{ runner.temp }}/audit-rust.json
+          if-no-files-found: warn
+  npm:
+    name: npm audit (${{ matrix.project }}, ${{ matrix.scope }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [web, desktop]
+        scope: [all, runtime]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # official v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # official v4
+        with:
+          node-version: '24'
+      - name: Query npm advisories using the committed lockfile
+        env:
+          SCOPE: ${{ matrix.scope }}
+        working-directory: ${{ matrix.project }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          opts=()
+          if [[ "$SCOPE" == runtime ]]; then opts+=(--omit=dev); fi
+          npm audit --package-lock-only --ignore-scripts --json --audit-level=low "${opts[@]}" > "$RUNNER_TEMP/audit-npm.json"
+      - name: Preserve the full advisory report, including findings
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # official v4
+        with:
+          name: security-npm-${{ matrix.project }}-${{ matrix.scope }}
+          path: ${{ runner.temp }}/audit-npm.json
+          if-no-files-found: warn

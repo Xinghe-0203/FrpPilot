@@ -24,6 +24,31 @@ pub struct Profile {
     pub version: String,
     pub config_toml: String,
 }
+/// Lightweight, credential-free listing for frequent dashboard polls.
+/// The runtime-only retry policy is cached when the stored config changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub auto_start: bool,
+    pub version: String,
+    #[serde(skip_serializing)]
+    pub login_fail_exit: bool,
+}
+impl ProfileSummary {
+    fn from_profile(profile: &Profile, login_fail_exit: bool) -> Self {
+        Self {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            enabled: profile.enabled,
+            auto_start: profile.auto_start,
+            version: profile.version.clone(),
+            login_fail_exit,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileInput {
@@ -581,6 +606,9 @@ mod win_privacy {
 pub struct Store {
     path: PathBuf,
     profiles: Arc<Mutex<BTreeMap<String, Profile>>>,
+    // Separate short-lived snapshot lock: frequent metadata reads need not wait
+    // for filesystem writes, TOML validation, or cloning private config bodies.
+    summaries: Arc<Mutex<BTreeMap<String, ProfileSummary>>>,
 }
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self> {
@@ -612,13 +640,25 @@ impl Store {
                 }
             }
         }
+        let mut summaries = BTreeMap::new();
+        for (id, profile) in &profiles {
+            let retry = config::login_fail_exit(&profile.config_toml)?;
+            summaries.insert(id.clone(), ProfileSummary::from_profile(profile, retry));
+        }
         Ok(Self {
             path,
             profiles: Arc::new(Mutex::new(profiles)),
+            summaries: Arc::new(Mutex::new(summaries)),
         })
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Profile>> {
         self.profiles.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn summary_lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, ProfileSummary>> {
+        self.summaries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub async fn list_summaries(&self) -> Vec<ProfileSummary> {
+        self.summary_lock().values().cloned().collect()
     }
     pub async fn list(&self) -> Vec<Profile> {
         self.lock().values().cloned().collect()
@@ -648,8 +688,24 @@ impl Store {
             if data.len() as u64 > MAX_DB_BYTES {
                 bail!("profile storage limit reached");
             }
+            // Build the prospective summary snapshot before committing any
+            // bytes. Only a changed/new TOML needs validation/parsing; all
+            // unchanged profiles reuse the previously derived retry policy.
+            let previous = s.summary_lock().clone();
+            let mut summaries = BTreeMap::new();
+            for (id, profile) in &next {
+                let retry = match (current.get(id), previous.get(id)) {
+                    (Some(old), Some(meta)) if old.config_toml == profile.config_toml => {
+                        meta.login_fail_exit
+                    }
+                    _ => config::login_fail_exit(&profile.config_toml)?,
+                };
+                summaries.insert(id.clone(), ProfileSummary::from_profile(profile, retry));
+            }
             write_private_atomic(&s.path, &data).context("save private profiles")?;
             *current = next;
+            // Readers observe either complete old or complete new summaries.
+            *s.summary_lock() = summaries;
             Ok(result)
         })
         .await
@@ -799,6 +855,70 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn large_store_summary_is_small_secret_free_and_durable() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("store");
+        let s = Store::open(root.clone()).unwrap();
+        // Exercise the complete profile limit with >8 MiB of private TOMLs.
+        let private_marker = "TOKEN_MUST_NOT_APPEAR_IN_SUMMARIES";
+        let padding = "x".repeat(65 * 1024);
+        let inputs: Vec<_> = (0..MAX_PROFILES)
+            .map(|i| ProfileInput {
+                name: format!("profile-{i}"),
+                enabled: false,
+                auto_start: false,
+                version: "0.72.1".into(),
+                config_toml: format!(
+                    "serverAddr='localhost'\nloginFailExit={}\n[auth]\ntoken='{}'\n# {}\n",
+                    i % 2 == 0,
+                    private_marker,
+                    padding,
+                ),
+            })
+            .collect();
+        let created = s.create_batch(inputs).await.unwrap();
+        assert_eq!(created.len(), MAX_PROFILES);
+        let summaries = s.list_summaries().await;
+        assert_eq!(summaries.len(), MAX_PROFILES);
+        assert!(fs::metadata(root.join("profiles.json")).unwrap().len() > 8 * 1024 * 1024);
+        let bytes = serde_json::to_string(&summaries).unwrap();
+        assert!(bytes.len() < 24 * 1024);
+        assert!(!bytes.contains(private_marker));
+        assert!(!bytes.contains("config_toml"));
+        assert!(!bytes.contains("login_fail_exit"));
+        for (i, p) in created.iter().enumerate() {
+            let meta = summaries.iter().find(|m| m.id == p.id).unwrap();
+            assert_eq!(meta.login_fail_exit, i % 2 == 0);
+            assert_eq!(meta.name, p.name);
+            assert_eq!(meta.version, p.version);
+        }
+
+        let mut changed = created[0].input();
+        changed.enabled = true;
+        changed.auto_start = true;
+        changed.name = "renamed".into();
+        changed.config_toml = "serverAddr='localhost'\nloginFailExit=false".into();
+        s.update(&created[0].id, changed).await.unwrap();
+        let summaries = s.list_summaries().await;
+        let updated = summaries.iter().find(|m| m.id == created[0].id).unwrap();
+        assert_eq!(updated.name, "renamed");
+        assert!(updated.enabled && updated.auto_start && !updated.login_fail_exit);
+
+        // Update failure must leave the previously published snapshot intact.
+        let mut invalid = created[0].input();
+        invalid.config_toml = "invalid!!!".into();
+        assert!(s.update(&created[0].id, invalid).await.is_err());
+        assert_eq!(s.list_summaries().await, summaries);
+        s.delete(&created[1].id).await.unwrap();
+        let cloned = s.clone_profile(&created[0].id).await.unwrap();
+        let latest = s.list_summaries().await;
+        assert!(!latest.iter().any(|m| m.id == created[1].id));
+        let clone = latest.iter().find(|m| m.id == cloned.id).unwrap();
+        assert!(!clone.enabled && !clone.auto_start && !clone.login_fail_exit);
+        assert_eq!(Store::open(root).unwrap().list_summaries().await, latest);
+    }
+
     #[cfg(unix)]
     #[test]
     fn unsafe_existing_dir_not_chmodded() {

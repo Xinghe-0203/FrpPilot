@@ -3,12 +3,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use rand::{distributions::Alphanumeric, Rng};
 use std::{
+    collections::VecDeque,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
-        mpsc, Mutex,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -163,7 +164,7 @@ fn launch(data_dir: &Path, smoke_test: bool) -> Result<(Backend, Url), Box<dyn s
         .env("FRP_PILOT_DESKTOP_TOKEN", &token)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -175,7 +176,26 @@ fn launch(data_dir: &Path, smoke_test: bool) -> Result<(Backend, Url), Box<dyn s
     let mut child = cmd.spawn()?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().ok_or("missing service stdout")?;
+    let stderr = child.stderr.take().ok_or("missing service stderr")?;
     let backend = Backend { child, stdin };
+    let diagnostics = Arc::new(Mutex::new(VecDeque::<String>::new()));
+    let stderr_buffer = diagnostics.clone();
+    let redact = token.clone();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let sanitized: String = line
+                .replace(&redact, "<redacted>")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(300)
+                .collect();
+            let mut records = stderr_buffer.lock().unwrap();
+            if records.len() == 6 {
+                records.pop_front();
+            }
+            records.push_back(sanitized);
+        }
+    });
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut announced = false;
@@ -189,7 +209,21 @@ fn launch(data_dir: &Path, smoke_test: bool) -> Result<(Backend, Url), Box<dyn s
             // Continue draining stdout; never log the token or arbitrary service records.
         }
     });
-    let mut url = rx.recv_timeout(Duration::from_secs(25))?;
+    let mut url = match rx.recv_timeout(Duration::from_secs(25)) {
+        Ok(url) => url,
+        Err(error) => {
+            drop(backend);
+            let recent = diagnostics
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|s| !s.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| error.to_string());
+            return Err(std::io::Error::other(format!("本机服务未就绪：{recent}")).into());
+        }
+    };
     url.set_path("/bootstrap");
     url.query_pairs_mut().append_pair("token", &token);
     Ok((backend, url))
@@ -241,7 +275,9 @@ fn main() {
                 app.handle().exit(if result { 0 } else { 4 });
                 return Ok(());
             }
-            let dir = app.path().app_local_data_dir()?;
+            // Tauri/WebView may create its own app-local root with inherited
+            // ACLs. The daemon owns a dedicated child created with private ACLs.
+            let dir = app.path().app_local_data_dir()?.join("service");
             // The daemon creates/validates private persistent storage.
             let startup =
                 WebviewWindowBuilder::new(app, "startup", WebviewUrl::App("index.html".into()))
@@ -308,14 +344,16 @@ fn main() {
             thread::spawn(move || {
                 let (backend, url) = match launch(&dir, test) {
                     Ok(value) => value,
-                    Err(_) => {
+                    Err(error) => {
                         handle
                             .state::<ShutdownState>()
                             .starting
                             .store(false, Ordering::Release);
                         // Startup page explains retry; there is no leaked path or secret.
-                        let _ = startup.set_title("FRP Pilot - 启动失败");
+                        let message: String = error.to_string().chars().take(180).collect();
+                        let _ = startup.set_title(&format!("FRP Pilot - 启动失败：{message}"));
                         if test {
+                            eprintln!("Installed desktop launch failure: {message}");
                             handle.exit(2);
                         }
                         return;

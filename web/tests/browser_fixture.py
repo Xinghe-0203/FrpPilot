@@ -60,6 +60,10 @@ def main():
         errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
         page.goto(f'http://127.0.0.1:{server.server_port}/apps/pilot/')
         expect(page.get_by_role('heading',name='连接总览')).to_be_visible()
+        expect(page.get_by_text('服务已连接',exact=True)).to_be_visible()
+        page.wait_for_timeout(5000)
+        assert sum(path=='/runtime' for method,path in calls)>=2
+        assert sum(path=='/versions/installed' for method,path in calls)==1, calls
         page.get_by_role('button',name='新建连接').first.click()
         page.get_by_label('配置名称').fill('测试隧道')
         page.get_by_role('button',name='添加',exact=True).click()
@@ -72,7 +76,7 @@ def main():
         assert 'useCompression = true' in profiles[0]['config_toml']
         page.get_by_role('button',name='连接与隧道').click()
         page.get_by_role('button',name='启动',exact=True).click()
-        expect(page.get_by_text('已登录 FRPS',exact=True)).to_be_visible()
+        expect(page.locator('.profile-card').get_by_text('已登录 FRPS',exact=True)).to_be_visible()
         page.get_by_role('button',name='日志',exact=True).click()
         expect(page.get_by_text('fixture log, not actual FRP',exact=False)).to_be_visible()
         assert 'fixture-secret' not in page.locator('.log-box').inner_text()
@@ -85,6 +89,7 @@ def main():
         expect(page.get_by_role('heading',name='已安装版本')).to_be_visible()
         page.get_by_role('button',name='设置 / 关于').click()
         page.get_by_role('button',name='夜间模式').click()
+        page.get_by_role('tab',name='备份与更新').click()
         page.get_by_role('button',name='检查软件更新').click()
         expect(page.get_by_role('link',name='下载安装包')).to_have_attribute('href','https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/fixture.zip')
         page.get_by_label('选择 JSON 备份').set_input_files({'name':'fixture.json','mimeType':'application/json','buffer':json.dumps({'schema_version':1,'redacted':False,'profiles':[{'name':'Fixture restore','version':'0.72.1','enabled':True,'auto_start':True,'config_toml':'serverAddr="127.0.0.1"'}]}).encode()})
@@ -119,6 +124,10 @@ def main():
         expect(page.get_by_text('第 2 / 3 页')).to_be_visible()
         page.get_by_label('搜索连接').fill('extremely-long-unbroken-name')
         expect(page.get_by_text('显示 1 / 36 个连接')).to_be_visible()
+        page.set_viewport_size({'width':1280,'height':720})
+        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+        page.set_viewport_size({'width':900,'height':680})
+        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         page.set_viewport_size({'width':320,'height':720})
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         page.get_by_label('筛选连接状态').select_option('disabled')

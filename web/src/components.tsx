@@ -1,0 +1,619 @@
+import React, { useEffect, useRef, useState } from "react";
+import { Activity, Network, Search, X } from "lucide-react";
+import { api, enc, date, size, type Runtime, type Metrics } from "./api";
+import { connectionFilterOptions, type ConnectionFilter } from "./operations";
+export type Notice = { kind: "error" | "success"; text: string };
+export type Sample = { t: number; input: number; output: number };
+export function Badge({
+  children,
+  kind = "neutral",
+}: {
+  children: React.ReactNode;
+  kind?: string;
+}) {
+  return (
+    <span className={"badge " + kind}>
+      <span className="dot" />
+      {children}
+    </span>
+  );
+}
+export function Button({
+  children,
+  onClick,
+  kind = "",
+  disabled = false,
+  type = "button",
+}: {
+  children: React.ReactNode;
+  onClick?: () => void;
+  kind?: string;
+  disabled?: boolean;
+  type?: "button" | "submit";
+}) {
+  return (
+    <button
+      type={type}
+      disabled={disabled}
+      onClick={onClick}
+      className={"btn " + kind}
+    >
+      {children}
+    </button>
+  );
+}
+export function Empty({
+  icon: Icon = Network,
+  title,
+  detail,
+  action,
+}: {
+  icon?: any;
+  title: string;
+  detail: string;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div className="empty">
+      <Icon />
+      <strong>{title}</strong>
+      <p>{detail}</p>
+      {action}
+    </div>
+  );
+}
+export function Head({
+  title,
+  detail,
+  action,
+}: {
+  title: string;
+  detail: string;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div className="page-head">
+      <div>
+        <h1>{title}</h1>
+        <p>{detail}</p>
+      </div>
+      {action}
+    </div>
+  );
+}
+export function Card({
+  title,
+  subtitle,
+  action,
+  children,
+  className = "",
+}: {
+  title: string;
+  subtitle?: string;
+  action?: React.ReactNode;
+  children: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <section className={"card " + className}>
+      <div className="card-top">
+        <div>
+          <h2>{title}</h2>
+          {subtitle && <p className="small muted">{subtitle}</p>}
+        </div>
+        {action}
+      </div>
+      {children}
+    </section>
+  );
+}
+export function ConnectionTools({
+  query,
+  setQuery,
+  state,
+  setState,
+  counts,
+  total,
+}: {
+  query: string;
+  setQuery: (s: string) => void;
+  state: ConnectionFilter;
+  setState: (s: ConnectionFilter) => void;
+  counts: Record<ConnectionFilter, number>;
+  total: number;
+}) {
+  return (
+    <div className="connection-tools">
+      <div className="filter-grid">
+        <label className="search-field">
+          <Search size={16} />
+          <input
+            aria-label="搜索连接"
+            type="search"
+            placeholder="搜索名称、版本或配置 ID"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </label>
+        <select
+          className="select"
+          aria-label="筛选连接状态"
+          value={state}
+          onChange={(e) => setState(e.target.value as ConnectionFilter)}
+        >
+          {connectionFilterOptions.map(([key, label]) => (
+            <option value={key} key={key}>
+              {label} ({counts[key]})
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="line" style={{ justifyContent: "space-between" }}>
+        <p className="small muted" role="status">
+          显示 {total} / {counts.all} 个连接
+        </p>
+        {(query || state !== "all") && (
+          <button
+            className="text-button"
+            onClick={() => {
+              setQuery("");
+              setState("all");
+            }}
+          >
+            清除筛选
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+export function Pagination({
+  page,
+  total,
+  onPage,
+  limit,
+}: {
+  page: number;
+  total: number;
+  onPage: (p: number) => void;
+  limit: number;
+}) {
+  const pages = Math.ceil(total / limit);
+  if (pages <= 1) return null;
+  return (
+    <div className="pagination" aria-label="连接分页">
+      <Button disabled={page <= 0} onClick={() => onPage(page - 1)}>
+        上一页
+      </Button>
+      <span className="muted small">
+        第 {page + 1} / {pages} 页
+      </span>
+      <Button disabled={page >= pages - 1} onClick={() => onPage(page + 1)}>
+        下一页
+      </Button>
+    </div>
+  );
+}
+export function Field({
+  label,
+  children,
+  help,
+  full = false,
+}: {
+  label: string;
+  children: React.ReactNode;
+  help?: string;
+  full?: boolean;
+}) {
+  return (
+    <label className={"field " + (full ? "full" : "")}>
+      <span>{label}</span>
+      {children}
+      {help && <small>{help}</small>}
+    </label>
+  );
+}
+export function Status({ runtime }: { runtime?: Runtime }) {
+  if (!runtime) return <Badge>无运行记录</Badge>;
+  const cs = runtime.connection_state;
+  if (cs) {
+    return (
+      <Badge
+        kind={
+          cs === "connected"
+            ? "good"
+            : cs === "failed"
+              ? "danger"
+              : ["connecting", "reconnecting"].includes(cs)
+                ? "warn"
+                : "neutral"
+        }
+      >
+        {(
+          {
+            idle: "未连接",
+            connecting: "正在登录",
+            connected: "已登录 FRPS",
+            reconnecting: "正在重连",
+            failed: "连接失败",
+          } as Record<string, string>
+        )[cs] ?? cs}
+      </Badge>
+    );
+  }
+  if (runtime.process_ready) return <Badge kind="good">进程就绪</Badge>;
+  const st = runtime.state.toLowerCase();
+  return (
+    <Badge
+      kind={
+        ["failed", "error", "crashed"].includes(st)
+          ? "danger"
+          : st === "starting"
+            ? "warn"
+            : "neutral"
+      }
+    >
+      {(
+        {
+          stopped: "已停止",
+          starting: "启动中",
+          running: "进程运行",
+          stopping: "停止中",
+          failed: "失败",
+          error: "异常",
+          crashed: "已退出",
+        } as Record<string, string>
+      )[st] ?? runtime.state}
+    </Badge>
+  );
+}
+export function ProcessStatus({ state }: { state?: string }) {
+  const st = state?.toLowerCase() ?? "stopped";
+  return (
+    <Badge
+      kind={
+        st === "running"
+          ? "good"
+          : ["starting", "stopping"].includes(st)
+            ? "warn"
+            : ["failed", "error", "crashed", "exited"].includes(st)
+              ? "danger"
+              : "neutral"
+      }
+    >
+      {(
+        {
+          stopped: "进程已停止",
+          running: "进程运行",
+          starting: "进程启动",
+          stopping: "进程停止中",
+          failed: "进程失败",
+          error: "进程异常",
+          crashed: "进程退出",
+          exited: "进程退出",
+        } as Record<string, string>
+      )[st] ?? st}
+    </Badge>
+  );
+}
+export function Modal({
+  title,
+  onClose,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  const el = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const prior = document.activeElement as HTMLElement;
+    const first = el.current?.querySelector<HTMLElement>(
+      "button,input,select,textarea,[tabindex]",
+    );
+    first?.focus();
+    const listener = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+      if (e.key === "Tab") {
+        const a = Array.from(
+          el.current?.querySelectorAll<HTMLElement>(
+            "button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href]",
+          ) ?? [],
+        );
+        if (!a.length) return;
+        const i = a.indexOf(document.activeElement as HTMLElement);
+        if (e.shiftKey && i <= 0) {
+          e.preventDefault();
+          a.at(-1)?.focus();
+        } else if (!e.shiftKey && i === a.length - 1) {
+          e.preventDefault();
+          a[0]?.focus();
+        }
+      }
+    };
+    document.addEventListener("keydown", listener);
+    return () => {
+      document.removeEventListener("keydown", listener);
+      prior?.focus();
+    };
+  }, []);
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        if (e.currentTarget === e.target) onClose();
+      }}
+    >
+      <div
+        ref={el}
+        className="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+      >
+        <div className="modal-header">
+          <h2>{title}</h2>
+          <button className="icon-btn" onClick={onClose} aria-label="关闭">
+            <X size={18} />
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+export function ClientRegistry({ id }: { id: string }) {
+  const [open, setOpen] = useState(false),
+    [snapshot, setSnapshot] = useState<{
+      source: string;
+      sampled_at: number;
+      warning?: string;
+      proxies: {
+        name: string;
+        proxy_type?: string;
+        type?: string;
+        status: string;
+      }[];
+    } | null>(null),
+    [error, setError] = useState("");
+  useEffect(() => {
+    if (!open) return;
+    const ctrl = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const run = async () => {
+      try {
+        const v = await api<NonNullable<typeof snapshot>>(
+          "/profiles/" + enc(id) + "/client-status",
+          "GET",
+          undefined,
+          ctrl.signal,
+        );
+        if (!ctrl.signal.aborted) {
+          setSnapshot(v);
+          setError("");
+        }
+      } catch (e) {
+        if (!ctrl.signal.aborted) {
+          setSnapshot(null);
+          setError(String(e));
+        }
+      }
+      if (!ctrl.signal.aborted) timer = setTimeout(run, 7000);
+    };
+    void run();
+    return () => {
+      ctrl.abort();
+      clearTimeout(timer);
+    };
+  }, [id, open]);
+  return (
+    <div
+      style={{
+        borderTop: "1px solid var(--border)",
+        paddingTop: 13,
+        marginTop: 12,
+      }}
+    >
+      <div className="line" style={{ justifyContent: "space-between" }}>
+        <div>
+          <strong>客户端代理注册状态</strong>
+          <p className="small muted">
+            来自本地 frpc 管理接口；不代表公网端到端转发已验证。
+          </p>
+        </div>
+        <Button kind="ghost" onClick={() => setOpen(!open)}>
+          {open ? "收起" : "查看实时状态"}
+        </Button>
+      </div>
+      {open && (
+        <div style={{ marginTop: 12 }}>
+          {error && <p className="banner error">{error}</p>}
+          {snapshot?.warning && (
+            <p className="banner">{monitorNote(snapshot.warning)}</p>
+          )}
+          {snapshot ? (
+            <>
+              <p className="small muted">
+                采样时间：{date(snapshot.sampled_at)}
+              </p>
+              {snapshot.proxies.length ? (
+                <div className="table-wrap">
+                  <table className="table">
+                    <thead>
+                      <tr>
+                        <th>代理</th>
+                        <th>类型</th>
+                        <th>客户端报告状态</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {snapshot.proxies.map((v, i) => (
+                        <tr key={v.name + i}>
+                          <td>{v.name}</td>
+                          <td>{v.proxy_type || v.type || "—"}</td>
+                          <td>
+                            <Badge
+                              kind={
+                                ["running", "online"].includes(
+                                  v.status.toLowerCase(),
+                                )
+                                  ? "good"
+                                  : "neutral"
+                              }
+                            >
+                              {v.status}
+                            </Badge>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <p className="small muted">接口暂未返回代理注册信息。</p>
+              )}
+            </>
+          ) : (
+            <p className="small muted">等待实时状态采样…</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+export function monitorNote(text?: string | null) {
+  if (!text) return "";
+  if (text.startsWith("Counters are FRPS-reported"))
+    return "FRPS 上报的累计流量；重启可能归零，TCP 可能在连接关闭后记账。直连 XTCP 不经过 FRPS，未知值不是零。非实时速率。";
+  if (text.startsWith("Configure an authorized FRPS"))
+    return "尚未设置 FRPS 监控源。";
+  if (text.startsWith("FRPC admin status reports"))
+    return "此状态仅表示客户端代理注册情况，不代表实际端到端转发成功。";
+  if (text.includes("The managed FRP admin listener is not ready"))
+    return "客户端管理接口尚未就绪。";
+  if (text.startsWith("Imported profiles have new IDs"))
+    return "导入配置已分配新 ID 且处于禁用状态；启用前请检查配置并安装匹配核心。";
+  return text;
+}
+export function TrafficChart({ samples }: { samples: Sample[] }) {
+  if (samples.length < 2)
+    return (
+      <Empty
+        icon={Activity}
+        title="等待有效采样"
+        detail="连接 FRPS 监控后，至少两次有效读数即可生成实际流量趋势。"
+      />
+    );
+  const w = 640,
+    h = 164,
+    left = 57,
+    right = 15,
+    top = 11,
+    bottom = 24,
+    max = Math.max(1, ...samples.flatMap((s) => [s.input, s.output])),
+    first = samples[0].t,
+    last = samples.at(-1)!.t;
+  const x = (s: Sample, i: number) =>
+    left +
+    (last > first ? (s.t - first) / (last - first) : i / (samples.length - 1)) *
+      (w - left - right);
+  const y = (s: Sample, k: "input" | "output") =>
+    h - bottom - (s[k] / max) * (h - top - bottom);
+  const series = (k: "input" | "output") =>
+    samples.map((s, i) => x(s, i) + "," + y(s, k)).join(" ");
+  return (
+    <>
+      <svg
+        className="chart"
+        role="img"
+        aria-label="服务器累计流量采样趋势，入站实线，出站虚线"
+        viewBox={`0 0 ${w} ${h}`}
+      >
+        {[0, 0.5, 1].map((v) => {
+          const yy = h - bottom - v * (h - top - bottom);
+          return (
+            <g key={v}>
+              <line
+                className="gridline"
+                x1={left}
+                x2={w - right}
+                y1={yy}
+                y2={yy}
+              />
+              <text x={left - 7} y={yy + 3} textAnchor="end">
+                {size(v * max)}
+              </text>
+            </g>
+          );
+        })}
+        <polygon
+          className="area-in"
+          points={`${x(samples[0], 0)},${h - bottom} ${series("input")} ${x(samples.at(-1)!, samples.length - 1)},${h - bottom}`}
+        />
+        <polyline
+          className="line-in"
+          points={series("input")}
+          strokeWidth="2.7"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          fill="none"
+        />
+        <polyline
+          className="line-out"
+          points={series("output")}
+          strokeWidth="2"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          fill="none"
+        />
+        {samples.length <= 16 &&
+          samples.map((s, i) => (
+            <g key={s.t + i}>
+              <circle
+                cx={x(s, i)}
+                cy={y(s, "input")}
+                r="3"
+                fill="var(--panel)"
+                stroke="var(--chart-in)"
+                strokeWidth="1.8"
+              />
+              <rect
+                x={x(s, i) - 1.7}
+                y={y(s, "output") - 1.7}
+                width="3.4"
+                height="3.4"
+                fill="var(--chart-out)"
+                transform={`rotate(45 ${x(s, i)} ${y(s, "output")})`}
+              />
+              <title>
+                {new Date(s.t).toLocaleTimeString("zh-CN")} · 入站{" "}
+                {size(s.input)} · 出站 {size(s.output)}
+              </title>
+            </g>
+          ))}
+        <text x={left} y={h - 5}>
+          {new Date(first).toLocaleTimeString("zh-CN")}
+        </text>
+        <text x={w - right} y={h - 5} textAnchor="end">
+          {new Date(last).toLocaleTimeString("zh-CN")}
+        </text>
+      </svg>
+      <div className="chart-legend">
+        <span>
+          <span className="legend-line" /> 入站累计
+        </span>
+        <span>
+          <span className="legend-line out" /> 出站累计
+        </span>
+      </div>
+    </>
+  );
+}
+export function sum(
+  m: Metrics | null,
+  k: "traffic_in_bytes" | "traffic_out_bytes" | "current_connections",
+) {
+  const rows = m?.proxies;
+  if (!rows?.length || rows.some((p) => p[k] == null)) return null;
+  return rows.reduce((a, b) => a + (b[k] ?? 0), 0);
+}

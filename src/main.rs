@@ -67,7 +67,7 @@ struct App {
     update_mode: app_updates::UpdateMode,
     shutdown: watch::Sender<bool>,
     mutation: Arc<Mutex<()>>,
-    download: Arc<RwLock<DownloadState>>,
+    download: watch::Sender<DownloadState>,
     metrics: Arc<RwLock<Option<metrics::MetricsConfig>>>,
     metrics_cache: Arc<Mutex<Option<(Instant, Value)>>>,
 }
@@ -192,7 +192,7 @@ async fn bootstrap(
 }
 async fn list_profiles(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
     guard(&a, &h, false)?;
-    response(a.store.list().await.into_iter().map(|p|json!({"id":p.id,"name":p.name,"enabled":p.enabled,"auto_start":p.auto_start,"version":p.version})).collect::<Vec<_>>())
+    response(a.store.list_summaries().await)
 }
 async fn get_profile(
     State(a): State<App>,
@@ -356,10 +356,10 @@ async fn runtime(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
     guard(&a, &h, false)?;
     let current = a.supervisor.statuses().await;
     let mut all = current;
-    for p in a.store.list().await {
+    for p in a.store.list_summaries().await {
         if !all.iter().any(|s| s.profile_id == p.id) {
             let mut status = RuntimeStatus::stopped(&p.id);
-            status.login_fail_exit = config::login_fail_exit(&p.config_toml).unwrap_or(true);
+            status.login_fail_exit = p.login_fail_exit;
             all.push(status);
         }
     }
@@ -386,7 +386,68 @@ async fn releases(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> 
 }
 async fn versions_status(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
     guard(&a, &h, false)?;
-    response(a.download.read().await.clone())
+    response(a.download.borrow().clone())
+}
+
+/// Reserve exactly one manager-owned installation. Reservation and task spawn
+/// have no await between them; HTTP cancellation cannot strand "downloading".
+/// A detached finalizer also converts an unexpected worker panic into an error.
+fn launch_download<F>(
+    state: &watch::Sender<DownloadState>,
+    shutdown: &watch::Sender<bool>,
+    work: F,
+) -> Option<tokio::sync::oneshot::Receiver<Result<versions::InstalledVersion>>>
+where
+    F: std::future::Future<Output = Result<versions::InstalledVersion>> + Send + 'static,
+{
+    if *shutdown.borrow() {
+        return None;
+    }
+    if !state.send_if_modified(|d| {
+        if d.state == "downloading" {
+            return false;
+        }
+        *d = DownloadState {
+            state: "downloading".into(),
+            message: None,
+        };
+        true
+    }) {
+        return None;
+    }
+    let state = state.clone();
+    let shutdown = shutdown.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result=tokio::spawn(async move{
+            tokio::select!{biased;_=cancelled(&shutdown)=>Err(anyhow!("Download cancelled during shutdown")),v=work=>v}
+        }).await.unwrap_or_else(|_|Err(anyhow!("FRP installation worker ended unexpectedly")));
+        state.send_replace(match &result {
+            Ok(x) => DownloadState {
+                state: "ready".into(),
+                message: Some(format!("Installed official frpc {}", x.version)),
+            },
+            Err(e) => DownloadState {
+                state: "error".into(),
+                message: Some(e.to_string()),
+            },
+        });
+        let _ = tx.send(result);
+    });
+    Some(rx)
+}
+fn begin_install(
+    a: &App,
+    version: String,
+) -> Option<tokio::sync::oneshot::Receiver<Result<versions::InstalledVersion>>> {
+    let versions = a.versions.clone();
+    launch_download(&a.download, &a.shutdown, async move {
+        versions.install(&version).await
+    })
+}
+async fn wait_for_download(state: &watch::Sender<DownloadState>) {
+    let mut rx = state.subscribe();
+    let _ = rx.wait_for(|s| s.state != "downloading").await;
 }
 async fn install_version(
     State(a): State<App>,
@@ -394,31 +455,23 @@ async fn install_version(
     Json(i): Json<Install>,
 ) -> ApiResult<Json<Value>> {
     guard(&a, &h, true)?;
-    {
-        let mut d = a.download.write().await;
-        if d.state == "downloading" {
-            return Err(ApiError(
+    let done = begin_install(&a, i.version).ok_or_else(|| {
+        if *a.shutdown.borrow() {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Service is shutting down".into(),
+            )
+        } else {
+            ApiError(
                 StatusCode::CONFLICT,
                 "A frpc download is already in progress".into(),
-            ));
+            )
         }
-        *d = DownloadState {
-            state: "downloading".into(),
-            message: None,
-        };
-    }
-    let v = tokio::select! {v=a.versions.install(&i.version)=>v,_=cancelled(&a.shutdown)=>Err(anyhow!("Download cancelled during shutdown"))};
-    *a.download.write().await = match &v {
-        Ok(x) => DownloadState {
-            state: "ready".into(),
-            message: Some(format!("Installed official frpc {}", x.version)),
-        },
-        Err(e) => DownloadState {
-            state: "error".into(),
-            message: Some(e.to_string()),
-        },
-    };
-    response(v?)
+    })?;
+    response(
+        done.await
+            .map_err(|_| anyhow!("FRP installation completion unavailable"))??,
+    )
 }
 async fn remove_version(
     State(a): State<App>,
@@ -429,7 +482,7 @@ async fn remove_version(
     let _g = a.mutation.lock().await;
     ensure_running(&a)?;
     if a.store
-        .list()
+        .list_summaries()
         .await
         .iter()
         .any(|p| p.version == version || p.version == "latest")
@@ -569,38 +622,19 @@ fn router(a: App) -> Router {
   .layer(SetResponseHeaderLayer::overriding(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'")))
 }
 async fn startup(a: App, auto_download: bool) {
-    if auto_download
-        && a.versions
-            .installed()
-            .await
-            .map(|v| v.is_empty())
-            .unwrap_or(false)
-    {
-        {
-            let mut d = a.download.write().await;
-            if d.state == "downloading" {
-                return;
-            }
-            *d = DownloadState {
-                state: "downloading".into(),
-                message: Some("Downloading latest official frpc".into()),
-            };
+    // An interactive install can win the startup race. Wait for that manager-
+    // owned job rather than returning early and skipping every auto-start profile.
+    tokio::select! {_=wait_for_download(&a.download)=>{},_=cancelled(&a.shutdown)=>return}
+    if auto_download && a.versions.installed().await.is_ok_and(|v| v.is_empty()) {
+        if let Some(done) = begin_install(&a, "latest".into()) {
+            tokio::select! {_=done=>{},_=cancelled(&a.shutdown)=>return}
+        } else {
+            tokio::select! {_=wait_for_download(&a.download)=>{},_=cancelled(&a.shutdown)=>return}
         }
-        let v = tokio::select! {v=a.versions.install("latest")=>v,_=cancelled(&a.shutdown)=>return};
-        *a.download.write().await = match v {
-            Ok(v) => DownloadState {
-                state: "ready".into(),
-                message: Some(format!("Installed official frpc {}", v.version)),
-            },
-            Err(e) => DownloadState {
-                state: "error".into(),
-                message: Some(e.to_string()),
-            },
-        };
     }
     for p in a
         .store
-        .list()
+        .list_summaries()
         .await
         .into_iter()
         .filter(|p| p.enabled && p.auto_start)
@@ -763,10 +797,11 @@ async fn main() -> Result<()> {
             app_updates::UpdateMode::Web
         },
         mutation: Arc::new(Mutex::new(())),
-        download: Arc::new(RwLock::new(DownloadState {
+        download: watch::channel(DownloadState {
             state: "idle".into(),
             message: None,
-        })),
+        })
+        .0,
         metrics: Arc::new(RwLock::new(metrics)),
         metrics_cache: Arc::new(Mutex::new(None)),
     };
@@ -827,6 +862,13 @@ async fn main() -> Result<()> {
     }
     background.abort();
     let _ = background.await;
+    // The detached installer observes shutdown even if its HTTP waiter vanished.
+    if tokio::time::timeout(Duration::from_secs(5), wait_for_download(&a.download))
+        .await
+        .is_err()
+    {
+        tracing::warn!("Download finalization deadline exceeded; continuing process cleanup");
+    }
     let _g = tokio::time::timeout(Duration::from_secs(8), a.mutation.lock())
         .await
         .context("mutation drain deadline exceeded")?;
@@ -835,4 +877,80 @@ async fn main() -> Result<()> {
         .context("process cleanup deadline exceeded")??;
     drop(lock);
     server_result
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+    fn installed() -> versions::InstalledVersion {
+        versions::InstalledVersion {
+            version: "0.72.1".into(),
+            installed_at: 1,
+            sha256: "ab".repeat(32),
+        }
+    }
+    #[tokio::test]
+    async fn cancelled_waiter_does_not_strand_download_and_retry_works() {
+        let state = watch::channel(DownloadState {
+            state: "idle".into(),
+            message: None,
+        })
+        .0;
+        let shutdown = watch::channel(false).0;
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let waiter = launch_download(&state, &shutdown, async move {
+            wait.await.unwrap();
+            Ok(installed())
+        })
+        .unwrap();
+        drop(waiter);
+        assert_eq!(state.borrow().state, "downloading");
+        assert!(launch_download(&state, &shutdown, async { Ok(installed()) }).is_none());
+        let startup_wait = tokio::spawn({
+            let state = state.clone();
+            async move { wait_for_download(&state).await }
+        });
+        assert!(!startup_wait.is_finished());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), startup_wait)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.borrow().state, "ready");
+        let retry =
+            launch_download(&state, &shutdown, async { Err(anyhow!("retry fixture")) }).unwrap();
+        assert!(retry.await.unwrap().is_err());
+        assert_eq!(state.borrow().state, "error");
+        assert!(
+            launch_download(&state, &shutdown, async { Ok(installed()) })
+                .unwrap()
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+    #[tokio::test]
+    async fn shutdown_cancels_owned_install_even_when_waiter_is_dropped() {
+        let state = watch::channel(DownloadState {
+            state: "idle".into(),
+            message: None,
+        })
+        .0;
+        let shutdown = watch::channel(false).0;
+        drop(launch_download(&state, &shutdown, std::future::pending()).unwrap());
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), wait_for_download(&state))
+            .await
+            .unwrap();
+        assert_eq!(state.borrow().state, "error");
+        assert!(
+            state
+                .borrow()
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("shutdown")
+        );
+        assert!(launch_download(&state, &shutdown, async { Ok(installed()) }).is_none());
+    }
 }

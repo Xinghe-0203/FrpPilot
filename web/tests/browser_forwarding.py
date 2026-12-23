@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
       with socket.create_connection(('127.0.0.1',port),1):return True
    eventually(lambda: can_connect(ap))
    with sync_playwright() as p:
-    b=p.chromium.launch(executable_path=os.environ.get('CHROMIUM','/usr/bin/chromium'),args=['--no-sandbox']);page=b.new_page(viewport={'width':1440,'height':1000});errs=[];page.on('pageerror',lambda e:errs.append(str(e)))
+    b=p.chromium.launch(executable_path=os.environ.get('CHROMIUM','/usr/bin/chromium'),args=['--no-sandbox']);page=b.new_page(viewport={'width':1440,'height':900});errs=[];page.on('pageerror',lambda e:errs.append(str(e)))
     page.goto(f'http://127.0.0.1:{ap}/');page.get_by_label('管理员密码').fill(pw);page.get_by_role('button',name='登录',exact=True).click();expect(page.get_by_role('heading',name='连接总览')).to_be_visible()
     def api(path,method='GET',data=None):
       return page.evaluate("""async ([path,method,data])=>{const s=await (await fetch('/api/v1/session')).json();const headers={'Content-Type':'application/json','X-CSRF-Token':s.csrf_token};const r=await fetch('/api/v1'+path,{method,headers,...(data===null?{}:{body:JSON.stringify(data)})});const v=await r.json();if(!r.ok)throw Error(v.error);return v}""",[path,method,data])
@@ -33,8 +33,9 @@ with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
       s.settimeout(4);s.sendall(payload);buf=b''
       while len(buf)<len(payload):buf+=s.recv(65536)
       return buf==payload
-    eventually(forward);eventually(lambda: api('/metrics').get('proxies'));expect(page.get_by_text('已登录 FRPS',exact=True)).to_be_visible(timeout=20000)
+    eventually(forward);eventually(lambda: api('/metrics').get('proxies'));expect(page.locator('.profile-card').get_by_text('已登录 FRPS',exact=True)).to_be_visible(timeout=20000)
     page.get_by_role('button',name='查看实时状态').click();expect(page.get_by_text('loopback-echo',exact=True)).to_be_visible(timeout=20000)
+    if page.get_by_role('button',name='关闭通知').is_visible(): page.get_by_role('button',name='关闭通知').click()
     page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'connections.png'),full_page=True)
     page.get_by_role('button',name='总览',exact=True).click();expect(page.get_by_text('loopback-echo',exact=True)).to_be_visible(timeout=30000);page.wait_for_timeout(12000);forward();page.wait_for_timeout(12000)
     stats=api('/metrics');assert any(x['traffic_in_bytes']>0 and x['traffic_out_bytes']>0 for x in stats['proxies']);page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'overview.png'),full_page=True)
@@ -42,7 +43,7 @@ with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
     page.get_by_role('button',name='切换明暗主题').click();page.get_by_role('button',name='FRP 版本').click();expect(page.get_by_text('0.72.1',exact=True).first).to_be_visible();page.wait_for_timeout(4000);page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'versions.png'),full_page=True)
     page.get_by_role('button',name='运行日志').click();page.wait_for_timeout(2500);assert page.locator('.log-box').inner_text().find(tok)<0 and page.locator('.log-box').inner_text().find(pw)<0;page.evaluate('window.scrollTo(0,0)');page.screenshot(path=str(dest/'logs.png'))
     page.get_by_role('button',name='设置 / 关于').click()
-    expect(page.get_by_role('heading',name='备份与恢复')).to_be_visible()
+    page.get_by_role('tab',name='备份与更新').click();expect(page.get_by_role('heading',name='备份与恢复')).to_be_visible()
     with page.expect_download() as download:
      page.get_by_role('button',name='脱敏模板').click()
     dl=download.value;assert dl.suggested_filename.endswith('template.json')

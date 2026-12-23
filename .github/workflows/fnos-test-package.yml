@@ -3,15 +3,18 @@ on:
   workflow_dispatch:
     inputs:
       fnpack_version:
-        description: Official fnpack version (verify vendor download first)
+        description: Official fnpack version (verify source and checksum)
+        default: '1.3.4'
         required: true
         type: string
       fnpack_amd64_sha256:
-        description: Verified vendor fnpack Linux amd64 SHA256
+        description: Operator-verified or locally observed pinned fnpack amd64 SHA256
+        default: 'f1c8579c161b4dea79cbe193343a32a52b238a77312c73ade7672880408a0269'
         required: true
         type: string
       fnpack_arm64_sha256:
-        description: Verified vendor fnpack Linux arm64 SHA256
+        description: Operator-verified or locally observed pinned fnpack arm SHA256
+        default: '443a8020576e415f753f1e9ef672ab168b00c9de8530f50d25fd8707797190ce'
         required: true
         type: string
 permissions:
@@ -24,10 +27,12 @@ jobs:
           - runner: ubuntu-24.04
             platform: x86
             arch: amd64
+            fnpack_suffix: amd64
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-24.04-arm
             platform: arm
             arch: arm64
+            fnpack_suffix: arm
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -50,11 +55,11 @@ jobs:
           python packaging/check_runtime.py target/release/frp-pilot
           python tests/loopback_e2e.py --pilot target/release/frp-pilot
           packaging/fnos/test-lifecycle.sh target/release/frp-pilot
-      - name: Download explicitly verified official fnpack
+      - name: Download official fnpack and verify pinned checksum
         env:
           PACK_VERSION: ${{ inputs.fnpack_version }}
           PACK_DIGEST: ${{ matrix.arch == 'amd64' && inputs.fnpack_amd64_sha256 || inputs.fnpack_arm64_sha256 }}
-          PACK_ARCH: ${{ matrix.arch }}
+          PACK_ARCH: ${{ matrix.fnpack_suffix }}
         run: |
           set -euo pipefail
           [[ "$PACK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -70,7 +75,17 @@ jobs:
           set -eu
           version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
           packaging/fnos/build.sh target/release/frp-pilot "${{ matrix.platform }}" "$version" out
+      - name: Record verified build result (no public unsigned package)
+        run: |
+          (cd out; sha256sum -c *.sha256)
+          {
+            echo 'Unsigned fnpack format proof passed. This is not NAS acceptance or a signed release.'
+            echo '```'
+            cat out/*.sha256
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # official v4
+        if: github.event.repository.private == true
         with:
           name: fnos-unsigned-test-${{ matrix.platform }}
           path: out/*

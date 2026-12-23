@@ -87,6 +87,7 @@ transport.useEncryption = false
 - [配置、版本切换与故障回退](docs/configuration.md)
 - [连接状态、监控与流量统计](docs/monitoring.md)
 - [安全与故障处理](docs/security.md)
+- [依赖安全审计与发布规则](docs/dependency-audit.md)
 - [架构、开发构建与真实测试](docs/development.md)
 
 <details>

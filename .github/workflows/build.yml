@@ -9,7 +9,7 @@ permissions:
   contents: read
 concurrency:
   group: native-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 jobs:
   native:
     strategy:
@@ -94,10 +94,12 @@ jobs:
           test -f "$deb"
           test "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)"
           sudo apt-get install -y "$PWD/$deb"
-          timeout 180s dbus-run-session -- xvfb-run -a frp-pilot-desktop --smoke-test
-          timeout 180s dbus-run-session -- xvfb-run -a frp-pilot-desktop --autostart-test
+          test -x /usr/bin/frp-pilot
+          python packaging/check_runtime.py /usr/bin/frp-pilot
+          timeout 180s xvfb-run -a dbus-run-session -- env LIBGL_ALWAYS_SOFTWARE=1 frp-pilot-desktop --smoke-test
+          timeout 180s xvfb-run -a dbus-run-session -- env LIBGL_ALWAYS_SOFTWARE=1 frp-pilot-desktop --autostart-test
           sudo apt-get install -y --reinstall "$PWD/$deb"
-          timeout 180s dbus-run-session -- xvfb-run -a frp-pilot-desktop --smoke-test
+          timeout 180s xvfb-run -a dbus-run-session -- env LIBGL_ALWAYS_SOFTWARE=1 frp-pilot-desktop --smoke-test
           package="$(dpkg-deb -f "$deb" Package)"
           sudo apt-get remove -y "$package"
           if command -v frp-pilot-desktop; then echo "desktop executable left after uninstall"; exit 1; fi
@@ -149,6 +151,10 @@ jobs:
           if($p.ExitCode -ne 0){throw "Install failed"}
           $exe=Join-Path $dest 'frp-pilot-desktop.exe'
           if(-not(Test-Path $exe)){throw "Launcher not installed"}
+          $sidecar=Join-Path $dest 'frp-pilot.exe'
+          if(-not(Test-Path $sidecar)){throw "Manager sidecar not installed"}
+          python packaging/check_runtime.py $sidecar
+          if($LASTEXITCODE -ne 0){throw "Installed manager sidecar smoke failed"}
           $machineBytes=[IO.File]::ReadAllBytes($exe)
           $peOffset=[BitConverter]::ToInt32($machineBytes,0x3c)
           $machine=[BitConverter]::ToUInt16($machineBytes,$peOffset+4)
