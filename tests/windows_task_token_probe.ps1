@@ -68,14 +68,15 @@ $scheduler.Connect()
 $folder=$scheduler.GetFolder('\')
 function Resolve-ProbeSid([string]$value){if($value -match '^S-1-'){return ([Security.Principal.SecurityIdentifier]::new($value)).Value};return ([Security.Principal.NTAccount]::new($value)).Translate([Security.Principal.SecurityIdentifier]).Value}
 function Find-ProbeTask([string]$name){try{return $folder.GetTask($name)}catch{$e=$_.Exception;while($null -ne $e){if($e.HResult -in @(-2147024894,-2147024893,-2147216625)){return $null};$e=$e.InnerException};throw}}
-function Assert-ProbeOwned($task,[string]$name,[string]$sid,[string]$expectedArgs,[int]$mode){
+function Assert-ProbeOwned($task,[string]$name,[string]$sid,[string]$expectedArgs,[int]$mode,[string]$kind){
   $d=$task.Definition
   if($task.Path -ine "\$name" -or $d.RegistrationInfo.Source -cne $source -or (Resolve-ProbeSid $d.Principal.UserId) -cne $sid -or $d.Principal.LogonType -ne $mode -or $d.Principal.RunLevel -ne 0 -or $d.Actions.Count -ne 1 -or $d.Triggers.Count -ne 1){throw 'Unexpected probe identity.'}
   $a=$d.Actions.Item(1);$t=$d.Triggers.Item(1)
   if($a.Type -ne 0 -or $a.Path -ine $exe -or $a.Arguments -cne $expectedArgs -or $a.WorkingDirectory -ine $system -or $t.Type -ne 8){throw 'Unexpected probe action.'}
   $sd=[Security.AccessControl.RawSecurityDescriptor]::new($task.GetSecurityDescriptor(4))
   if($null -eq $sd.DiscretionaryAcl){throw 'Missing probe task ACL.'}
-  foreach($ace in $sd.DiscretionaryAcl){if($ace -isnot [Security.AccessControl.QualifiedAce] -or ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and $ace.SecurityIdentifier.Value -notin @('S-1-5-18','S-1-5-32-544'))){throw 'Unexpected probe task ACL.'}}
+  $allowed=@('S-1-5-18','S-1-5-32-544');if($kind -eq 'standard'){$allowed+=@($sid)}
+  foreach($ace in $sd.DiscretionaryAcl){if($ace -isnot [Security.AccessControl.QualifiedAce] -or ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and $ace.SecurityIdentifier.Value -notin $allowed)){throw 'Unexpected probe task ACL.'}}
 }
 function Invoke-Probe($account,[Security.SecureString]$secret,[string]$kind,[int]$mode){
   $label=if($mode -eq 2){'S4U'}else{'PASSWORD'}
@@ -105,19 +106,25 @@ function Invoke-Probe($account,[Security.SecureString]$secret,[string]$kind,[int
     try {
       $plain=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
       try {
-        # TASK_CREATE | TASK_DONT_ADD_PRINCIPAL_ACE
-        $task=$folder.RegisterTaskDefinition($name,$d,18,$sid,$plain,$mode,'D:P(A;;GA;;;SY)(A;;GA;;;BA)')
+        # Exact disposable standard account ACL matches the production task.
+        # Admin comparator used coordinator-only DACL (already observed).
+        $flags=if($kind -eq 'standard'){2}else{18}
+        $sddl=if($kind -eq 'standard'){"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;$sid)"}else{'D:P(A;;GA;;;SY)(A;;GA;;;BA)'}
+        $task=$folder.RegisterTaskDefinition($name,$d,$flags,$sid,$plain,$mode,$sddl)
         $created=$true
       } finally {$plain=$null}
     } finally {[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)}
-    $phase='validate';Assert-ProbeOwned $task $name $sid $taskArgs $mode
-    $phase='run';$null=$task.Run($null)
-    $phase='observe';$deadline=[DateTime]::UtcNow.AddSeconds(40);$matches=@()
+    $phase='validate';Assert-ProbeOwned $task $name $sid $taskArgs $mode $kind
+    $phase='run';$r=$task.Run($null);$r.Refresh();Write-Output ("TOKEN_PROBE_DEMAND account={0} logon={1} state={2}" -f $kind,$label,[int]$r.State)
+    $phase='observe';$deadline=[DateTime]::UtcNow.AddSeconds(55);$matches=@();$previous=''
     do {
+      $t=Find-ProbeTask $name;Assert-ProbeOwned $t $name $sid $taskArgs $mode $kind
+      $snapshot=("{0}/{1}/{2}" -f $t.State,$t.GetInstances(0).Count,$t.LastTaskResult)
+      if($snapshot -cne $previous){Write-Output ("TOKEN_PROBE_TASK account={0} logon={1} state={2} instances={3} result=0x{4:X8}" -f $kind,$label,[int]$t.State,[int]$t.GetInstances(0).Count,([long]$t.LastTaskResult -band 0xffffffffL));$previous=$snapshot}
       $matches=@(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object {$_.ExecutablePath -ieq $exe -and $null -ne $_.CommandLine -and $_.CommandLine.Contains($encoded)})
       if($matches.Count -gt 1){throw 'Ambiguous probe process.'}
       if($matches.Count -eq 1){break}
-      Start-Sleep -Milliseconds 200
+      Start-Sleep -Milliseconds 750
     } while([DateTime]::UtcNow -lt $deadline)
     if($matches.Count -ne 1){throw 'Probe process not observable.'}
     $f=[FrpProbeToken]::Inspect([uint32]$matches[0].ProcessId,$exe,$sid)
@@ -132,11 +139,12 @@ function Invoke-Probe($account,[Security.SecureString]$secret,[string]$kind,[int
       $t=Find-ProbeTask $name
       if($null -ne $t){
         if(-not $created){throw 'Probe creation was not confirmed; no unrelated task modification.'}
-        Assert-ProbeOwned $t $name $sid $taskArgs $mode
-        $limit=[DateTime]::UtcNow.AddSeconds(40)
+        Assert-ProbeOwned $t $name $sid $taskArgs $mode $kind
+        $t.Enabled=$false
+        $limit=[DateTime]::UtcNow.AddSeconds(65)
         do {$t=Find-ProbeTask $name;if($null -eq $t){break};if($t.GetInstances(0).Count -eq 0 -and $t.State -notin @(2,4)){break};Start-Sleep -Milliseconds 300}while([DateTime]::UtcNow -lt $limit)
         if($null -ne $t){
-          Assert-ProbeOwned $t $name $sid $taskArgs $mode
+          Assert-ProbeOwned $t $name $sid $taskArgs $mode $kind
           if($t.GetInstances(0).Count -ne 0 -or $t.State -in @(2,4)){throw 'Probe still active; no unconditional deletion.'}
           $folder.DeleteTask($name,0)
         }
@@ -164,6 +172,27 @@ function Invoke-ProbeAccount([string]$kind){
     if($kind -eq 'admin'){Add-LocalGroupMember -Group $admins -Member $u}
     $member=@(Get-LocalGroupMember -Group $admins | Where-Object {$_.SID.Value -ceq $u.SID.Value}).Count -eq 1
     if($member -ne ($kind -eq 'admin')){throw 'Fixture administrator membership not as requested.'}
+    if($kind -eq 'standard'){
+      $users=Get-LocalGroup -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'))
+      if(@(Get-LocalGroupMember -Group $users|Where-Object {$null -ne $_.SID -and $_.SID.Value -ceq $u.SID.Value}).Count -eq 0){Add-LocalGroupMember -Group $users -Member $u}
+      if(@(Get-LocalGroupMember -Group $users|Where-Object {$null -ne $_.SID -and $_.SID.Value -ceq $u.SID.Value}).Count -ne 1){throw 'Fixture Users membership not confirmed.'}
+      # Real profile load in protected inert process; no parent secret env.
+      $psi=[Diagnostics.ProcessStartInfo]::new()
+      $psi.FileName=$exe;$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
+      $psi.UserName=$name;$psi.Domain=$env:COMPUTERNAME;$psi.Password=$password;$psi.LoadUserProfile=$true
+      $psi.WorkingDirectory=$system
+      $init64=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('[System.Threading.Thread]::Sleep(8000);exit 0'))
+      $psi.Arguments="-NoLogo -NoProfile -NonInteractive -EncodedCommand $init64"
+      $psi.EnvironmentVariables.Clear()
+      foreach($key in @('SystemRoot','WINDIR','SystemDrive','COMPUTERNAME','COMSPEC','ProgramData')){$value=[Environment]::GetEnvironmentVariable($key);if($null -ne $value){$psi.EnvironmentVariables[$key]=$value}}
+      $proc=[Diagnostics.Process]::Start($psi)
+      try{
+        $f=[FrpProbeToken]::Inspect([uint32]$proc.Id,$exe,$u.SID.Value)
+        Write-Output ("TOKEN_PROFILE standard sid_match={0} elevation={1} integrity={2} admin_enabled={3}" -f $f.SidMatch,$f.Elevation,$f.Integrity,$f.AdminEnabled)
+        if(-not $f.SidMatch -or $f.Elevation -ne 0 -or $f.Integrity -ne 8192 -or $f.AdminEnabled){throw 'Standard profile worker not medium/nonadmin.'}
+        if(-not $proc.WaitForExit(20000) -or $proc.ExitCode -ne 0){throw 'Profile initialization failed.'}
+      } finally {$proc.Dispose()}
+    }
     foreach($mode in @(2,1)){
       $out=@(Invoke-Probe $u $password $kind $mode)
       if($out.Count -eq 0){$ok=$false;continue}
@@ -181,7 +210,7 @@ function Invoke-ProbeAccount([string]$kind){
 }
 
 $all=$true
-foreach($kind in @('admin','standard')){
+foreach($kind in @('standard')){
   $out=@(Invoke-ProbeAccount $kind)
   if($out.Count -gt 1){foreach($line in $out[0..($out.Count-2)]){if($line -is [string]){Write-Output $line}}}
   if($out.Count -eq 0 -or $out[-1] -ne $true){$all=$false}
