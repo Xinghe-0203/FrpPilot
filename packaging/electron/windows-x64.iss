@@ -122,24 +122,79 @@ begin
   Result := PlainInstallTree(Target);
 end;
 
-{ Open without writing. Windows denies write access to active mapped program images. }
-function ImageIsIdle(const Filename: String): Boolean;
-var Stream: TFileStream;
+{ An exclusive read/write open, without writing or truncating anything.
+  Windows reports sharing/locking conflicts; inaccessible or unknown errors
+  fail closed. Chromium cleanup and antivirus can briefly retain file handles
+  after the primary application process has exited. Retry only mapped-file
+  or sharing/lock conflicts, never terminate a process or bypass the guard. }
+function CreateFileW(const Filename: String; DesiredAccess, ShareMode,
+  SecurityAttributes, CreationDisposition, FlagsAndAttributes,
+  TemplateFile: LongWord): LongWord;
+  external 'CreateFileW@kernel32.dll stdcall';
+function CloseHandle(Handle: LongWord): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function ImageIsIdle(const Filename: String; var WinError: LongWord): Boolean;
+var Attr, Handle: LongWord; Present: Boolean;
 begin
-  Result := True;
-  if not FileExists(Filename) then Exit;
-  try
-    Stream := TFileStream.Create(Filename, fmOpenReadWrite or fmShareExclusive);
-    Stream.Free;
-  except
-    Result := False;
+  Result := False;
+  WinError := 0;
+  if not ReadAttributes(Filename, Attr, Present) then
+  begin
+    WinError := DLLGetLastError;
+    Exit;
   end;
+  if not Present then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if (Attr and $410) <> 0 then
+  begin
+    WinError := 123; { Invalid filename: directory or reparse point. }
+    Exit;
+  end;
+  { GENERIC_READ | GENERIC_WRITE, no sharing, OPEN_EXISTING,
+    FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL. }
+  Handle := CreateFileW(Filename, $C0000000, 0, 0, 3, $200080, 0);
+  if Handle = $FFFFFFFF then
+  begin
+    WinError := DLLGetLastError;
+    Exit;
+  end;
+  Result := CloseHandle(Handle);
+  if not Result then WinError := DLLGetLastError;
 end;
 
-function ExperimentIsIdle(const Dir: String): Boolean;
+function ExperimentIsIdle(const Dir: String; var Blocked: String;
+  var WinError: LongWord): Boolean;
 begin
-  Result := ImageIsIdle(AddBackslash(Dir) + 'FrpPilotElectron.exe') and
-    ImageIsIdle(AddBackslash(Dir) + 'resources\frp-pilot.exe');
+  Result := False;
+  Blocked := 'FrpPilotElectron.exe';
+  if not ImageIsIdle(AddBackslash(Dir) + Blocked, WinError) then Exit;
+  Blocked := 'resources\frp-pilot.exe';
+  Result := ImageIsIdle(AddBackslash(Dir) + Blocked, WinError);
+end;
+
+function WaitForExperimentIdle(const Dir: String): Boolean;
+var Attempt: Integer; WinError: LongWord; Blocked: String;
+begin
+  Result := False;
+  { At most 5 seconds, two fresh exclusive opens every attempt. }
+  for Attempt := 0 to 20 do
+  begin
+    if ExperimentIsIdle(Dir, Blocked, WinError) then
+    begin
+      Result := True;
+      if Attempt <> 0 then Log('FRP_EXPERIMENT_IDLE_AFTER_WAIT');
+      Exit;
+    end;
+    Log('FRP_EXPERIMENT_BLOCKED ' + Blocked + ' Win32=' + IntToStr(WinError));
+    if (WinError <> 32) and (WinError <> 33) and (WinError <> 1224) then Exit;
+    if Attempt = 20 then Exit;
+    if Attempt = 0 then Log('FRP_EXPERIMENT_WAIT BUSY ' + Blocked);
+    Sleep(250);
+  end;
 end;
 
 function InitializeUninstall(): Boolean;
@@ -151,7 +206,7 @@ begin
     SuppressibleMsgBox('Unsafe or redirected experiment installation/data path. No files or startup entries were changed.', mbError, MB_OK, IDOK);
     Exit;
   end;
-  Result := ExperimentIsIdle(ExpandConstant('{app}'));
+  Result := WaitForExperimentIdle(ExpandConstant('{app}'));
   if not Result then
   begin
     Log('FRP_EXPERIMENT_REFUSE BUSY');
@@ -169,7 +224,7 @@ begin
     Log('FRP_EXPERIMENT_REFUSE UNSAFE_PATH');
     Result := 'Unsafe or redirected experiment installation/data path. No files or startup entries were changed.';
   end
-  else if not ExperimentIsIdle(WizardDirValue) then
+  else if not WaitForExperimentIdle(WizardDirValue) then
   begin
     Log('FRP_EXPERIMENT_REFUSE BUSY');
     Result := 'Exit FRP Pilot Electron Experiment from its tray before installing. Active tunnels will not be stopped by Setup.';

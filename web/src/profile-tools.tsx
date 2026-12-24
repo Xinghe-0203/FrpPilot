@@ -67,32 +67,44 @@ type ProbeResult = {
   latency_ms: number | null;
   error: string | null;
 };
+function validProbe(value:unknown):boolean{
+  if(!value||typeof value!=="object")return false;
+  const p=value as ProbeResult;
+  return typeof p.ok==="boolean" && (p.latency_ms===null || (typeof p.latency_ms==="number"&&Number.isFinite(p.latency_ms)&&p.latency_ms>=0)) &&
+    (p.error===null||typeof p.error==="string");
+}
 export function ProfileProbe({
   id,
   endpoint,
+  revision,
 }: {
   id: string;
   endpoint: string;
+  revision?:string;
 }) {
   const [busy, setBusy] = useState(false),
     [result, setResult] = useState<ProbeResult | null>(null),
     [err, setErr] = useState("");
-  useEffect(() => {
-    setResult(null);
-    setErr("");
-  }, [id]);
+  const active=React.useRef<AbortController|null>(null);
+  React.useLayoutEffect(() => {
+    active.current?.abort();active.current=null;
+    setResult(null);setErr("");setBusy(false);
+    // Same profile ID can change the saved server/transport; an old result
+    // must not be displayed for the new configuration, even for one paint.
+    return ()=>{active.current?.abort();active.current=null};
+  }, [id,endpoint,revision]);
   const probe = async () => {
-    setBusy(true);
-    setResult(null);
-    setErr("");
+    if(active.current)return;
+    const ctrl=new AbortController();active.current=ctrl;
+    const current=()=>active.current===ctrl&&!ctrl.signal.aborted;
+    setBusy(true);setResult(null);setErr("");
     try {
-      setResult(
-        await api<ProbeResult>("/profiles/" + enc(id) + "/probe", "POST", {}),
-      );
+      const value=await api<ProbeResult>("/profiles/" + enc(id) + "/probe", "POST", {},ctrl.signal,undefined,validProbe);
+      if(current())setResult(value);
     } catch (e) {
-      setErr(redactDiagnostic(String(e)));
+      if(current())setErr(redactDiagnostic(String(e)));
     } finally {
-      setBusy(false);
+      if(current()){active.current=null;setBusy(false);}
     }
   };
   return (
@@ -147,6 +159,7 @@ type ProxyChangeResult = {
 };
 export function ProfileProxyManager({
   id,
+  observedRevision,
   runtime,
   globalBusy,
   onBusy,
@@ -154,6 +167,7 @@ export function ProfileProxyManager({
   onEdit,onDelete,
 }: {
   id: string;
+  observedRevision?:string;
   runtime?: import("./api").Runtime;
   globalBusy: boolean;
   onBusy: (value: boolean) => void;
@@ -172,10 +186,19 @@ export function ProfileProxyManager({
     [probeBusy, setProbeBusy] = useState<string | null>(null);
   const [revision,setRevision]=useState<string|undefined>();
   const [reload,setReload]=useState(0);
+  // The parent polls summaries independently of the proxy list. Cache the
+  // revision actually read from /proxies, not only the summary's revision.
+  const listRevision=React.useRef<string|undefined>(undefined);
+  const completedListQuery=React.useRef<{id:string;reload:number;observedRevision?:string}|null>(null);
   const [checkingAll,setCheckingAll]=useState(false);
   const [probeProgress,setProbeProgress]=useState({done:0,total:0});
   const allProbeController=React.useRef<AbortController|null>(null);
-  useEffect(()=>()=>allProbeController.current?.abort(),[id]);
+  const singleProbeController=React.useRef<AbortController|null>(null);
+  React.useLayoutEffect(()=>{
+    for(const active of [allProbeController,singleProbeController]){active.current?.abort();active.current=null;}
+    setProbeBusy(null);setCheckingAll(false);setProbeProgress({done:0,total:0});
+    return ()=>{for(const active of [allProbeController,singleProbeController]){active.current?.abort();active.current=null;}};
+  },[id,reload,observedRevision]);
   const [registry,setRegistry]=useState<Record<string,string>>({});
   useEffect(()=>{
     setRegistry(old=>Object.keys(old).length?{}:old);
@@ -190,12 +213,26 @@ export function ProfileProxyManager({
       }catch{if(!ctrl.signal.aborted)setRegistry(old=>Object.keys(old).length?{}:old)}
       if(!ctrl.signal.aborted)timer=setTimeout(poll,7000)
     };void poll();return()=>{ctrl.abort();clearTimeout(timer)}
-  },[id,!!onEdit,runtime?.admin_ready,runtime?.process_ready,foreground]);
-  useEffect(() => {
+  },[id,observedRevision,!!onEdit,runtime?.admin_ready,runtime?.process_ready,foreground]);
+  React.useLayoutEffect(() => {
+    // A structural mutation owns its sequence through the POST, authoritative
+    // list readback and parent refresh. Do not cancel or hide that receipt
+    // merely because the summary revision advances while it is in flight.
+    if(busy)return;
+    const previous=completedListQuery.current;
+    const manual=!previous||previous.id!==id||previous.reload!==reload;
+    const query={id,reload,observedRevision};
+    if(!manual&&previous.observedRevision===observedRevision)return;
+    if(!manual&&observedRevision!==undefined&&listRevision.current===observedRevision){
+      // Parent caught up to a list that was already read after our own
+      // successful mutation; preserve its result and skip duplicate reads.
+      completedListQuery.current=query;return;
+    }
     const ctrl = new AbortController();
+    listRevision.current=undefined;completedListQuery.current=null;
     setProxies(null);setRevision(undefined);
     setSelected([]);
-    setErr("");
+    if(manual)setErr("");
     setResult(null);
     setProbes({});
     api<ProxyList>(
@@ -205,13 +242,16 @@ export function ProfileProxyManager({
       ctrl.signal,
     )
       .then((v) => {
-        if (!ctrl.signal.aborted) {setProxies(v.proxies);setRevision(v.revision)};
+        if (!ctrl.signal.aborted) {
+          listRevision.current=v.revision;completedListQuery.current=query;
+          setProxies(v.proxies);setRevision(v.revision);
+        }
       })
       .catch((e) => {
-        if (!ctrl.signal.aborted) setErr(redactDiagnostic(String(e)));
+        if (!ctrl.signal.aborted) {completedListQuery.current=query;setErr(redactDiagnostic(String(e)));}
       });
     return () => ctrl.abort();
-  }, [id,reload]);
+  }, [id,reload,observedRevision,busy]);
   const all=useMemo(()=>proxies??[],[proxies]),needle=proxyQuery.trim().toLowerCase();
   const filtered=useMemo(()=>all.filter(p=>!needle||[p.name,p.type,p.local_ip??"",String(p.local_port??""),String(p.remote_port??""),...(p.remote_domains??[]),p.subdomain??""].some(v=>v.toLowerCase().includes(needle))),[all,needle]);
   const safePage=Math.min(proxyPage,Math.max(0,Math.ceil(filtered.length/24)-1));
@@ -229,7 +269,7 @@ export function ProfileProxyManager({
   );
   const running = runtime?.state === "running";
   async function change(enabled: boolean,names=selected) {
-    if (!names.length || busy || globalBusy || transition || checkingAll) return;
+    if (!names.length || busy || globalBusy || transition || allProbeController.current || singleProbeController.current) return;
     if(!revision){setErr("配置版本未知，请刷新后操作。");return}
     if (
       running &&
@@ -251,7 +291,7 @@ export function ProfileProxyManager({
       );
       setResult(v);
       if (Array.isArray(v.proxies)) setProxies(v.proxies);
-      const next=await api<ProxyList>("/profiles/"+enc(id)+"/proxies");setProxies(next.proxies);setRevision(next.revision);
+      const next=await api<ProxyList>("/profiles/"+enc(id)+"/proxies");listRevision.current=next.revision;setProxies(next.proxies);setRevision(next.revision);
       setProbes({});
       if (v.saved) setSelected([]);
       await onRefresh();
@@ -265,13 +305,17 @@ export function ProfileProxyManager({
   }
   const canProbe=(p:SavedProxy)=>["tcp","http","https"].includes(p.type.toLowerCase())&&(p.type.toLowerCase()!=="tcp"||!!p.remote_port);
   async function check(p: SavedProxy,signal?:AbortSignal) {
-    if(!signal)setProbeBusy(p.name);
+    let own:AbortController|null=null;
+    if(!signal){
+      if(singleProbeController.current||allProbeController.current)return;
+      own=new AbortController();singleProbeController.current=own;signal=own.signal;setProbeBusy(p.name);
+    }
     try {
       const v = await api<ProbeResult>(
         "/profiles/" + enc(id) + "/probe",
         "POST",
         { proxy_name: p.name },
-        signal,
+        signal,undefined,validProbe,
       );
       if(!signal?.aborted)setProbes((old) => ({ ...old, [p.name]: v }));
     } catch (e) {
@@ -284,11 +328,13 @@ export function ProfileProxyManager({
         },
       }));
     } finally {
-      if(!signal)setProbeBusy(null);
+      if(own&&singleProbeController.current===own){singleProbeController.current=null;setProbeBusy(null);}
     }
   }
   async function checkAll(){
-    const items=all.filter(canProbe).slice(0,max);const ctrl=new AbortController();allProbeController.current=ctrl;
+    if(allProbeController.current||singleProbeController.current)return;
+    const items=all.filter(canProbe).slice(0,max);if(!items.length)return;
+    const ctrl=new AbortController();allProbeController.current=ctrl;
     setCheckingAll(true);setProbeProgress({done:0,total:items.length});let index=0;
     try{await Promise.all(Array.from({length:Math.min(3,items.length)},async()=>{while(index<items.length&&!ctrl.signal.aborted){const p=items[index++];await check(p,ctrl.signal);if(!ctrl.signal.aborted)setProbeProgress(x=>({...x,done:x.done+1}))}}))}
     finally{if(allProbeController.current===ctrl){setCheckingAll(false);allProbeController.current=null}}
@@ -302,7 +348,7 @@ export function ProfileProxyManager({
             配置启用状态与实际注册状态分别显示。修改运行中的代理需要确认重启客户端。
           </p>
         </div>
-        <div className="actions"><Badge>{all.length} 个配置代理</Badge><Button disabled={busy||globalBusy||checkingAll} onClick={()=>setReload(x=>x+1)}>刷新代理列表</Button></div>
+        <div className="actions"><Badge>{all.length} 个配置代理</Badge><Button disabled={busy||globalBusy||checkingAll||!!probeBusy} onClick={()=>setReload(x=>x+1)}>刷新代理列表</Button></div>
       </div>
       {err && (
         <div className="banner error" role="alert">
@@ -343,6 +389,7 @@ export function ProfileProxyManager({
                   busy ||
                   globalBusy ||
                   transition ||
+                  checkingAll || !!probeBusy ||
                   !selected.length ||
                   !all.some((p) => selection.has(p.name) && !p.enabled)
                 }
@@ -356,6 +403,7 @@ export function ProfileProxyManager({
                   busy ||
                   globalBusy ||
                   transition ||
+                  checkingAll || !!probeBusy ||
                   !selected.length ||
                   !all.some((p) => selection.has(p.name) && p.enabled)
                 }
@@ -477,9 +525,9 @@ export function ProfileProxyManager({
                       </div>
                     </td>
                     {onEdit&&<td><div className="actions proxy-row-actions">
-                      <Button disabled={busy||globalBusy||transition||checkingAll} onClick={()=>void change(!p.enabled,[p.name])}>{p.enabled?"禁用":"启用"}</Button>
-                      <Button disabled={busy||globalBusy||transition||checkingAll} onClick={()=>onEdit(p.name)}>编辑</Button>
-                      <Button kind="danger" disabled={busy||globalBusy||transition||checkingAll} onClick={()=>onDelete?.(p.name,revision)}>删除</Button>
+                      <Button disabled={busy||globalBusy||transition||checkingAll||!!probeBusy} onClick={()=>void change(!p.enabled,[p.name])}>{p.enabled?"禁用":"启用"}</Button>
+                      <Button disabled={busy||globalBusy||transition||checkingAll||!!probeBusy} onClick={()=>onEdit(p.name)}>编辑</Button>
+                      <Button kind="danger" disabled={busy||globalBusy||transition||checkingAll||!!probeBusy} onClick={()=>onDelete?.(p.name,revision)}>删除</Button>
                     </div></td>}
                   </tr>
                 ))}
@@ -489,7 +537,7 @@ export function ProfileProxyManager({
           {!filtered.length&&<p className="small muted">没有匹配的代理。</p>}
           <Pagination label="代理分页" page={safePage} total={filtered.length} limit={24} onPage={setProxyPage}/>
           <p className="small muted" style={{ marginTop: 8 }}>
-            仅支持已保存固定远端端口的 TCP 代理或具体 HTTP(S) 域名握手检测；不代表应用层可用、认证或业务数据成功。
+            TCP 代理检测已保存的固定远端端口；HTTP(S) 检测具体域名的默认端口（80/443），不是自定义 FRPS vhost 端口。不代表应用层可用、认证或实际转发成功。
           </p>
         </>
       )}

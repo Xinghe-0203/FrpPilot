@@ -63,7 +63,7 @@ Linux 云测试可补充验证 Electron 与 Rust 接口及真实转发，但不�
 - 配置与备份：取消、离开页面或选择新文件后不接受旧读取结果；预演绑定准确文件与重复处理选项，真正导入结果未知时禁止盲目重试，预演失败可以重试；手动锁定前提醒未保存草稿；TOML 校验错误不显示可能含密钥的原文。
 - 自动测试：实验专用工作流增加原生 Rust 测试、共享 React 全套浏览器回归及安装隔离验证。云沙箱禁止 AF_UNIX socket，相关单项原生测试保留在源码/常规 CI，不能据此宣称通过。
 
-上述安装防护并非提升安全权限，也不提供针对同一用户恶意修改文件系统的绝对保护。实际登录前后台仍需要独立受保护的标准账户方案，不能用实验版托盘启动替代。
+上述安装防护并非提升安全权限，也不提供针对同一用户恶意修改文件系统的绝对保护。升级或卸载前请从托盘完整退出实验版，操作期间不要再次启动。安装器只对已知短暂文件共享冲突最多等待 5 秒，不能取得独占访问即拒绝，不杀进程、不强制重启；预检查并非覆盖安装全程的原子跨进程互斥，正式集成前仍需要独立共享启动/安装门禁验收。实际登录前后台仍需要独立受保护的标准账户方案，不能用实验版托盘启动替代。
 
 主题、界面效果和采样间隔仅在实验启动器显式启用的 Rust 接口持久化，保持原版 Web/Tauri 行为；新接口仅接受三个固定枚举/数值字段，需已认证的会话与 CSRF 校验，不接受凭据。保存结果未知时允许重新读取真实值，但保持禁止再次写入，直至重新打开界面。若该非秘密偏好文件损坏，请先退出实验版，备份后移除独立数据目录中的 `desktop-ui-preferences.json` 再启动；不要删除配置、内核、日志等其他数据。
 
@@ -76,3 +76,21 @@ Linux 云测试可补充验证 Electron 与 Rust 接口及真实转发，但不�
 最终另在云端构建同一整合源码的优化版 Rust 可执行文件（包含编译嵌入的界面和官方核心），其 SHA-256 为 `9352c6fb4111180393bbabf131bf71adecdf9f6c2cc8209b4cf8f40f3953567b`。完整 Electron 21+2 组复测再次通过，约 16.38 秒；首次启动与完整重开实际读取 JS/CSS 的 SHA-256 均与本次前端构建字节相符。仍不等同于 Windows 安装包验收。
 
 第三次 CI 修订：此前 Linux 浏览器及 Rust 验收、Windows Rust 原生编译与 18/19 Node 回归通过，唯一失败是 Windows 临时目录短路径别名先触发预期的 LocalAppData 安全拒绝，导致测试未到达目标联接检查。修正测试夹具，使用其新建目录的真实路径并另外检查父目录联接；生产拒绝非规范、不可访问或重定向 LocalAppData 的逻辑不变。若系统使用重定向或非规范旧式路径，实验版将明确拒绝启动，不会自动迁移。Windows 安装验收另要求实际安全拒绝日志和已安装程序的路径检查，以避免把无关错误当作防护成功。
+
+### 第四轮验收：官方文档与原生行为对照
+
+第三轮 Windows 原生 [CI 51647232724](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51647232724) 的安装器成功编译并实际完成安装、重装、路径联接拒绝、运行中拒绝、内置核心离线初始化、启动恢复和真实 TCP 加密/压缩转发；最后一次普通卸载却收到 BUSY 拒绝。旧日志不能确定实际文件锁持有者。新增安装器诊断、仅对共享/映射锁错误的限时复检，以及等待 Electron 进程树退出的验收；持续占用或其他访问错误仍然拒绝，绝不强杀进程或绕过防护。相关依据：[PowerShell Start-Process -Wait](https://learn.microsoft.com/powershell/module/microsoft.powershell.management/start-process)、[CreateFileW 文件共享](https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-createfilew)、[Inno 安装器事件](https://jrsoftware.org/inno-setup/documentation/topic_scriptevents.htm)。短时独占打开只证明检查当时无文件占用，并不是贯穿安装和应用启动的共享互斥锁；安装/卸载开始后不要再次打开实验版。
+
+同一第三轮业务源码对应嵌入优化版 Rust 服务的独立 Linux 压测记录：32 条真实 FRP 隧道，120.07 秒内 11,040 次 64 KiB 随机数据双向回显均完全一致，批量启动 0.715 秒，全部停止 0.017 秒，状态 API P95 15.84 ms，管理服务 RSS 采样峰值 44,772 KiB（不含桌面壳、FRP 客户端/服务端），受管子进程残留 0。该样本并不代表广域网速度、Windows 输入延迟或实际桌面总内存。实际官方 frpc 通过 UI 生成的高级 TOML 验证；512 个代理、191,455 字节的大配置结构化编辑与原文往返通过。另外真实 UDP、HTTP 路由、STCP 私有访问者及停止清理通过；两个真实 FRPS 使用同名代理也能按不同来源和显式 clientID 区分 128 KiB 与 48 KiB 流量观测增量。相关依据：[FRP 通信安全和优化](https://gofrp.org/en/docs/features/common/network/network/)、[FRP TLS 与证书](https://gofrp.org/en/docs/features/common/network/network-tls/)、[FRP 监控](https://gofrp.org/en/docs/features/common/monitor/)。对应高级编辑、协议、流量归属回归纳入实验分支 CI，并在该分支的每次提交运行既有 RustSec/依赖审计。最终仍以新提交对应的 CI 及实际安装候选验收为准。
+
+核心管理修复：离线恢复内置版本后立即更新已安装目录；新刷新取消旧请求，并按认证会话阻止迟到结果覆盖；自动安装期间限制重复核心操作，旧的联网版本列表显示为上次核实而非当前最新。配置创建、更新和应用必须返回完整且符合当前配置身份或修订号的服务端回执才会清空用户草稿。成功状态的损坏回执保留草稿、阻止重复提交，要求重新核对。已新增确定性浏览器回归。参考 [React Effects 请求取消与忽略过期结果](https://react.dev/learn/synchronizing-with-effects) 和 [官方 FRP 版本兼容建议](https://gofrp.org/en/docs/overview/)。
+
+Windows 注销、关机与重启不保证触发常规退出事件；已确认的 `session-end` 只同步发起私有 Rust 管道关闭，尽力停止自有连接，不阻止系统关机，也不询问用户或强杀其他进程。普通退出对 Node 子进程同时检查退出事件与标准管道关闭，避免提前报告后台已清理。参考 [Electron app 生命周期](https://www.electronjs.org/docs/latest/api/app/#event-before-quit)、[BrowserWindow session-end](https://www.electronjs.org/docs/latest/api/browser-window#event-session-end-windows)、[Node child_process close/exit](https://nodejs.org/api/child_process.html#event-close)。
+
+用户先在 Windows 设置禁用实验版登录启动、卸载，再重装时，可能遗留系统禁用标记。本轮区分明确可识别的禁用且无 Run 登记与冲突/不确定状态。只在用户明确选择“恢复登记（仍禁用）”时补回精确的当前用户 Run 值，不修改 StartupApproved、不自动启用；之后如确实需要登录启动，由用户在 Windows 启动应用中启用。其他程序、其他用户及未知类型记录不修改。该功能不等于未登录计划任务；参考 [Electron 登录项 API](https://www.electronjs.org/docs/latest/api/app/#appsetloginitemsettingssettings-macos-windows) 与 [固定 45.8.2 Windows 实现](https://github.com/electron/electron/blob/v45.8.2/shell/browser/browser_win.cc)。
+
+TCP 探测属于只读观测；取消或超时不应触发配置写入结果未知的锁定，仍保留会话和 CSRF 检查。当前配置身份或服务器地址改变时取消旧探测、清理旧结果，防止将上一个地址的握手成功显示为当前结果。HTTP(S) 探测仅为具体域名默认 80/443 TCP 握手，不代表自定义 vhost 端口或业务响应。新增真实交互回归。
+
+扩展 Electron 真实协议测试 `tests/electron_protocol_flow.py` 使用官方固定 0.72.1 核心和仅回环的测试数据，覆盖 TCP、UDP、HTTP、HTTPS（可信测试证书和错误 SNI）、TCPMUX（0.72.1 密码认证）、STCP（错误密钥拒绝）、SUDP、Dashboard 流量界面与权限失败、批量启停、删除及端口清理，共 17 组。依据 [官方代理配置](https://gofrp.org/en/docs/reference/proxy/) 与 [服务端配置](https://gofrp.org/en/docs/reference/server-configures/)；0.72.0+ 的独立 `metricsServer` 可以用于全局统计，旧 Dashboard 的 `enablePrometheus` 已弃用。但按连接归属需要同一经过授权的 Dashboard 来源同时提供 `/metrics` 与 `/api/v2/proxies`，只存在独立指标时明确显示无法验证归属，不推测。XTCP 实际 NAT 穿透不在此次验收范围。
+
+另一并发复现：外部修改同一连接的代理地址或端口时，后台状态轮询会返回新修订号；代理表与探测曾显示旧端口的成功状态。代理列表现绑定观测到的配置修订号，修订变更取消并重新请求，忽略迟到响应；本地配置提交尚未核对完成时保留操作状态，避免重置提交进度或丢失成功回执。已加同 ID 配置变更、修订回切和提交期间并发轮询的确定性回归。

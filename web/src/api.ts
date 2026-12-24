@@ -24,6 +24,23 @@ export type Input = Pick<
 > & {
   config_toml: string;
 };
+// The manager returns a full Profile + current revision from create/PATCH.
+// Check the successful receipt before dismissing a private draft.
+export function profileReceipt(body:unknown,expectedId?:string):boolean{
+  if(!body||typeof body!=="object")return false;
+  const p=body as Profile;
+  return typeof p.id==="string"&&p.id.length>0&&(!expectedId||p.id===expectedId)&&
+    typeof p.name==="string"&&typeof p.version==="string"&&typeof p.enabled==="boolean"&&
+    typeof p.auto_start==="boolean"&&typeof p.config_toml==="string"&&typeof p.revision==="string"&&
+    /^[0-9a-f]{64}$/.test(p.revision);
+}
+export function configApplyReceipt(body:unknown):boolean{
+  if(!body||typeof body!=="object")return false;
+  const value=body as {ok?:unknown;saved?:unknown;restarted?:unknown;error?:unknown};
+  return typeof value.ok==="boolean"&&typeof value.saved==="boolean"&&typeof value.restarted==="boolean"&&
+    (!value.ok||value.saved)&&(!value.restarted||(value.ok&&value.saved))&&
+    (value.error===undefined||value.error===null||typeof value.error==="string");
+}
 export type Runtime = {
   profile_id: string;
   state: string;
@@ -117,7 +134,10 @@ export async function api<T>(
   // finish in the service: never retry automatically or report it as failed.
   // This one POST validates a plan without committing any profiles. It still
   // needs CSRF authentication; a failed preview cannot have written data.
+  // A reachability probe is also observational; aborting it cannot commit
+  // configuration or leave an ambiguous write. Keep POST/CSRF authorization.
   const readOnly = method === "GET" || method === "HEAD" ||
+    (method === "POST" && /^\/profiles\/[^/]+\/probe$/.test(path)) ||
     (method === "POST" && path === "/backup/import" && data!==null &&
       typeof data==="object" && (data as {dry_run?:unknown}).dry_run===true);
   const writeKey=method+" "+path;

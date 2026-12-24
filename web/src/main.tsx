@@ -46,6 +46,7 @@ import {
   type Runtime,
   type Version,
   type VersionProblem,
+  profileReceipt, configApplyReceipt,
   type Health,
   type Metrics,
   type MetricSettings,
@@ -159,6 +160,7 @@ function App() {
     [installed, setInstalled] = useState<Version[]>([]),
     [catalogLoaded, setCatalogLoaded] = useState(false),
     [catalogError, setCatalogError] = useState(""),
+    [catalogLoading,setCatalogLoading]=useState(false),
     [releases, setReleases] = useState<Version[]>([]),
     [metrics, setMetrics] = useState<Metrics | null>(null),
     [health, setHealth] = useState<Health | null>(null),
@@ -182,6 +184,7 @@ function App() {
     [versionProblems,setVersionProblems]=useState<VersionProblem[]|null>(null),
     [problemBusy,setProblemBusy]=useState(false),[problemError,setProblemError]=useState(""),
     [releaseLoading, setReleaseLoading] = useState(false),
+    [releaseRevision,setReleaseRevision]=useState(0),
     [versionStatus, setVersionStatus] = useState<{
       state: string;
       message?: string;
@@ -207,7 +210,8 @@ function App() {
   const mounted = useRef(true);
   const catalogInFlight = useRef<{
     run: Promise<void>;
-    signal?: AbortSignal;
+    controller:AbortController;
+    epoch:number;
   } | null>(null);
   const lastVersionStatus = useRef("");
   const navToggle = useRef<HTMLButtonElement>(null),
@@ -264,10 +268,10 @@ function App() {
     return () => clearTimeout(timer);
   }, [notice]);
   const resetSession = () => {
-    authEpoch.current++;refreshSequence.current++;refreshFlight.current?.controller.abort();statusFlight.current?.abort();actionLock.current=false;batchLock.current=false;setWorking("");setBatchPending(null);
+    authEpoch.current++;refreshSequence.current++;refreshFlight.current?.controller.abort();statusFlight.current?.abort();catalogInFlight.current?.controller.abort();catalogInFlight.current=null;actionLock.current=false;batchLock.current=false;setWorking("");setBatchPending(null);
     setToken();setSession({authenticated:false,setup_required:false});
     setProfiles([]);runtimeStore.replace([]);setInstalled([]);setCatalogLoaded(false);
-    setCatalogError("");setHealth(null);lastVersionStatus.current="";setVersionProblems(null);setProblemError("");setProblemBusy(false);
+    setCatalogError("");setCatalogLoading(false);setHealth(null);lastVersionStatus.current="";setVersionStatus(null);setVersionProblems(null);setProblemError("");setProblemBusy(false);
     setMetrics(null);setSamples([]);logPrefs.current={search:"",level:"all",paused:false,follow:false};
     setTelemetrySettings(null);setTelemetrySettingsError("");
     // Never resurrect plaintext configuration, password fields or stale confirmations
@@ -321,37 +325,45 @@ function App() {
   // The installed-version endpoint verifies cached binaries. Keep it off the 3.5-second process poll.
   const refreshCatalog = useCallback(
     async (signal?: AbortSignal, force = false) => {
-      const pending = catalogInFlight.current;
-      if (pending) {
-        await pending.run;
-        if (signal?.aborted || (!force && !pending.signal?.aborted)) return;
-      }
-      if (signal?.aborted) return;
-      const epoch=authEpoch.current;
-      const run = (async () => {
+      if(signal?.aborted)return;
+      const epoch=authEpoch.current,pending=catalogInFlight.current;
+      // Ordinary reads share a current flight. A post-mutation/manual refresh
+      // cannot wait on an old result: cancel it before requesting a snapshot.
+      if(!force&&pending&&pending.epoch===epoch&&!pending.controller.signal.aborted)return pending.run;
+      pending?.controller.abort();
+      const controller=new AbortController();
+      const abort=()=>controller.abort(signal?.reason);
+      signal?.addEventListener("abort",abort,{once:true});
+      const current=()=>!controller.signal.aborted&&epoch===authEpoch.current;
+      setCatalogLoading(true);
+      setCatalogError("");
+      const run=(async()=>{
         try {
-          const [v, h] = await Promise.all([
-            api<Version[]>("/versions/installed", "GET", undefined, signal),
-            api<Health>("/health", "GET", undefined, signal),
+          const [v,h]=await Promise.all([
+            api<Version[]>("/versions/installed","GET",undefined,controller.signal),
+            api<Health>("/health","GET",undefined,controller.signal),
           ]);
-          if (signal?.aborted||epoch!==authEpoch.current) return;
+          if(!current())return;
           setInstalled(x=>sameSnapshot(x,v));
           setHealth(old=>sameSnapshot(old,h));setServiceMode(h.mode??"web");
           setCatalogLoaded(true);
-          setCatalogError("");
-        } catch (e) {
-          if (!signal?.aborted && epoch===authEpoch.current && !unauthorized(e)) {
-            setCatalogLoaded(false);
-            setCatalogError(String(e));
+        } catch(e) {
+          if(current()&&!unauthorized(e)){
+            setCatalogLoaded(false);setCatalogError(String(e));
           }
+        } finally {
+          if(current())setCatalogLoading(false);
+          controller.abort();signal?.removeEventListener("abort",abort);
         }
       })();
-      const entry = { run, signal };
-      catalogInFlight.current = entry;
+      const entry={run,controller,epoch};
+      catalogInFlight.current=entry;
       await run;
-      if (catalogInFlight.current === entry) catalogInFlight.current = null;
-    },
-    [],
+      if(catalogInFlight.current===entry){
+        catalogInFlight.current=null;
+        if(epoch===authEpoch.current)setCatalogLoading(false);
+      }
+    }, [],
   );
   const refresh = useCallback(
     async (signal?: AbortSignal) => {
@@ -482,6 +494,7 @@ function App() {
     if (page === "versions" && session?.authenticated) {
       const ctrl = new AbortController();
       setReleaseLoading(true);
+      setReleaseError("");
       void refreshCatalog(ctrl.signal);
       api<Version[]>("/versions/releases", "GET", undefined, ctrl.signal)
         .then((v) => {
@@ -497,7 +510,7 @@ function App() {
         });
       return () => ctrl.abort();
     }
-  }, [page, session?.authenticated, refreshCatalog]);
+  }, [page, session?.authenticated, refreshCatalog,releaseRevision]);
   useEffect(() => {
     if (page === "settings" && session?.authenticated) {
       const ctrl = new AbortController();
@@ -623,7 +636,7 @@ function App() {
       await fn();
       if (key !== "logout") {if(epoch!==authEpoch.current)return;void refresh();}
       if (key === "delete") void refreshTelemetrySettings().catch(() => {});
-      if (["latest", "install", "remove","quarantine"].includes(key))
+      if (["latest", "install","bundled", "remove","quarantine"].includes(key))
         void refreshCatalog(undefined, true);
       if(epoch===authEpoch.current)setNotice({ kind: "success", text: message });
     } catch (e) {
@@ -631,6 +644,16 @@ function App() {
     } finally {
       if(epoch===authEpoch.current){actionLock.current=false;setWorking("");}
     }
+  }
+  const coreDownloading=versionStatus?.state==="downloading";
+  async function installCore(version:string,expectedDigest?:string){
+    return api<Version>("/versions/install","POST",{version},undefined,undefined,(body)=>{
+      if(!body||typeof body!=="object")return false;
+      const v=body as Version;
+      return typeof v.version==="string"&&/^\d+\.\d+\.\d+$/.test(v.version)&&
+        (version==="latest"||v.version===version)&&typeof v.sha256==="string"&&/^[0-9a-f]{64}$/.test(v.sha256)&&
+        (!expectedDigest||v.sha256===expectedDigest)&&typeof v.installed_at==="number"&&Number.isSafeInteger(v.installed_at)&&v.installed_at>=0;
+    });
   }
   async function login(e: React.FormEvent) {
     e.preventDefault();
@@ -668,10 +691,10 @@ function App() {
   async function applyProfile(id:string,input:Input,revision?:string){
     if(!revision)throw Error("配置版本未知，请关闭编辑器，刷新后重新编辑。");
     const active=runtimeStore.get(id)?.state==="running";
-    if(!active){const epoch=authEpoch.current;const row=await api<Profile>("/profiles/"+enc(id),"PATCH",input,undefined,revision);publishSavedProfile(row,epoch);return "连接配置已保存"}
+    if(!active){const epoch=authEpoch.current;const row=await api<Profile>("/profiles/"+enc(id),"PATCH",input,undefined,revision,body=>profileReceipt(body,id));publishSavedProfile(row,epoch);return "连接配置已保存"}
     if(!window.confirm("客户端正在运行。应用配置需先验证，然后停止并重启客户端，现有连接将短暂中断。继续？"))throw Error("已取消应用配置");
     const epoch=authEpoch.current;
-    const result=await api<{ok:boolean;saved:boolean;restarted:boolean;error?:string}>("/profiles/"+enc(id)+"/config-apply","POST",{profile:input,restart:true},undefined,revision);
+    const result=await api<{ok:boolean;saved:boolean;restarted:boolean;error?:string}>("/profiles/"+enc(id)+"/config-apply","POST",{profile:input,restart:true},undefined,revision,configApplyReceipt);
     if(result.saved&&epoch===authEpoch.current)refreshSequence.current++;
     if(!result.saved)throw Error(result.error??"配置未保存");
     return result.ok? "连接配置已保存"+(result.restarted?"；客户端已重新启动":""):"配置已保存，但客户端后续操作失败："+redactDiagnostic(result.error??"请检查状态");
@@ -681,7 +704,7 @@ function App() {
     await action(
       "edit-" + p.id,
       async () => {
-        const row = await api<Profile>("/profiles/" + enc(p.id));
+        const row = await api<Profile>("/profiles/" + enc(p.id),"GET",undefined,undefined,undefined,body=>profileReceipt(body,p.id));
         if(epoch!==authEpoch.current)return;
         let configToml=row.config_toml??"";
         if(addType){const c=readConfig(configToml); c.proxies??=[];let n=c.proxies.length+1;while(c.proxies.some((q:any)=>q.name==="proxy-"+n))n++;const proxy={name:"proxy-"+n,type:"",localIP:"127.0.0.1",localPort:8080};setProxyType(proxy,addType);c.proxies.push(proxy);if(Array.isArray(c.start)&&c.start.length)c.start=[...c.start.filter((q:any)=>q!=="__frp_pilot_no_proxy__"),proxy.name];proxyName=proxy.name;configToml=writeConfig(c)}
@@ -750,7 +773,7 @@ function App() {
     const epoch=authEpoch.current;
     let outcome:string;
     if(selection.id)outcome=await applyProfile(selection.id,v,selection.revision);
-    else{const row=await api<Profile>("/profiles","POST",v);publishSavedProfile(row,epoch);outcome="连接配置已保存";}
+    else{const row=await api<Profile>("/profiles","POST",v,undefined,undefined,body=>profileReceipt(body));publishSavedProfile(row,epoch);outcome="连接配置已保存";}
     if(epoch!==authEpoch.current)return;
     void refresh();
     setProfileRevision(x=>x+1);
@@ -1629,6 +1652,7 @@ function App() {
                             key={p.id}
                             id={p.id}
                             endpoint={profileEndpoint(p)}
+                            revision={p.revision}
                           />
                         </div>
                       )}
@@ -1641,6 +1665,7 @@ function App() {
                           <ProfileProxyManager
                             key={p.id+"-"+profileRevision}
                             id={p.id}
+                            observedRevision={p.revision}
                             runtime={r}
                             globalBusy={!!working}
                             onBusy={(value) => {
@@ -1691,7 +1716,7 @@ function App() {
           {workspaceProfile&&page==="config"&&<ConfigPage missing={!!orphaned} onDraftChange={noteDraft} leaveGuard={leaveConfig} desktop={desktopMode} key={workspaceProfile.id} profile={workspaceProfile} runtime={rt(workspaceProfile)} onSaved={async()=>{void refresh();setProfileRevision(x=>x+1)}}/>}
           {workspaceProfile&&page==="proxies"&&<Card title="代理工作区" subtitle="运行中修改代理需确认重启；转换状态期间禁止修改。">
             <div className="proxy-quick-add">{["tcp","udp","http","https","stcp","xtcp","sudp","tcpmux"].map(t=><Button key={t} disabled={!!working||["starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void edit(workspaceProfile,undefined,t)}><Plus size={15}/>{t.toUpperCase()}</Button>)}</div>
-            <ProfileProxyManager key={workspaceProfile.id+"-"+profileRevision} id={workspaceProfile.id} runtime={rt(workspaceProfile)} globalBusy={!!working} onBusy={v=>setWorking(v?"proxy":"")} onRefresh={()=>refresh()} onEdit={name=>void edit(workspaceProfile,name)} onDelete={(name,revision)=>{if(!window.confirm("删除代理 "+name+"？"))return;void action("delete-proxy",async()=>{const p=await api<Profile>("/profiles/"+enc(workspaceProfile.id));if(p.revision!==revision)throw Error("配置已在其他窗口修改，请刷新并重新检查后操作。");const c=readConfig(p.config_toml??"");c.proxies=c.proxies.filter((q:any)=>q.name!==name);if(Array.isArray(c.start)){const prior=c.start;c.start=prior.filter((q:any)=>q!==name);if(prior.length&&!c.start.length)c.start=["__frp_pilot_no_proxy__"];}const outcome=await applyProfile(p.id,{name:p.name,version:p.version,enabled:p.enabled,auto_start:p.auto_start,config_toml:writeConfig(c)},revision);setProfileRevision(x=>x+1);if(outcome.includes("失败"))throw Error(outcome)},"代理已删除")}}/>
+            <ProfileProxyManager key={workspaceProfile.id+"-"+profileRevision} id={workspaceProfile.id} observedRevision={workspaceProfile.revision} runtime={rt(workspaceProfile)} globalBusy={!!working} onBusy={v=>setWorking(v?"proxy":"")} onRefresh={()=>refresh()} onEdit={name=>void edit(workspaceProfile,name)} onDelete={(name,revision)=>{if(!window.confirm("删除代理 "+name+"？"))return;void action("delete-proxy",async()=>{const p=await api<Profile>("/profiles/"+enc(workspaceProfile.id));if(p.revision!==revision)throw Error("配置已在其他窗口修改，请刷新并重新检查后操作。");const c=readConfig(p.config_toml??"");c.proxies=c.proxies.filter((q:any)=>q.name!==name);if(Array.isArray(c.start)){const prior=c.start;c.start=prior.filter((q:any)=>q!==name);if(prior.length&&!c.start.length)c.start=["__frp_pilot_no_proxy__"];}const outcome=await applyProfile(p.id,{name:p.name,version:p.version,enabled:p.enabled,auto_start:p.auto_start,config_toml:writeConfig(c)},revision);setProfileRevision(x=>x+1);if(outcome.includes("失败"))throw Error(outcome)},"代理已删除")}}/>
             {(rt(workspaceProfile)?.admin_ready??rt(workspaceProfile)?.process_ready)&&<ClientRegistry id={workspaceProfile.id}/>}
           </Card>}
         </>}
@@ -1699,7 +1724,7 @@ function App() {
           <>
             <Head
               title="FRP 版本管理"
-              detail="安装官方核心、保留多个版本，在连接编辑器中独立切换。"
+              detail="安装官方核心、保留多个版本，在连接编辑器中独立切换。跨版本升级建议先更新服务端 frps，再核对 frpc 兼容性。"
             />
             <div className="settings-stack">
               {versionStatus && (
@@ -1732,25 +1757,23 @@ function App() {
                 title="已安装版本"
                 subtitle={
                   catalogError
-                    ? "核心目录读取失败，请手动刷新。"
-                    : "仅显示服务确认存在的核心。"
+                    ? "核心目录读取失败；已显示的旧结果可能过期，请刷新后核对。"
+                    : catalogLoading?"正在读取当前核心目录…":"仅显示服务确认存在的核心。"
                 }
                 action={
                   <div className="actions">
-                    {bundledCore&&<Button disabled={!!working||versionStatus?.state==="downloading"||!!sameBundleVersion}
-                      onClick={()=>void action("bundled",()=>api("/versions/install","POST",{version:bundledCore.version}),"内置核心已安装")}>
+                    <Button onClick={()=>void refreshCatalog(undefined,true)}><RefreshCw size={15}/>刷新本地核心</Button>
+                    {bundledCore&&<Button disabled={!!working||coreDownloading||!!sameBundleVersion}
+                      onClick={()=>void action("bundled",()=>installCore(bundledCore.version,bundledCore.sha256),"内置核心已安装")}>
                       <Box size={16}/>内置 {bundledCore.version} {bundleInstalled?"已安装":bundleConflict?"同版本摘要不同":"离线安装"}
                     </Button>}
                     <Button
                       kind="primary"
-                      disabled={!!working||versionStatus?.state==="downloading"}
+                      disabled={!!working||coreDownloading}
                       onClick={() =>
                         void action(
                           "latest",
-                          () =>
-                            api("/versions/install", "POST", {
-                              version: "latest",
-                            }),
+                          ()=>installCore("latest"),
                           "最新核心安装请求完成",
                         )
                       }
@@ -1792,7 +1815,7 @@ function App() {
                               <Button
                                 kind="danger"
                                 disabled={
-                                  !!working ||
+                                  !!working || coreDownloading || !catalogLoaded ||
                                   profiles.some(
                                     (p) =>
                                       p.version === v.version ||
@@ -1809,7 +1832,8 @@ function App() {
                                         () =>
                                           api(
                                             "/versions/" + enc(v.version),
-                                            "DELETE",
+                                            "DELETE",undefined,undefined,undefined,
+                                            body=>!!body&&typeof body==="object"&&(body as {ok?:unknown}).ok===true,
                                           ),
                                         "核心版本已移除",
                                       ),
@@ -1836,11 +1860,12 @@ function App() {
               <Card title="核心完整性诊断" subtitle="手动核验本地缓存。损坏核心不会列入可用版本；隔离保留原文件，不删除或覆盖正在使用的核心。"
                 action={<Button disabled={!!working||problemBusy} onClick={()=>void scanVersionProblems()}><Shield size={15}/>{problemBusy?"正在检查…":"扫描损坏核心"}</Button>}>
                 {problemError&&<div role="alert" className="banner error">{problemError}</div>}
-                {versionProblems===null?<p className="muted small">按需扫描本地版本，不影响后台客户端。</p>:versionProblems.length===0?<p role="status" className="small">未发现损坏的本地核心。</p>:<div className="table-wrap"><table className="table"><thead><tr><th>版本</th><th>检测结果</th><th>恢复操作</th></tr></thead><tbody>{versionProblems.map(p=><tr key={p.version}><td>{p.version}</td><td>{redactDiagnostic(p.reason)}{p.blocked_by_profiles&&<p className="small muted">仍被配置引用（包括 latest）。先切换相应配置。</p>}</td><td><Button kind="danger" disabled={!!working||problemBusy||!p.can_quarantine||p.blocked_by_profiles} onClick={()=>{if(!window.confirm("隔离损坏核心 "+p.version+"？原文件会被保留而非删除；隔离后可重新下载可信版本。"))return;void action("quarantine",async()=>{await api("/versions/"+enc(p.version)+"/quarantine","POST");await scanVersionProblems()},"损坏核心已隔离，可重新下载")}}>隔离损坏核心</Button></td></tr>)}</tbody></table></div>}
+                {versionProblems===null?<p className="muted small">按需扫描本地版本，不影响后台客户端。</p>:versionProblems.length===0?<p role="status" className="small">未发现损坏的本地核心。</p>:<div className="table-wrap"><table className="table"><thead><tr><th>版本</th><th>检测结果</th><th>恢复操作</th></tr></thead><tbody>{versionProblems.map(p=><tr key={p.version}><td>{p.version}</td><td>{redactDiagnostic(p.reason)}{p.blocked_by_profiles&&<p className="small muted">仍被配置引用（包括 latest）。先切换相应配置。</p>}</td><td><Button kind="danger" disabled={!!working||coreDownloading||problemBusy||!p.can_quarantine||p.blocked_by_profiles} onClick={()=>{if(!window.confirm("隔离损坏核心 "+p.version+"？原文件会被保留而非删除；隔离后可重新下载可信版本。"))return;void action("quarantine",async()=>{await api("/versions/"+enc(p.version)+"/quarantine","POST",undefined,undefined,undefined,body=>!!body&&typeof body==="object"&&(body as {version?:unknown}).version===p.version&&(body as {status?:unknown}).status==="quarantined");await scanVersionProblems()},"损坏核心已隔离，可重新下载")}}>隔离损坏核心</Button></td></tr>)}</tbody></table></div>}
               </Card>
               <Card
                 title="官方发布版本"
                 subtitle="内置官方核心可离线安装；联网查询更多版本。只有成功查询官方发布源才会标记最新版。旧版本可能缺少安全修复。"
+                action={<Button onClick={()=>setReleaseRevision(n=>n+1)}><RefreshCw size={15}/>{releaseLoading?"重新查询官方版本":"刷新官方版本"}</Button>}
               >
                 {releaseError && (
                   <div className="banner error">{releaseError}</div>
@@ -1868,7 +1893,7 @@ function App() {
                           <tr key={v.version}>
                             <td className="strong">
                               {v.version}{" "}
-                              {v.is_latest && <Badge kind="good">联网核实最新</Badge>}
+                              {v.is_latest && <Badge kind={releaseLoading||releaseError?"neutral":"good"}>{releaseLoading||releaseError?"上次核实最新":"联网核实最新"}</Badge>}
                               {v.verification_source==="bundled_official_archive"&&<Badge>内置 · 离线可用</Badge>}
                               {v.verification_source==="official_manifest_pending"&&<Badge>安装时校验官方清单</Badge>}
                             </td>
@@ -1877,16 +1902,13 @@ function App() {
                             <td>
                               <Button
                                 disabled={
-                                  !!working ||
+                                  !!working || coreDownloading ||
                                   installed.some((i) => i.version === v.version)
                                 }
                                 onClick={() =>
                                   void action(
                                     "install",
-                                    () =>
-                                      api("/versions/install", "POST", {
-                                        version: v.version,
-                                      }),
+                                    ()=>installCore(v.version,v.sha256),
                                     "版本安装请求完成",
                                   )
                                 }
@@ -1916,7 +1938,7 @@ function App() {
                     detail={
                       releaseLoading
                         ? "正在查询官方发布源与对应平台的资源。"
-                        : "若网络连接失败，请稍后重新进入此页面。"
+                        : "若网络连接失败，请点击刷新官方版本重试。"
                     }
                   />
                 )}

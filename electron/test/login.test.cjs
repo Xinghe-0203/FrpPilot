@@ -25,3 +25,19 @@ test('a closing application cannot perform a late registry write after async pro
  canWrite=false;release('off');
  await assert.rejects(pending);assert.equal(writes,0);
 });
+test('orphaned known disabled registration can only be repaired explicitly; never enable via normal setter',async()=>{
+ const {repairDisabled}=require('../login.cjs');
+ let state='disabled_missing',writes=0;
+ const read=async()=>state, repair=async()=>{writes++;state='disabled';return state;};
+ await assert.rejects(setVerified({setLoginItemSettings(){assert.fail('must not enable');}},state,read));
+ await assert.rejects(repairDisabled(state,read,()=>false,repair));assert.equal(writes,0);
+ await repairDisabled(state,read,()=>true,repair);assert.equal(writes,1);assert.equal(state,'disabled');
+ await assert.rejects(repairDisabled(state,read,()=>true,repair));assert.equal(writes,1);
+});
+test('disabled restoration refuses stale, foreign or unconfirmed state instead of enabling',async()=>{
+ const {repairDisabled}=require('../login.cjs');
+ let writes=0;
+ await assert.rejects(repairDisabled('disabled_missing',async()=> 'conflict',()=>true,async()=>{writes++;return 'disabled';}));
+ await assert.rejects(repairDisabled('disabled_missing',async()=> 'disabled_missing',()=>true,async()=>{writes++;return 'on';}));
+ assert.equal(writes,1);
+});

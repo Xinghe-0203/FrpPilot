@@ -34,12 +34,17 @@ jobs:
           python web/tests/browser_electron_experiment.py
           python web/tests/browser_backup_safety.py
           python web/tests/browser_native_handoff_race.py
+          python web/tests/browser_core_catalog_safety.py
+          python web/tests/browser_config_receipt_safety.py
+          python web/tests/browser_probe_safety.py
+          python web/tests/browser_proxy_revision_safety.py
           python web/tests/browser_input_resilience.py
           python web/tests/browser_reading_position.py
           python web/tests/browser_toml_draft_safety.py
           python web/tests/browser_active_profile.py
           python web/tests/browser_desktop_session.py
           python web/tests/browser_startup_preferences.py
+          python web/tests/browser_editor_performance.py
           echo "CHROMIUM=$CHROMIUM" >> "$GITHUB_ENV"
       - name: Exact Linux backend UI preference persistence
         shell: bash
@@ -56,6 +61,9 @@ jobs:
           cargo test --locked --all-targets --features bundled-frp
           cargo build --release --locked --features bundled-frp
           python tests/desktop_preferences_e2e.py --pilot "$PWD/target/release/frp-pilot" --chromium "$CHROMIUM"
+          python web/tests/browser_advanced_editor.py
+          python tests/protocol_e2e.py --pilot "$PWD/target/release/frp-pilot" --archive "$FRP_ARCHIVE"
+          PILOT_BINARY="$PWD/target/release/frp-pilot" SCREENSHOT_DIR="$RUNNER_TEMP/frp-telemetry-screens" python web/tests/browser_telemetry.py
   build-install-verify:
     if: github.ref == 'refs/heads/experiment/electron-windows-x64'
     runs-on: windows-2022
@@ -104,6 +112,7 @@ jobs:
           node --test electron/test/*.test.cjs electron/tests/*.test.cjs
           node electron/test/owned-service.cjs "$FRP_PILOT_TEST_BINARY"
       - name: Assemble Electron runtime, verify binary fuses, compile per-user installer
+        timeout-minutes: 20
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'

@@ -1,6 +1,6 @@
 import React, {useEffect,useLayoutEffect,useState,useRef} from "react";
 import {CloudDownload,FileText,Eye,Edit3,RefreshCw} from "lucide-react";
-import {api,enc,ApiError,exportText,type Profile,type Runtime} from "./api";
+import {api,enc,ApiError,exportText,profileReceipt,configApplyReceipt,type Profile,type Runtime} from "./api";
 import {Button,Card,Field} from "./components";
 import {readLocalText} from "./local-import";
 import {readConfig} from "./config";
@@ -43,7 +43,7 @@ export function ConfigPage({profile,runtime,onSaved,desktop=false,leaveGuard,mis
   async function reveal(){
     if(!window.confirm("完整 TOML 可能含认证凭据，仅在可信设备查看。继续？"))return;
     const g=generation.current,ctrl=new AbortController();revealController.current=ctrl;setLoadingFull(true);setErr("");
-    try{const p=await api<Profile>("/profiles/"+enc(profile.id),"GET",undefined,ctrl.signal);if(!ctrl.signal.aborted&&g===generation.current){setRaw(p.config_toml??"");original.current=p;}}
+    try{const p=await api<Profile>("/profiles/"+enc(profile.id),"GET",undefined,ctrl.signal,undefined,body=>profileReceipt(body,profile.id));if(!ctrl.signal.aborted&&g===generation.current){setRaw(p.config_toml??"");original.current=p;}}
     catch(e){if(g===generation.current)setErr(redactDiagnostic(String(e)));}
     finally{if(revealController.current===ctrl)revealController.current=null;if(g===generation.current)setLoadingFull(false);}
   }
@@ -53,8 +53,8 @@ export function ConfigPage({profile,runtime,onSaved,desktop=false,leaveGuard,mis
     if(!window.confirm(running?"保存配置需要先验证并停止、重启客户端。现有连接将短暂中断，继续？":"保存完整配置将替换该客户端的配置内容。继续？"))return;
     setSaving(true);setErr("");setOutcome("");
     try{try{readConfig(raw)}catch{throw Error("无法解析 TOML，请检查配置语法。")}const input={name:saved.name,enabled:saved.enabled,auto_start:saved.auto_start,version:saved.version,config_toml:raw};
-    if(running){const v=await api<{ok:boolean;saved:boolean;restarted:boolean;error?:string}>("/profiles/"+enc(profile.id)+"/config-apply","POST",{profile:input,restart:true},undefined,saved.revision);if(!v.saved)throw Error(v.error??"未保存配置");setRaw(null);setRevision(x=>x+1);await onSaved();setOutcome(v.ok?"配置已保存"+(v.restarted?"；客户端已重新启动":""):"配置已保存，但后续操作失败："+redactDiagnostic(v.error??"请检查状态"));}
-    else{await api("/profiles/"+enc(profile.id),"PATCH",input,undefined,saved.revision);setRaw(null);setRevision(x=>x+1);await onSaved();setOutcome("配置已保存")}}
+    if(running){const v=await api<{ok:boolean;saved:boolean;restarted:boolean;error?:string}>("/profiles/"+enc(profile.id)+"/config-apply","POST",{profile:input,restart:true},undefined,saved.revision,configApplyReceipt);if(!v.saved)throw Error(v.error??"未保存配置");setRaw(null);setRevision(x=>x+1);await onSaved();setOutcome(v.ok?"配置已保存"+(v.restarted?"；客户端已重新启动":""):"配置已保存，但后续操作失败："+redactDiagnostic(v.error??"请检查状态"));}
+    else{await api("/profiles/"+enc(profile.id),"PATCH",input,undefined,saved.revision,body=>profileReceipt(body,profile.id));setRaw(null);setRevision(x=>x+1);await onSaved();setOutcome("配置已保存")}}
     catch(e){setErr(e instanceof ApiError&&e.status===409?"配置已在别处修改。保留当前未保存内容；请先导出草稿，再重新加载和核对。":redactDiagnostic(String(e)));}finally{setSaving(false);}
   }
   async function download(value:string,name:string){

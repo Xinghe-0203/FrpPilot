@@ -25,10 +25,46 @@ foreach($dir in @($stable,$experiment,$oldRoamingExperiment)){
 }
 if(Test-Path -LiteralPath $productionInstall){throw 'Expected clean production install fixture'}
 $bootBefore=@(Get-ScheduledTask -ErrorAction Stop | Where-Object TaskName -like 'FRP-Pilot-Boot-*' | Sort-Object TaskName | Select-Object -ExpandProperty TaskName) -join ';'
-function Run-Logged([string]$file,[string[]]$arguments,[int]$seconds=180){
-  $p=Start-Process -FilePath $file -ArgumentList $arguments -PassThru
-  if(-not $p.WaitForExit($seconds*1000)){throw "Timeout waiting for $(Split-Path -Leaf $file)"}
-  $p.Refresh();if($p.ExitCode -ne 0){throw "$(Split-Path -Leaf $file) exited $($p.ExitCode)"}
+# GUI shutdown is multiprocess. Microsoft documents that Start-Process -Wait
+# includes descendants; Process.WaitForExit only waits for the main PID.
+function Show-OwnedImagePids {
+  try {
+    $owned=@(Get-CimInstance -Query "SELECT ProcessId,ExecutablePath FROM Win32_Process WHERE Name='FrpPilotElectron.exe' OR Name='frp-pilot.exe'" | Where-Object {$_.ExecutablePath -in @($exe,$side)})
+    if($owned.Count -eq 0){Write-Output 'No exact installed image PIDs visible'}
+    else {foreach($process in $owned){Write-Output ("Installed image PID: "+(Split-Path -Leaf $process.ExecutablePath)+" "+$process.ProcessId)}}
+  } catch {Write-Output 'Unable to inspect exact installed image PIDs'}
+}
+function Wait-InstalledImagesIdle {
+  for($attempt=0;$attempt -le 20;$attempt++){
+    $blocked=$null
+    foreach($file in @($exe,$side)){
+      try {
+        $handle=[IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        $handle.Dispose()
+      } catch {
+        $failure=$_.Exception
+        while($null -ne $failure.InnerException){$failure=$failure.InnerException}
+        $code=$failure.HResult -band 0xffff
+        $blocked=[pscustomobject]@{File=(Split-Path -Leaf $file);Win32=$code;HResult=('{0:X8}' -f $failure.HResult)}
+        break
+      }
+    }
+    if($null -eq $blocked){
+      Write-Output 'PASS exact installed binary handles idle after process tree exited'
+      return
+    }
+    Write-Output ("Installed image busy: "+$blocked.File+" Win32="+$blocked.Win32+" HRESULT="+$blocked.HResult)
+    if($blocked.Win32 -notin @(32,33,1224) -or $attempt -eq 20){
+      Show-OwnedImagePids
+      throw 'Installed image cannot be opened exclusively after smoke test'
+    }
+    Start-Sleep -Milliseconds 250
+  }
+}
+function Run-InstalledSmoke {
+  $p=Start-Process -FilePath $exe -ArgumentList @('--smoke-test') -PassThru -Wait
+  if($p.ExitCode -ne 0){throw "Installed Electron smoke exited $($p.ExitCode)"}
+  Wait-InstalledImagesIdle
 }
 # The fixtures use no private config or credentials. Capture each Inno phase
 # into a unique test log and require exact guard markers for expected failures.
@@ -51,6 +87,54 @@ function Invoke-SetupLogged([string]$program,[string]$expectedRefusal=''){
     throw
   } finally {
     if(Test-Path -LiteralPath $log){Remove-Item -LiteralPath $log}
+  }
+}
+function Read-InnoLogWhileOpen([string]$path){
+  try {
+    $stream=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try {
+      $reader=[IO.StreamReader]::new($stream)
+      try {return $reader.ReadToEnd()} finally {$reader.Dispose()}
+    } finally {$stream.Dispose()}
+  } catch {
+    $failure=$_.Exception
+    while($null -ne $failure.InnerException){$failure=$failure.InnerException}
+    if($failure -is [IO.IOException]){return ''}
+    throw
+  }
+}
+function Test-TransientSidecarLock {
+  # Assert the same image checks pass before creating our deterministic lock,
+  # so the intentional sidecar is the only known competing handle.
+  Wait-InstalledImagesIdle
+  $log=Join-Path $env:RUNNER_TEMP ("electron-transient-qualification-"+[guid]::NewGuid().ToString('N')+".log")
+  $setupArgs=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/LOG="'+$log+'"'))
+  $held=[IO.File]::Open($side,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+  try {
+    $p=Start-Process -FilePath $Installer -ArgumentList $setupArgs -PassThru
+    $deadline=[Diagnostics.Stopwatch]::StartNew()
+    $sawOwnLock=$false
+    while($deadline.Elapsed.TotalSeconds -lt 30 -and -not $p.HasExited){
+      $live=Read-InnoLogWhileOpen $log
+      if($live.Contains('FRP_EXPERIMENT_WAIT BUSY resources\frp-pilot.exe')){
+        $sawOwnLock=$true
+        break
+      }
+      Start-Sleep -Milliseconds 50
+    }
+    if(-not $sawOwnLock){throw 'Transient lock test did not observe the installer wait on its own sidecar handle'}
+    # Release *after* the guard sampled our held handle, never before.
+    $held.Dispose()
+    $held=$null
+    if(-not $p.WaitForExit(180000) -or $p.ExitCode -ne 0){throw 'Installer did not recover after release of transient sidecar lock'}
+    if(-not(Select-String -LiteralPath $log -SimpleMatch -Pattern 'FRP_EXPERIMENT_IDLE_AFTER_WAIT' -Quiet)){throw 'Missing proof of actual re-check after temporary lock'}
+    Write-Output 'PASS temporary sidecar file lock was observed, released, re-checked exclusively, and reinstall completed'
+  } catch {
+    if(Test-Path -LiteralPath $log){((Read-InnoLogWhileOpen $log) -split '\r?\n' | Select-Object -Last 30) | Write-Output}
+    throw
+  } finally {
+    if($null -ne $held){$held.Dispose()}
+    if(Test-Path -LiteralPath $log){Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue}
   }
 }
 function Check-Exact([string]$a,[string]$b){
@@ -81,7 +165,7 @@ function Qualify-Install {
   if($LASTEXITCODE -ne 0){throw 'Installed application data path qualification failed'}
   python packaging/check_runtime.py $side
   if($LASTEXITCODE -ne 0){throw 'Installed Rust desktop backend smoke failed'}
-  Run-Logged $exe @('--smoke-test')
+  Run-InstalledSmoke
   Check-ProfileIsolation
 }
 function Check-Uninstall {
@@ -128,6 +212,102 @@ function Remove-RunFixture([string]$value,[Microsoft.Win32.RegistryValueKind]$ki
       }
     } finally {$run.Dispose()}
   } finally {$base.Dispose()}
+}
+# Native login helper qualification. The caller is a disposable Windows
+# Actions runner; use the exact installed JS and its fixed registry probe.
+$approvalPath='Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+$approvalRun32='Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32'
+$userHive=[Microsoft.Win32.RegistryHive]::CurrentUser
+$machineHive=[Microsoft.Win32.RegistryHive]::LocalMachine
+$view64=[Microsoft.Win32.RegistryView]::Registry64
+$view32=[Microsoft.Win32.RegistryView]::Registry32
+$stringKind=[Microsoft.Win32.RegistryValueKind]::String
+$binaryKind=[Microsoft.Win32.RegistryValueKind]::Binary
+function Read-StartupFixture($hive,$view,[string]$subkey){
+  $base=[Microsoft.Win32.RegistryKey]::OpenBaseKey($hive,$view)
+  try {
+    $regKey=$base.OpenSubKey($subkey,$false)
+    if($null -eq $regKey){return [pscustomobject]@{Present=$false;Kind=$null;Value=$null}}
+    try {
+      if($regKey.GetValueNames() -notcontains $key){return [pscustomobject]@{Present=$false;Kind=$null;Value=$null}}
+      return [pscustomobject]@{Present=$true;Kind=$regKey.GetValueKind($key);Value=$regKey.GetValue($key,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}
+    } finally {$regKey.Dispose()}
+  } finally {$base.Dispose()}
+}
+function Match-StartupFixture($read,$kind,$value){
+  if(-not $read.Present -or $read.Kind -ne $kind){return $false}
+  if($kind -eq $binaryKind){
+    return ($read.Value -is [byte[]] -and [Convert]::ToBase64String($read.Value) -ceq [Convert]::ToBase64String($value))
+  }
+  return ($read.Value -is [string] -and $read.Value -ceq $value)
+}
+function Write-StartupFixture($hive,[string]$subkey,$kind,$value){
+  $base=[Microsoft.Win32.RegistryKey]::OpenBaseKey($hive,$view64)
+  try {
+    $regKey=$base.CreateSubKey($subkey)
+    try {
+      if($regKey.GetValueNames() -contains $key){throw 'Refusing to overwrite a pre-existing test-name registration'}
+      $regKey.SetValue($key,$value,$kind)
+    } finally {$regKey.Dispose()}
+  } finally {$base.Dispose()}
+  if(-not (Match-StartupFixture (Read-StartupFixture $hive $view64 $subkey) $kind $value)){throw 'Startup fixture bytes mismatch'}
+}
+function Remove-StartupFixture($hive,[string]$subkey,$kind,$value){
+  $base=[Microsoft.Win32.RegistryKey]::OpenBaseKey($hive,$view64)
+  try {
+    $regKey=$base.OpenSubKey($subkey,$true)
+    if($null -eq $regKey){return}
+    try {
+      if($regKey.GetValueNames() -contains $key){
+        $read=[pscustomobject]@{Present=$true;Kind=$regKey.GetValueKind($key);Value=$regKey.GetValue($key,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}
+        if(-not(Match-StartupFixture $read $kind $value)){throw 'Refusing to remove foreign or modified test-name registration'}
+        $regKey.DeleteValue($key,$true)
+      }
+    } finally {$regKey.Dispose()}
+  } finally {$base.Dispose()}
+}
+function Invoke-InstalledLoginProbe([string]$operation,[string]$expected){
+  $installed=Join-Path $dest 'resources\app\login.cjs'
+  & node -e 'const a=require("node:assert/strict");const {runLoginProbe}=require(process.argv[1]);(async()=>{const [, ,operation,expected]=process.argv.slice(1);if(operation==="refuse"){await a.rejects(runLoginProbe(process.argv[2],true),e=>typeof e.stderr==="string"&&e.stderr.includes("Expected an absent Run value and exact disabled approval"));}else{a.equal(await runLoginProbe(process.argv[2],operation==="repair"),expected);}console.log("PASS native installed login probe: "+operation+" "+expected);})().catch(()=>{console.error("Installed native login probe failed");process.exitCode=1;});' $installed $exe $operation $expected
+  if($LASTEXITCODE -ne 0){throw "Native installed login probe failed: $operation $expected"}
+}
+# Exact test value, not the user's actual Windows approval: disabled (0x03)
+# and a distinctive 8-byte Windows timestamp. All observed views/buckets
+# must start vacant; no existing registration is overwritten.
+foreach($hive in @($userHive,$machineHive)){
+  foreach($view in @($view32,$view64)){
+    foreach($subkey in @($regSubkey,$approvalPath,$approvalRun32)){
+      if((Read-StartupFixture $hive $view $subkey).Present){throw 'Expected clean startup registration fixture in both hives and views'}
+    }
+  }
+}
+$disabledBytes=[byte[]](@(3,0,0,0)+[BitConverter]::GetBytes(([DateTime]::new(2026,12,24,0,0,0,[DateTimeKind]::Utc)).ToFileTimeUtc()))
+$foreignApproval='foreign-test-approval'
+$machineFixture='"C:\foreign-fixture\not-FrpPilot.exe" --tray'
+function Test-DisabledLoginRepair {
+  Invoke-InstalledLoginProbe 'read' 'off'
+  Write-StartupFixture $userHive $approvalPath $stringKind $foreignApproval
+  try {
+    Invoke-InstalledLoginProbe 'read' 'blocked'
+    Invoke-InstalledLoginProbe 'refuse' 'blocked'
+    if((Read-RunEntry).Present -or -not(Match-StartupFixture (Read-StartupFixture $userHive $view64 $approvalPath) $stringKind $foreignApproval)){throw 'Foreign approval was modified'}
+  } finally {Remove-StartupFixture $userHive $approvalPath $stringKind $foreignApproval}
+  Write-StartupFixture $userHive $approvalPath $binaryKind $disabledBytes
+  Invoke-InstalledLoginProbe 'read' 'disabled_missing'
+  Write-StartupFixture $machineHive $regSubkey $stringKind $machineFixture
+  try {
+    Invoke-InstalledLoginProbe 'read' 'conflict'
+    Invoke-InstalledLoginProbe 'refuse' 'conflict'
+    if((Read-RunEntry).Present -or -not(Match-StartupFixture (Read-StartupFixture $machineHive $view64 $regSubkey) $stringKind $machineFixture)){throw 'Machine registration was modified'}
+  } finally {Remove-StartupFixture $machineHive $regSubkey $stringKind $machineFixture}
+  Invoke-InstalledLoginProbe 'read' 'disabled_missing'
+  Invoke-InstalledLoginProbe 'repair' 'disabled'
+  Invoke-InstalledLoginProbe 'read' 'disabled'
+  if(-not(Match-StartupFixture (Read-RunEntry) $stringKind $owned)){throw 'Missing exact literal disabled Run registration'}
+  if(-not(Match-StartupFixture (Read-StartupFixture $userHive $view64 $approvalPath) $binaryKind $disabledBytes)){throw 'Disabled approval changed during repair'}
+  Invoke-InstalledLoginProbe 'refuse' 'disabled'
+  if(-not(Match-StartupFixture (Read-RunEntry) $stringKind $owned)){throw 'Repeated repair changed Run registration'}
+  Write-Output 'PASS actual installed native helper repairs only exact disabled registration; foreign approval and machine conflict preserved'
 }
 if((Read-RunEntry).Present){throw 'Unexpected pre-existing experiment login entry'}
 $owned='"'+$exe+'" "--tray"'
@@ -204,10 +384,15 @@ try {
     Check-ProfileIsolation
     Write-Output 'PASS busy reinstall/uninstall refused before overwriting installed files'
   } finally {$hold.Dispose()}
+  Test-TransientSidecarLock
+  Check-InstalledFiles
+  Check-ProfileIsolation
   Qualify-Install
-  Write-RunEntry $owned
+  Test-DisabledLoginRepair
   Check-Uninstall
   if((Read-RunEntry).Present){throw 'Owned login entry not removed'}
+  if(-not(Match-StartupFixture (Read-StartupFixture $userHive $view64 $approvalPath) $binaryKind $disabledBytes)){throw 'Uninstall modified preserved Windows disabled approval'}
+  Remove-StartupFixture $userHive $approvalPath $binaryKind $disabledBytes
   Qualify-Install
   Write-RunEntry $foreign
   Check-Uninstall
@@ -225,6 +410,10 @@ try {
   Remove-RunFixture $foreign
   Remove-RunFixture $owned
   Remove-RunFixture $owned ([Microsoft.Win32.RegistryValueKind]::ExpandString)
+  $approval=Read-StartupFixture $userHive $view64 $approvalPath
+  if(Match-StartupFixture $approval $binaryKind $disabledBytes){Remove-StartupFixture $userHive $approvalPath $binaryKind $disabledBytes}
+  elseif(Match-StartupFixture $approval $stringKind $foreignApproval){Remove-StartupFixture $userHive $approvalPath $stringKind $foreignApproval}
+  if(Match-StartupFixture (Read-StartupFixture $machineHive $view64 $regSubkey) $stringKind $machineFixture){Remove-StartupFixture $machineHive $regSubkey $stringKind $machineFixture}
   foreach($file in $marks){
     if((Test-Path -LiteralPath $file) -and [IO.File]::ReadAllText($file) -ceq $marker){Remove-Item -LiteralPath $file}
   }

@@ -52,3 +52,15 @@ test('second instance before slow launch records show intent and tray failure ne
  const hidden=activationState(true);assert.equal(hidden.finish(true),false);assert.equal(hidden.request(),true);
  assert.equal(activationState(true).finish(false),true);assert.equal(activationState(false).finish(true),true);
 });
+test('confirmed native session end requests owned EOF once without blocking or interpreting query event',()=>{
+ const {EventEmitter}=require('node:events');
+ const {bindSessionEnd}=require('../lifecycle.cjs');
+ const w=new EventEmitter();let closing=false,stops=0;
+ const service={stop(){assert(closing);stops++;return new Promise(()=>{});}};
+ bindSessionEnd(w,()=>{closing=true;},service);
+ assert.equal(w.listenerCount('query-session-end'),0);
+ w.emit('query-session-end',{});assert(!closing);assert.equal(stops,0);
+ const event={preventDefault(){assert.fail('must not block session end');}};
+ w.emit('session-end',event);assert(closing);assert.equal(stops,1);
+ w.emit('session-end',event);assert.equal(stops,1);
+});

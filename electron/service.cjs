@@ -38,14 +38,14 @@ class ReconnectChannel {
   }
 }
 class OwnedService {
-  constructor(executable, data, smoke = false) {
+  constructor(executable, data, smoke = false, spawnProcess = spawn) {
     this.origin = null; this.dead = false;
     this.token = randomBytes(24).toString('hex');
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^frp_pilot_/i.test(k)));
     env.FRP_PILOT_DESKTOP_TOKEN = this.token;
     this.ready = new Promise((ok, no) => { this.ok = ok; this.no = no; });
     this.closed = new Promise(ok => { this.done = ok; });
-    this.child = spawn(executable, ['--desktop', '--desktop-ui-preferences', '--bind', '127.0.0.1:0','--data-dir',data, ...(smoke ? ['--no-auto-download'] : [])], {env, windowsHide:true, shell:false, stdio:['pipe','pipe','ignore']});
+    this.child = spawnProcess(executable, ['--desktop', '--desktop-ui-preferences', '--bind', '127.0.0.1:0','--data-dir',data, ...(smoke ? ['--no-auto-download'] : [])], {env, windowsHide:true, shell:false, stdio:['pipe','pipe','ignore']});
     this.reconnects=new ReconnectChannel((nonce,callback)=>this.child.stdin.write(nonce,'ascii',callback));
     this.timer = setTimeout(() => { this.no(new Error('本机服务未在规定时间内就绪')); this.stop(); }, 30000);
     const end = (code,signal) => {
@@ -54,9 +54,16 @@ class OwnedService {
       clearTimeout(this.timer);
       this.no(new Error('本机服务未启动或已经停止'));
       this.reconnects.fail();
-      this.done(); this.onExit?.();
+      this.onExit?.();
     };
     this.child.once('error', end); this.child.once('exit', end);
+    // 'exit' invalidates all authority immediately. 'close' follows after
+    // child's stdio has drained; it is the actual completion barrier for
+    // a parent explicitly stopping its owned service.
+    this.child.once('close',(code,signal)=>{
+      end(code,signal);
+      this.done();
+    });
     this.child.stdin.on('error',()=>this.reconnects.fail());
     this.child.stdout.on('error',()=>this.reconnects.fail());
     let remainder = '', discarding=false;
@@ -94,9 +101,11 @@ class OwnedService {
     return this.reconnects.request(this.origin);
   }
   async stop() {
-    if (this.dead) return;
-    if (!this.stopping) {
-      this.stopping=true; this.reconnects.fail(); this.child.stdin.end(); // inherited EOF triggers graceful Rust shutdown, including owned frpc children.
+    if (!this.dead && !this.stopping) {
+      this.stopping=true; this.reconnects.fail();
+      // Inherited EOF asks Rust to stop only its own tunnels. If the pipe is
+      // already closing/broken we still wait for the child close barrier.
+      try{this.child.stdin.end();}catch{/* observed exit or timeout resolves status */}
     }
     return this.closed;
   }

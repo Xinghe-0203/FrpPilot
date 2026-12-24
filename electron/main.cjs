@@ -8,7 +8,7 @@ const { randomUUID } = require('node:crypto');
 const { OwnedService } = require('./service.cjs');
 const { classifyNavigation, allowExternal, allowClipboardWrite } = require('./policy.cjs');
 const { saveExport } = require('./save.cjs');
-const {launchAllowed,prepareRoot,activationState}=require('./lifecycle.cjs');
+const {launchAllowed,prepareRoot,activationState,bindSessionEnd}=require('./lifecycle.cjs');
 if(!launchAllowed(app.isPackaged,process.argv.slice(1),name=>app.commandLine.hasSwitch(name))){
   console.error('Unsupported Electron launch arguments; service not started');
   app.exit(2); return;
@@ -28,8 +28,8 @@ try{
 const data = path.join(root,'data');
 const icon = path.join(__dirname,'icon.png');
 const binary = path.join(app.isPackaged ? process.resourcesPath : path.join(__dirname,'dev-bin'), 'frp-pilot'+(process.platform==='win32'?'.exe':''));
-let win, tray, service, closing=false, exitReady=false, exitCode=0, prefsBusy=false, failureShown=false, loginTransition=null, exitPrompt=false;
-const {loginStatus,setVerified}=require('./login.cjs');
+let win, tray, service, closing=false, exitReady=false, exitCode=0, prefsBusy=false, failureShown=false, loginTransition=null, exitPrompt=false, sessionEnding=false;
+const {loginStatus,setVerified,repairDisabled}=require('./login.cjs');
 const message = (w,options) => w && !w.isDestroyed() ? dialog.showMessageBox(w,options) : dialog.showMessageBox(options);
 function show(){
   if(closing || smoke)return;
@@ -45,10 +45,17 @@ async function preferences() {
     if(closing || !win || win.isDestroyed())return;
     const enabled=status==='on';
     const supported=installedWindows && (status==='on'||status==='off');
-    const r=await message(win,{type:'info',title:'启动设置',message:'Electron 实验版启动设置',detail:(supported?'登录后启动：'+(enabled?'已开启':'已关闭'):(status==='disabled'?'登录后启动已在 Windows 启动应用中禁用，请在系统设置中更改':status==='conflict'?'登录启动项与当前安装不符，保持不变':'当前环境不提供登录启动设置'))+'。关闭窗口会保留托盘与隧道；从托盘退出才停止本实验版的连接。实验版使用独立数据，不接管正式版的登录前计划任务。',buttons:supported?['关闭',enabled?'关闭登录后启动':'开启登录后启动']:['关闭'],defaultId:0,cancelId:0});
-    if(!closing && supported && r.response===1){
-      loginTransition=setVerified(app,status,loginStatus,()=>!closing);
-      try{await loginTransition;}finally{loginTransition=null;}
+    const canRepair=installedWindows && status==='disabled_missing';
+    const detail=supported?'登录后启动：'+(enabled?'已开启':'已关闭'):
+      status==='disabled'?'登录后启动已在 Windows 启动应用中禁用，请在系统设置中更改':
+      canRepair?'上次卸载后保留了 Windows 的禁用选择。可以恢复登记，但仍保持禁用；随后在 Windows 设置的启动应用中自行启用。':
+      status==='conflict'||status==='blocked'?'登录启动项或系统审批记录与当前安装不符，保持不变':'当前环境不提供登录启动设置';
+    const buttons=supported?['关闭',enabled?'关闭登录后启动':'开启登录后启动']:canRepair?['关闭','恢复登记（仍禁用）']:['关闭'];
+    const r=await message(win,{type:'info',title:'启动设置',message:'Electron 实验版启动设置',detail:detail+'。关闭窗口会保留托盘与隧道；从托盘退出才停止本实验版的连接。实验版使用独立数据，不接管正式版的登录前计划任务。',buttons,defaultId:0,cancelId:0});
+    if(!closing && (supported||canRepair) && r.response===1){
+      loginTransition=canRepair?repairDisabled(status,loginStatus,()=>!closing):setVerified(app,status,loginStatus,()=>!closing);
+      try{await loginTransition;if(canRepair)brief('已恢复登记并保留 Windows 禁用设置。若需要登录后启动，请在 Windows 设置中启用。');}
+      finally{loginTransition=null;}
     }
   } finally {prefsBusy=false;}
 }
@@ -70,12 +77,14 @@ async function shutdown(code=0) {
   // A confirmed mutation already in progress must finish its verification /
   // conditional rollback. An unstarted change is cancelled on closing.
   if(loginTransition)await loginTransition.catch(()=>{});
+  if(sessionEnding)return;
   // Never force-kill frpc or terminate an independently owned service.
   if(service) {
     const stopped=service.stop();
     for(;;){
       let t;const done=await Promise.race([stopped.then(()=>true),new Promise(r=>{t=setTimeout(()=>r(false),15000);})]);
       clearTimeout(t);
+      if(sessionEnding)return;
       if(done){
         if(exitCode===0 && !service.cleanlyClosed){
           exitCode=5;
@@ -85,6 +94,7 @@ async function shutdown(code=0) {
       }
       if(smoke){console.error('Rust service graceful shutdown timed out');exitCode=4;break;}
       const r=await message(null,{type:'warning',message:'仍在等待本机服务安全停止',detail:'已请求关闭本实验版的后台连接。可以继续等待，或先退出界面；不会强杀其他服务。',buttons:['继续等待','仅退出界面'],defaultId:0,cancelId:0}).catch(()=>({response:1}));
+      if(sessionEnding)return;
       if(r.response===1){if(exitCode===0)exitCode=4;break;}
     }
   }
@@ -114,6 +124,10 @@ async function main() {
   if(!owned.live() || closing){if(!closing)renderFailure('服务在连接之前已停止。');return;}
   const w = new BrowserWindow({title:'FRP Pilot · Electron',width:1280,height:820,minWidth:560,minHeight:420,icon,show:false,backgroundColor:'#f6f8fc',webPreferences:{session:ses,contextIsolation:true,sandbox:true,nodeIntegration:false,nodeIntegrationInWorker:false,nodeIntegrationInSubFrames:false,webSecurity:true,allowRunningInsecureContent:false,webviewTag:false,devTools:false,navigateOnDragDrop:false,spellcheck:false}});
   win=w;
+  // Windows does not emit before-quit on logout/reboot/shutdown. Once a
+  // session really is ending, close the inherited pipe promptly without
+  // blocking the OS, forcing processes, or displaying more prompts.
+  bindSessionEnd(w,()=>{sessionEnding=true;closing=true;},owned);
   const wc=w.webContents;
   const live=()=>!closing && owned.live() && win===w && !w.isDestroyed();
   const isRoot=()=> live() && wc.getURL()===expected+'/';
@@ -232,7 +246,7 @@ async function main() {
     }
   }catch{renderFailure('管理界面未通过本机会话验证。');}
 }
-app.on('before-quit',e=>{if(!exitReady){e.preventDefault();void shutdown();}});
+app.on('before-quit',e=>{if(!exitReady && !sessionEnding){e.preventDefault();void shutdown();}});
 app.on('window-all-closed',()=>{if(!tray && !closing && !failureShown && !smoke)app.quit();});
 if(!smoke && !app.requestSingleInstanceLock()){app.exit(0);}
 else{

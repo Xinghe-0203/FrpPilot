@@ -2,7 +2,7 @@
 
 这是独立实验，不是 v1.0.0 的更新。安装目标仅为当前用户的
 `%LOCALAPPDATA%\Programs\FrpPilotElectronExperiment`。安装程序不注册系统服务、不请求管理员权限，不写入生产版目录、用户数据或开机计划任务。
-从开始菜单打开 **FRP Pilot Electron Experiment**。不要将它安装到生产版目录，勿用管理员身份运行。退出实验版后再安装不同候选。
+从开始菜单打开 **FRP Pilot Electron Experiment**。不要将它安装到生产版目录，勿用管理员身份运行。升级或卸载前请从托盘完整退出实验版；安装器最多等待 5 秒处理短暂文件锁，不会终止进程或强制重启。安装/卸载期间不要再次打开实验版。当前独占文件预检查并不等同于覆盖安装全程的跨进程互斥锁，不能保证对同时启动应用的原子安全；完整共享互斥机制仍是后续正式发布前的验收项。
 
 **安装和回退**：在实验分支的 [Actions](https://github.com/Xinghe-0203/FrpPilot/actions/workflows/electron-windows-x64.yml) 打开成功的运行，下载对应提交的 Windows x64 artifact，解压后用 `Get-FileHash -Algorithm SHA256 <安装包.exe>` 与随附 `SHA256SUMS` 对照。安装包未签名，不要关闭系统安全保护。可通过 Windows「设置 → 应用 → 已安装的应用」仅卸载本实验程序；不会删除用户配置和日志。回到原版只需打开原来的启动项。此分支不写 GitHub Releases，不会向生产用户推送更新。实验版没有独立的登录前任务，不能用它注册机器级任务；生产版既有任务不受影响。
 

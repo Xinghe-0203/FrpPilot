@@ -50,4 +50,12 @@ function activationState(trayOnly){
     finish(trayAvailable){ready=true;return requested||!trayAvailable;},
   };
 }
-module.exports={launchAllowed,localAppData,prepareRoot,activationState};
+function bindSessionEnd(window,onEnd,service){
+  // Confirmed native session end only. Never intercept query-session-end,
+  // delay OS shutdown, or await work in the event callback.
+  window.once('session-end',()=>{
+    onEnd();
+    try{void Promise.resolve(service.stop()).catch(()=>{});}catch{/* best effort; OS is ending the session */}
+  });
+}
+module.exports={launchAllowed,localAppData,prepareRoot,activationState,bindSessionEnd};
