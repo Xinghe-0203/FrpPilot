@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real official FRP relay in independently owned background mode.
 Linux exercises the private boot-daemon protocol. Windows CI additionally
-registers a disposable, least-privilege same-user S4U BootTrigger task and
+registers a disposable, least-privilege same-user dedicated-standard-account PASSWORD BootTrigger task and
 starts it on demand in Session 0. This is NOT a cold-boot/reboot test.
 """
 import argparse
@@ -123,20 +123,6 @@ def powershell(script, env=None, phase="command"):
 def ps_quote(value):
     return "'" + str(value).replace("'","''") + "'"
 
-def elevated_scheduler(script, op, pilot, service, sid, test_id):
-    # Same-user UAC registration uses the unmodified production script.
-    # No account password, token or key is passed to the elevated process.
-    args = ("& "+ps_quote(script)+" -Operation "+ps_quote(op)+" -ExecutablePath "+ps_quote(pilot)+
-            " -DataDir "+ps_quote(service)+" -ExpectedSid "+ps_quote(sid)+" -TestId "+ps_quote(test_id))
-    encoded=base64.b64encode(("try { "+args+"; exit 0 } catch { exit 1 }").encode("utf-16-le")).decode("ascii")
-    wrapper=(r"$p=Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') "
-             "-ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','"+encoded+
-             "') -Verb RunAs -WindowStyle Hidden -PassThru; "
-             "if(-not $p.WaitForExit(90000)){throw 'Same-user UAC task operation timed out'}; "
-             "if($p.ExitCode -ne 0){throw 'Same-user UAC task operation failed'}")
-    powershell(wrapper,phase="scheduler-elevated")
-
-
 def print_task_snapshot(phase, snapshot):
     assert phase in ("register", "start", "waiting", "failed")
     state=snapshot["state"]
@@ -256,7 +242,7 @@ def main():
             p.error("Windows task fixture is restricted to disposable GitHub Actions runners")
         script=args.scheduler_script.resolve(strict=True);desktop=args.desktop.resolve(strict=True)
         if os.environ.get("FRP_BOOT_FIXTURE_WORKER")!="1":
-            p.error("Windows S4U qualification requires the ordinary-user CI wrapper")
+            p.error("Windows qualification requires the dedicated standard-user CI wrapper")
         test_id=os.environ.get("FRP_BOOT_TEST_ID","")
         assert re.fullmatch(r"[a-f0-9]{32}",test_id),"Invalid isolated task ID"
         identity=json.loads(powershell("""$id=[Security.Principal.WindowsIdentity]::GetCurrent(); $p=[Security.Principal.WindowsPrincipal]::new($id); @{sid=$id.User.Value;admin=$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator);local=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)}|ConvertTo-Json -Compress""",phase="identity"))
@@ -264,16 +250,13 @@ def main():
         assert re.fullmatch(r"S-1-5-21-(?:[0-9]+-){3}[0-9]+",sid) and not sid.endswith("-500"),"Expected non-built-in local user"
         assert sid==os.environ.get("FRP_BOOT_EXPECTED_SID") and not identity["admin"],"Expected same-user medium worker"
         assert os.path.normcase(identity["local"])==os.path.normcase(os.environ["LOCALAPPDATA"]),"Worker known-folder mismatch"
-        fixture=Path(identity["local"])/"io.frppilot.desktop"/("boot-test-"+test_id)
+        fixture=Path(identity["local"])/"io.frppilot.desktop"
         service=fixture/"service";assert not fixture.exists()
         # The ordinary medium account creates the private root via the actual
         # manager. Do not synthesize an elevated ACL or change system ACLs.
-        task=f"FRP-Pilot-Boot-{sid}-test-{test_id}"
-        def scheduler(op, elevated=False):
-            if elevated:
-                elevated_scheduler(script,op,pilot,service,sid,test_id)
-                return scheduler("Status")
-            result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",str(script),"-Operation",op,"-ExecutablePath",str(pilot),"-DataDir",str(service),"-ExpectedSid",sid,"-TestId",test_id],capture_output=True,text=True,timeout=90)
+        task=f"FRP-Pilot-Boot-{sid}"
+        def scheduler(op):
+            result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",str(script),"-Operation",op,"-ExecutablePath",str(pilot),"-DataDir",str(service),"-ExpectedSid",sid ],capture_output=True,text=True,timeout=90)
             if result.returncode:
                 for line in result.stdout.splitlines():
                     if re.fullmatch(r"FRP_TASK_ERROR (preflight|identity|paths|scheduler|lookup|ownership|mutation|snapshot) -?[0-9]+",line) or re.fullmatch(r"FRP_TASK_IDENTITY match=(true|false) ordinary=(true|false) rid500=(true|false)",line):
@@ -336,7 +319,10 @@ def main():
                 terminate(server);server=None
                 if windows:
                     created=True
-                    print_task_snapshot("register",scheduler("Register",elevated=True))
+                    enrolled=scheduler("Status")
+                    assert not enrolled["enabled"] and enrolled["state"]=="disabled", "Expected protected disabled enrollment"
+                    print_task_snapshot("register",enrolled)
+                    scheduler("Enable")
                     attempt_started_ms=int(time.time()*1000)
                     print_task_snapshot("start",scheduler("Start"))
                 else:
@@ -376,11 +362,11 @@ def main():
                         else:raise AssertionError(f"Unexpected success for {invalid} on active owned task")
                         assert scheduler("Status")["state"]=="running"
                     # Actual native GUI attaches to this existing task-owned daemon.
-                    attached=subprocess.run([str(desktop),"--boot-attach-test",test_id],timeout=180)
+                    attached=subprocess.run([str(desktop),"--boot-attach-test","normal"],timeout=180)
                     assert attached.returncode==0,"Native GUI boot attach qualification failed"
                     # Closing the desktop must not stop the independently scheduled service.
                     assert forward()
-                    scheduler("Disable",elevated=True)
+                    scheduler("Disable")
                 else:
                     duplicate=subprocess.Popen([str(pilot),"--desktop-background","--bind","127.0.0.1:0","--data-dir",str(service)],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                     try:assert duplicate.wait(timeout=15)!=0,"Duplicate daemon acquired singleton"
@@ -398,19 +384,19 @@ def main():
                         probe=dict(os.environ,BOOT_DAEMON_PID=str(task_pid))
                         assert powershell('''if (Get-Process -Id ([int]$env:BOOT_DAEMON_PID) -ErrorAction SilentlyContinue) { 'alive' } else { 'gone' }''',probe)=="gone", "Original task daemon still running"
                     assert not scheduler("Status")["enabled"]
-                    scheduler("Enable",elevated=True)
+                    scheduler("Enable")
                     attempt_started_ms=int(time.time()*1000)
                     print_task_snapshot("start",scheduler("Start"))
                     next_d=wait_scheduled_descriptor(service,scheduler,attempt_started_ms)
                     assert next_d["key"]!=d["key"],"Stale descriptor key reused"
                     d=next_d;eventually(forward,timeout=60)
-                    scheduler("Disable",elevated=True);action(d,"stop");eventually(task_stopped,timeout=40)
+                    scheduler("Disable");action(d,"stop");eventually(task_stopped,timeout=40)
                     eventually(lambda:not (service/"desktop-endpoint.json").exists(),timeout=40)
                     eventually(lambda:not forward(),timeout=30)
-                    scheduler("Remove",elevated=True);created=False
+                    scheduler("Remove");created=False
                     assert scheduler("Status")["state"]=="missing"
                 print("PASS authenticated desktop attach and independently owned graceful shutdown",flush=True)
-                if windows:print("PASS registered S4U BootTrigger on-demand in noninteractive Session 0, verified SID, actual native desktop attach, active-task overwrite/remove rejection, disable/stop/re-enable/start/remove (not cold reboot)",flush=True)
+                if windows:print("PASS registered PASSWORD BootTrigger on-demand in noninteractive Session 0, verified SID, actual native desktop attach, active-task overwrite/remove rejection, disable/stop/re-enable/start/remove (not cold reboot)",flush=True)
             except BaseException:
                 if windows and created:
                     task_failure_diagnostics(scheduler,task,pilot,service,attempt_started_ms)
@@ -422,9 +408,9 @@ def main():
                 if windows and created:
                     try:
                         if scheduler("Status")["state"]!="missing":
-                            scheduler("Disable",elevated=True)
+                            scheduler("Disable")
                             eventually(lambda:scheduler("Status")["state"] in ("disabled","ready","missing"),timeout=20)
-                            if scheduler("Status")["state"]!="missing":scheduler("Remove",elevated=True)
+                            if scheduler("Status")["state"]!="missing":scheduler("Remove")
                         created=scheduler("Status")["state"]!="missing"
                     except Exception:print("WARNING disposable task cleanup requires runner teardown",flush=True)
                 terminate(seed);terminate(direct);terminate(server);echo.shutdown();echo.server_close()

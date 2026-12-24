@@ -8,9 +8,9 @@ param(
     [string]$TestId
 )
 # Disposable GitHub-hosted Windows qualification ONLY. Production has no
-# identity override. Never alter UAC, token integrity, desktop ACL or policy.
+# identity override. Never alter UAC, token integrity, desktop ACL or broad policy. Only a temporary dedicated account is provisioned.
 $ErrorActionPreference = 'Stop'
-if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Ordinary-user boot fixture restricted to disposable CI.' }
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Ordinary-user boot fixture restricted to disposable hosted Windows CI.' }
 function Get-IdentityFacts {
     $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -19,7 +19,7 @@ function Get-IdentityFacts {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect actual Windows token.' }
     $medium=@($groups | Where-Object { $_ -match 'S-1-16-8192(?:,|")' }).Count -gt 0
     $high=@($groups | Where-Object { $_ -match 'S-1-16-(12288|16384)(?:,|")' }).Count -gt 0
-    return @{sid=$sid; ordinary=($sid -match '^S-1-5-21-(\d+-){3}\d+$' -and -not $sid.EndsWith('-500')); rid500=$sid.EndsWith('-500'); admin=$admin; medium=$medium; high=$high}
+    return @{sid=$sid; adminGroup=(@($groups | Where-Object { $_ -match 'S-1-5-32-544(?:,|")' }).Count -gt 0); ordinary=($sid -match '^S-1-5-21-(\d+-){3}\d+$' -and -not $sid.EndsWith('-500')); rid500=$sid.EndsWith('-500'); admin=$admin; medium=$medium; high=$high}
 }
 function Safe-Facts($facts,[string]$label) {
     Write-Output ("{0}: ordinary={1} rid500={2} admin_token={3} medium={4} high={5}" -f $label,$facts.ordinary,$facts.rid500,$facts.admin,$facts.medium,$facts.high)
@@ -36,8 +36,8 @@ if ($Worker) {
     Safe-Facts $facts 'BOOT_WORKER_IDENTITY'
     $sameSid=$facts.sid -ceq $env:FRP_BOOT_EXPECTED_SID
     Write-Output "BOOT_WORKER_SAME_SID=$sameSid"
-    if (-not $sameSid -or -not $facts.ordinary -or $facts.admin -or -not $facts.medium -or $facts.high -or (Get-Lua) -ne 1) {
-        throw 'Worker must be ordinary same-user split-token medium, with existing UAC enabled.'
+    if (-not $sameSid -or -not $facts.ordinary -or $facts.admin -or $facts.adminGroup -or -not $facts.medium -or $facts.high -or (Get-Lua) -ne 1) {
+        throw 'Worker must be dedicated standard-user medium, with existing UAC enabled.'
     }
     # Alternate credential processes can inherit parent environment. Resolve
     # the loaded account's real profile through known-folder APIs instead.
@@ -50,24 +50,7 @@ if ($Worker) {
     $env:LOCALAPPDATA=$local; $env:USERPROFILE=$profile
     $env:TEMP=Join-Path $local 'Temp'; $env:TMP=$env:TEMP
     $null=New-Item -ItemType Directory -Path $env:TEMP -Force
-    # Prove same-user UAC elevation is possible on this unchanged runner.
-    # This is a read-only token check, not the background service.
-    $probe = @'
-$e=[Security.Principal.WindowsIdentity]::GetCurrent()
-$p=[Security.Principal.WindowsPrincipal]::new($e)
-if($e.User.Value -cne $env:FRP_BOOT_EXPECTED_SID -or -not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){exit 1}
-exit 0
-'@
-    # UAC may not inherit custom env; bind exact expected SID in fixed script
-    # (SID is not a credential; it is never printed).
-    $probe=$probe.Replace('$env:FRP_BOOT_EXPECTED_SID',("'"+$facts.sid+"'"))
-    $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
-    try {
-        $elevated=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) -Verb RunAs -WindowStyle Hidden -PassThru
-        if(-not $elevated.WaitForExit(90000)){throw 'Same-user UAC probe timed out.'}
-        if($elevated.ExitCode -ne 0){throw 'Same-user UAC token identity/elevation proof failed.'}
-    } catch { Write-Output 'BOOT_WORKER_UAC_PROBE_FAILED'; throw 'Same-user UAC probe did not succeed on this runner.' }
-    Write-Output 'PASS same-user ordinary split-token UAC registration context'
+    Write-Output 'PASS dedicated standard account medium token and profile'
     if ($DiagnosticOnly) { return }
     if ($TestId -cnotmatch '^[a-f0-9]{32}$') { throw 'Invalid worker test ID.' }
     $env:FRP_BOOT_TEST_ID=$TestId
@@ -86,6 +69,91 @@ exit 0
     return
 }
 
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using System.Collections.Generic;
+public static class FrpProbeToken {
+ [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,uint pid);
+ [DllImport("kernel32.dll",SetLastError=true)] static extern bool CloseHandle(IntPtr h);
+ [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr h,uint flags,StringBuilder path,ref uint len);
+ [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr p,uint access,out IntPtr token);
+ [DllImport("advapi32.dll",SetLastError=true)] static extern bool GetTokenInformation(IntPtr t,int c,IntPtr buf,int len,out int needed);
+ [StructLayout(LayoutKind.Sequential)] struct SidAttr { public IntPtr Sid; public uint Attr; }
+ [StructLayout(LayoutKind.Sequential)] struct GroupHeader { public uint Count; public SidAttr First; }
+ public class Facts { public bool SidMatch; public int Session; public int Elevation; public int ElevationType; public int Integrity; public bool AdminEnabled; public bool AdminDenyOnly; public string[] GroupSids; }
+ [DllImport("advapi32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool LogonUserW(string user,string domain,IntPtr password,int logonType,int provider,out IntPtr token);
+ public static int BatchLogon(string user,string domain,IntPtr password){
+  IntPtr token=IntPtr.Zero;
+  try {if(!LogonUserW(user,domain,password,4,0,out token))return Marshal.GetLastWin32Error();return 0;}
+  finally {if(token!=IntPtr.Zero)CloseHandle(token);}
+ }
+ [StructLayout(LayoutKind.Sequential)] struct LsaString {public ushort Length,MaximumLength;public IntPtr Buffer;}
+ [StructLayout(LayoutKind.Sequential)] struct LsaObjectAttributes {public uint Length;public IntPtr RootDirectory,ObjectName;public uint Attributes;public IntPtr SecurityDescriptor,SecurityQualityOfService;}
+ [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr system, ref LsaObjectAttributes attrs, uint rights, out IntPtr policy);
+ [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr policy);
+ [DllImport("advapi32.dll")] static extern uint LsaFreeMemory(IntPtr memory);
+ [DllImport("advapi32.dll")] static extern uint LsaNtStatusToWinError(uint status);
+ [DllImport("advapi32.dll")] static extern uint LsaEnumerateAccountsWithUserRight(IntPtr policy,ref LsaString right,out IntPtr buffer,out uint count);
+ [DllImport("advapi32.dll")] static extern uint LsaAddAccountRights(IntPtr policy,byte[] sid,ref LsaString right,uint count);
+ [DllImport("advapi32.dll")] static extern uint LsaRemoveAccountRights(IntPtr policy,byte[] sid,[MarshalAs(UnmanagedType.U1)] bool all,ref LsaString right,uint count);
+ static LsaString Name(string s){return new LsaString{Length=(ushort)(s.Length*2),MaximumLength=(ushort)(s.Length*2+2),Buffer=Marshal.StringToHGlobalUni(s)};}
+ static void Check(uint status){if(status!=0)throw new Win32Exception((int)LsaNtStatusToWinError(status));}
+ static IntPtr Policy(uint access){var a=new LsaObjectAttributes();a.Length=(uint)Marshal.SizeOf(a);IntPtr p;Check(LsaOpenPolicy(IntPtr.Zero,ref a,access,out p));return p;}
+ public static string[] AccountsWithRight(string right){
+   if(right!="SeBatchLogonRight" && right!="SeDenyBatchLogonRight")throw new ArgumentException("Unexpected right");
+   IntPtr p=Policy(0x0800|0x0001),b=IntPtr.Zero;var s=Name(right);uint count;
+   try{uint status=LsaEnumerateAccountsWithUserRight(p,ref s,out b,out count);if(status==0x8000001A || status==0xC0000034)return new string[0];Check(status);
+     if(count>65536)throw new InvalidOperationException("Too many accounts");var result=new List<string>();
+     for(uint i=0;i<count;i++)result.Add(new SecurityIdentifier(Marshal.ReadIntPtr(b,(int)(i*IntPtr.Size))).Value);return result.ToArray();
+   }finally{if(b!=IntPtr.Zero)LsaFreeMemory(b);Marshal.FreeHGlobal(s.Buffer);LsaClose(p);}
+ }
+ public static void SetBatchRight(string identity,bool add){
+   var sid=new SecurityIdentifier(identity);if(!identity.StartsWith("S-1-5-21-")||identity.EndsWith("-500")||identity.EndsWith("-501"))throw new ArgumentException("Not isolated local-account SID");
+   var b=new byte[sid.BinaryLength];sid.GetBinaryForm(b,0);
+   IntPtr p=Policy(0x0800|0x0010);var s=Name("SeBatchLogonRight");
+   try{Check(add?LsaAddAccountRights(p,b,ref s,1):LsaRemoveAccountRights(p,b,false,ref s,1));}
+   finally{Marshal.FreeHGlobal(s.Buffer);LsaClose(p);}
+ }
+ static IntPtr Read(IntPtr t,int c) {
+  int n; GetTokenInformation(t,c,IntPtr.Zero,0,out n);
+  if(n<=0 || n>1048576) throw new InvalidOperationException("Invalid token info length");
+  IntPtr p=Marshal.AllocHGlobal(n);
+  if(!GetTokenInformation(t,c,p,n,out n)){int e=Marshal.GetLastWin32Error();Marshal.FreeHGlobal(p);throw new Win32Exception(e);} return p;
+ }
+ static int Number(IntPtr t,int c){IntPtr p=Read(t,c);try{return Marshal.ReadInt32(p);}finally{Marshal.FreeHGlobal(p);}}
+ static string Sid(IntPtr t,int c){IntPtr p=Read(t,c);try{return new SecurityIdentifier(Marshal.ReadIntPtr(p)).Value;}finally{Marshal.FreeHGlobal(p);}}
+ public static Facts Inspect(uint pid,string expectedImage,string expectedSid){
+  IntPtr proc=OpenProcess(0x1000,false,pid); if(proc==IntPtr.Zero)throw new Win32Exception(Marshal.GetLastWin32Error());
+  IntPtr tok=IntPtr.Zero;
+  try {
+   uint len=32768;var image=new StringBuilder((int)len);
+   if(!QueryFullProcessImageName(proc,0,image,ref len) || !String.Equals(image.ToString(),expectedImage,StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("Unexpected process image");
+   if(!OpenProcessToken(proc,0x0008,out tok))throw new Win32Exception(Marshal.GetLastWin32Error());
+   var f=new Facts(); f.SidMatch=String.Equals(Sid(tok,1),expectedSid,StringComparison.Ordinal);
+   f.Session=Number(tok,12);f.Elevation=Number(tok,20);f.ElevationType=Number(tok,18);
+   string il=Sid(tok,25);f.Integrity=Int32.Parse(il.Substring(il.LastIndexOf('-')+1));
+   IntPtr groups=Read(tok,2);
+   try {
+    int count=Marshal.ReadInt32(groups);if(count<0 || count>4096)throw new InvalidOperationException("Invalid group count");
+    int ofs=Marshal.OffsetOf(typeof(GroupHeader),"First").ToInt32();int size=Marshal.SizeOf(typeof(SidAttr));
+    var sids=new List<string>();
+    for(int i=0;i<count;i++){
+     var sa=(SidAttr)Marshal.PtrToStructure(IntPtr.Add(groups,ofs+i*size),typeof(SidAttr));
+     sids.Add(new SecurityIdentifier(sa.Sid).Value);
+     if(new SecurityIdentifier(sa.Sid).Value=="S-1-5-32-544"){f.AdminEnabled=(sa.Attr&4)!=0;f.AdminDenyOnly=(sa.Attr&16)!=0;}
+    }
+    f.GroupSids=sids.ToArray();
+   }finally{Marshal.FreeHGlobal(groups);}
+   if(f.Elevation<0 || f.Elevation>1 || f.ElevationType<1 || f.ElevationType>3)throw new InvalidOperationException("Invalid token facts");
+   return f;
+  }finally {if(tok!=IntPtr.Zero)CloseHandle(tok);CloseHandle(proc);}
+ }
+}
+'@
 $runner=Get-IdentityFacts
 Safe-Facts $runner 'BOOT_RUNNER_IDENTITY'
 $lua=Get-Lua
@@ -103,7 +171,7 @@ $password=[SecureString]::new()
 foreach($char in ("Aa1!"+[Convert]::ToBase64String($random)).ToCharArray()){ $password.AppendChar($char) }
 $password.MakeReadOnly(); [Array]::Clear($random,0,$random.Length)
 $stage=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) ("frp-pilot-ci-"+$id)
-$user=$null; $userSid=''; $created=$false; $process=$null; $canCleanup=$true; $phase='account'
+$user=$null; $userSid=''; $created=$false; $addedBatchRight=$false; $process=$null; $canCleanup=$true; $phase='account'
 function Check-NativeExit([string]$phase) { if($LASTEXITCODE -ne 0){throw "$phase failed (exit=$LASTEXITCODE)"} }
 function Write-TaskAdminEvents([string]$taskName) {
     try {
@@ -138,8 +206,8 @@ try {
     $userSid=$user.SID.Value
     if($userSid.EndsWith('-500') -or $userSid -notmatch '^S-1-5-21-(\d+-){3}\d+$'){throw 'Not an ordinary created account.'}
     $phase='membership'
-    $admins=Get-LocalGroup -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
-    Add-LocalGroupMember -Group $admins -Member $user
+    $users=Get-LocalGroup -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'))
+    if (@(Get-LocalGroupMember -Group $users | Where-Object {$_.SID.Value -eq $userSid}).Count -eq 0) { Add-LocalGroupMember -Group $users -Member $user }
     $phase='stage'
     $null=New-Item -ItemType Directory -Path $stage
     # Dedicated stage: private ACL grants only this test account read/execute,
@@ -148,8 +216,6 @@ try {
     Check-NativeExit 'Private staged fixture ACL'
     Copy-Verified $PSCommandPath (Join-Path $stage 'windows_boot_user_fixture.ps1')
     if(-not $DiagnosticOnly){
-        Copy-Verified $Pilot (Join-Path $stage 'frp-pilot.exe')
-        Copy-Verified $Desktop (Join-Path $stage 'frp-pilot-desktop.exe')
         Copy-Verified $Archive (Join-Path $stage 'frp-archive')
         Copy-Verified (Join-Path $PSScriptRoot 'boot_daemon_e2e.py') (Join-Path $stage 'boot_daemon_e2e.py')
         Copy-Verified (Join-Path $PSScriptRoot 'loopback_e2e.py') (Join-Path $stage 'loopback_e2e.py')
@@ -167,7 +233,7 @@ try {
     if($DiagnosticOnly){$psi.Arguments+=" -DiagnosticOnly"}
     else{
         $pythonPath=(Get-Command python.exe -ErrorAction Stop).Source
-        $p=Join-Path $stage 'frp-pilot.exe'; $d=Join-Path $stage 'frp-pilot-desktop.exe'; $a=Join-Path $stage 'frp-archive'
+        $p=$Pilot; $d=$Desktop; $a=Join-Path $stage 'frp-archive'
         $psi.Arguments+=" -Pilot `"$p`" -Desktop `"$d`" -Archive `"$a`" -Python `"$pythonPath`" -TestId $id"
     }
     # No ambient secrets. Only the already narrowly scoped metadata token,
@@ -178,9 +244,48 @@ try {
         if($null -ne $value){$psi.EnvironmentVariables[$key]=$value}
     }
     $psi.EnvironmentVariables['GITHUB_ACTIONS']='true'
+    $psi.EnvironmentVariables['RUNNER_ENVIRONMENT']='github-hosted'
+    $psi.EnvironmentVariables['RUNNER_OS']='Windows'
     $psi.EnvironmentVariables['FRP_BOOT_EXPECTED_SID']=$userSid
     if(-not $DiagnosticOnly -and $env:FRP_PILOT_CI_METADATA_TOKEN){
         $psi.EnvironmentVariables['FRP_PILOT_CI_METADATA_TOKEN']=$env:FRP_PILOT_CI_METADATA_TOKEN
+    }
+    if(-not $DiagnosticOnly){
+        # First launch the new account with its real loaded profile, before
+        # administrative enrollment. No user password is sent to a child CLI.
+        $mainArguments=$psi.Arguments
+        $init64=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('[System.Threading.Thread]::Sleep(8000);exit 0'))
+        $psi.Arguments="-NoLogo -NoProfile -NonInteractive -EncodedCommand $init64"
+        $init=[Diagnostics.Process]::Start($psi)
+        try {
+            $tokenFacts=[FrpProbeToken]::Inspect([uint32]$init.Id,$psi.FileName,$userSid)
+            if(-not $tokenFacts.SidMatch -or $tokenFacts.Elevation -ne 0 -or $tokenFacts.ElevationType -ne 1 -or $tokenFacts.Integrity -ne 8192 -or $tokenFacts.AdminEnabled -or $tokenFacts.AdminDenyOnly){throw 'Dedicated standard-user profile token check failed.'}
+            if(-not $init.WaitForExit(20000) -or $init.ExitCode -ne 0){throw 'Dedicated standard-user profile initialization failed.'}
+        } finally {$init.Dispose()}
+        $psi.Arguments=$mainArguments
+        # The right is granted only for this newly created account on the
+        # disposable hosted runner. Never remove a deny or broad group rule.
+        $effective=@($userSid)+@($tokenFacts.GroupSids)+@('S-1-5-3','S-1-2-0','S-1-5-11','S-1-1-0','S-1-5-113','S-1-5-15','S-1-5-64-10','S-1-5-64-14','S-1-5-64-21','S-1-18-1','S-1-18-2')
+        $denies=@([FrpProbeToken]::AccountsWithRight('SeDenyBatchLogonRight'))
+        if(@($denies|Where-Object{$_ -in $effective}).Count -ne 0){throw 'Dedicated fixture has an effective deny; no policy override.'}
+        if($userSid -notin @([FrpProbeToken]::AccountsWithRight('SeBatchLogonRight'))){
+            [FrpProbeToken]::SetBatchRight($userSid,$true)
+            $addedBatchRight=$true
+        }
+        if($userSid -notin @([FrpProbeToken]::AccountsWithRight('SeBatchLogonRight'))){throw 'Targeted batch right not confirmed.'}
+        $ptr=[Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($password)
+        try { $batchResult=[FrpProbeToken]::BatchLogon($name,'.',$ptr) }
+        finally { [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($ptr) }
+        if($batchResult -ne 0){throw "Dedicated standard batch logon failed (Win32 $batchResult)."}
+        Write-Output 'PASS dedicated standard account actual batch logon'
+        $phase='enrollment'
+        # Test-owned secure credential passed in-process to the same installed
+        # script entry point, by substituting the interactive prompt only.
+        # Production utility has no CLI password/test flag.
+        $credentialObject=[PSCredential]::new(".\$name",$password.Copy())
+        Set-Item -Path Function:\Get-Credential -Value ({ param([string]$Message) return $credentialObject }.GetNewClosure())
+        try { & (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'FRP Pilot\boot-enrollment.ps1') }
+        finally { Remove-Item Function:\Get-Credential; $credentialObject=$null }
     }
     $phase='worker-launch'
     $process=[Diagnostics.Process]::Start($psi)
@@ -196,7 +301,7 @@ try {
     }
     $lines=($out.GetAwaiter().GetResult()+"`n"+$err.GetAwaiter().GetResult()) -split '\r?\n'
     foreach($line in $lines | Select-Object -Last 80){
-        if($line -match '^(PASS (same-user ordinary split-token UAC registration context|actual medium-user seed private root owner|official FRP boot-owned TLS/encrypted/compressed TCP relay with no desktop attached|authenticated desktop attach and independently owned graceful shutdown|registered S4U BootTrigger on-demand in noninteractive Session 0, verified SID, actual native desktop attach, active-task overwrite/remove rejection, disable/stop/re-enable/start/remove \(not cold reboot\))|BOOT_WORKER_(IDENTITY: ordinary=(True|False) rid500=(True|False) admin_token=(True|False) medium=(True|False) high=(True|False)|SAME_SID=(True|False)|PROFILE_MATCH=(True|False)|UAC_PROBE_FAILED)|FRP_TASK_ERROR (preflight|identity|paths|scheduler|lookup|ownership|mutation|snapshot) -?[0-9]+|FRP_TASK_IDENTITY match=(true|false) ordinary=(true|false) rid500=(true|false)|FRP_FIXTURE_ERROR [a-z-]{1,40} [A-Za-z0-9_.]{1,80} -?[0-9]+|WARNING disposable task cleanup requires runner teardown)$'){
+        if($line -match '^(PASS (dedicated standard account medium token and profile|actual medium-user seed private root owner|official FRP boot-owned TLS/encrypted/compressed TCP relay with no desktop attached|authenticated desktop attach and independently owned graceful shutdown|registered PASSWORD BootTrigger on-demand in noninteractive Session 0, verified SID, actual native desktop attach, active-task overwrite/remove rejection, disable/stop/re-enable/start/remove \(not cold reboot\))|BOOT_WORKER_(IDENTITY: ordinary=(True|False) rid500=(True|False) admin_token=(True|False) medium=(True|False) high=(True|False)|SAME_SID=(True|False)|PROFILE_MATCH=(True|False)|UAC_PROBE_FAILED)|FRP_TASK_ERROR (preflight|identity|paths|scheduler|lookup|ownership|mutation|snapshot) -?[0-9]+|FRP_TASK_IDENTITY match=(true|false) ordinary=(true|false) rid500=(true|false)|FRP_FIXTURE_ERROR [a-z-]{1,40} [A-Za-z0-9_.]{1,80} -?[0-9]+|WARNING disposable task cleanup requires runner teardown)$'){
             Write-Output $line
         } elseif($line -match '^(BOOT_TASK_STATUS (unavailable|phase=(register|start|waiting|failed) state=(missing|disabled|ready|queued|running) enabled=(true|false) instances=[0-9]{1,3} result=0x[0-9A-F]{8})|BOOT_STARTUP_STATUS (unavailable|stale|phase=[a-z-]{1,32} state=(starting|ready|failed|stopped) reason=[a-z][a-z0-9-]{0,47} os_code=-?[0-9]{1,11})|BOOT_DAEMON_PROCESS (unavailable|matches=[0-9]{1,5} session0=[0-9]{1,5} sid_match=[0-9]{1,5} sid_unknown=[0-9]{1,5})|BOOT_TASK_EVENT id=[0-9]{1,5} result=(none|0x[0-9a-fA-F]{1,8}|-?[0-9]{1,10})|BOOT_TASK_EVENTS (unavailable|none|disabled))$'){
             Write-Output $line
@@ -218,7 +323,7 @@ try {
     while($null -ne $e.InnerException){$e=$e.InnerException}
     Write-Output "BOOT_WRAPPER_ERROR phase=$phase type=$($e.GetType().Name) HRESULT=$($e.HResult)"
     if($created -and -not $DiagnosticOnly -and $phase -eq 'worker-result') {
-        Write-TaskAdminEvents "FRP-Pilot-Boot-$userSid-test-$id"
+        Write-TaskAdminEvents "FRP-Pilot-Boot-$userSid"
     }
     throw 'Ordinary-user Windows boot qualification failed; see sanitized phase diagnostic above.'
 } finally {
@@ -227,7 +332,7 @@ try {
     if($created -and -not $DiagnosticOnly){
         try{
             $svc=New-Object -ComObject Schedule.Service; $svc.Connect(); $folder=$svc.GetFolder('\')
-            $task=$null; $taskName="FRP-Pilot-Boot-$userSid-test-$id"
+            $task=$null; $taskName="FRP-Pilot-Boot-$userSid"
             try{$task=$folder.GetTask($taskName)}catch{
                 $e=$_.Exception;$missing=$false
                 while($null -ne $e){if($e.HResult -in @(-2147024894,-2147024893,-2147216625)){$missing=$true;break};$e=$e.InnerException}
@@ -235,7 +340,7 @@ try {
             }
             if($null -ne $task){
                 $d=$task.Definition
-                if($d.RegistrationInfo.Source -cne 'io.frppilot.desktop.boot.v1' -or $d.Actions.Count -ne 1 -or $d.Actions.Item(1).Path -ine (Join-Path $stage 'frp-pilot.exe')){throw 'Unexpected test-task ownership.'}
+                if($d.RegistrationInfo.Source -cne 'io.frppilot.desktop.boot.standard.v2' -or $d.Actions.Count -ne 1 -or $d.Actions.Item(1).Path -ine $Pilot){throw 'Unexpected test-task ownership.'}
                 $task.Enabled=$false
                 if($task.State -in @(2,4) -or $task.GetInstances(0).Count -ne 0){throw 'Test task still active.'}
                 $folder.DeleteTask($taskName,0)
@@ -244,6 +349,13 @@ try {
             $canCleanup=$false
             Write-Output 'WARNING disposable task cleanup requires runner teardown'
         }
+    }
+    if($addedBatchRight){
+        try {
+            [FrpProbeToken]::SetBatchRight($userSid,$false)
+            if($userSid -in @([FrpProbeToken]::AccountsWithRight('SeBatchLogonRight'))){throw 'Fixture batch right remains.'}
+            Write-Output 'PASS dedicated standard account batch right revoked'
+        } catch { $canCleanup=$false; throw 'Fixture batch right cleanup not confirmed.' }
     }
     if($canCleanup){
         if($created){try{Remove-LocalUser -SID $user.SID}catch{Write-Output 'WARNING disposable account cleanup requires runner teardown'}}

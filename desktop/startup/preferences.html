@@ -24,7 +24,7 @@
     </section>
     <section class="panel" id="boot-panel" hidden aria-labelledby="boot-heading">
       <div class="section-head"><h2 id="boot-heading">开机启动（登录前）</h2><span id="boot-state" class="status" role="status">正在读取开机任务…</span></div>
-      <p id="boot-description">Windows 使用当前用户 S4U 的最低权限计划任务，登录前启动独立后台服务，不保存账户密码。仅自动运行已启用且设置随服务启动的连接。登录后启动与登录前启动互斥。</p>
+      <p id="boot-description">Windows 登录前计划任务仅支持独立本地标准用户。管理员需先从受保护的系统安装目录完成登记；随后由该账户登录并启用。当前候选功能尚未完成生产验收。仅自动运行已启用且设置随服务启动的连接。登录后启动与登录前启动互斥。</p>
       <dl class="facts" id="boot-facts" hidden>
         <div><dt>任务登记</dt><dd id="boot-registration">未核实</dd></div>
         <div><dt>任务运行状态</dt><dd id="boot-runtime">未核实</dd></div>
@@ -32,7 +32,7 @@
       </dl>
       <details id="boot-consent">
         <summary>启用前：权限与运行说明</summary>
-        <p>开机任务在系统登录之前运行。注册或修复可能需要同一 Windows 用户的管理员授权及 UAC 确认；请只在您有权管理的设备上启用。S4U 任务不保存账户密码，部分网络资源可能不适用，请实际验证业务连接。关闭界面或退出托盘不等于停止独立后台服务。使用「停止当前后台」才能明确停止服务与其连接；关闭开机任务后仍应核对后台状态。</p>
+        <p>开机任务在系统登录之前运行。请在独立标准用户首次登录后退出程序，管理员从 Program Files\FRP Pilot 运行 boot-enrollment.ps1，通过 Windows 凭据提示为该标准账户登记，且仅为该账户配置有效的批处理登录权限。计划任务的密码由 Windows 管理，FRP Pilot 不保存。随后请以同一标准账户登录启用，并实际验证业务连接。关闭界面或退出托盘不等于停止独立后台服务。使用「停止当前后台」才能明确停止服务与其连接；关闭开机任务后仍应核对后台状态。</p>
         <a href="./preferences-boot-enable" id="boot-enable" class="primary">确认并启用开机任务</a>
       </details>
       <div class="actions" id="boot-actions">

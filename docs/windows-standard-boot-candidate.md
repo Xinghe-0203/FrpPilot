@@ -22,7 +22,11 @@ Scheduler receives the password for TASK_LOGON_PASSWORD credential storage.
 The application does not store it or put it in command line arguments,
 environment, files or logs; an unavoidable transient managed string is used
 at the COM boundary. A password change may require removal and re-enrollment.
-No account is created or group/policy changed by this utility.
+No account is created or group/policy changed by this utility. The administrator
+must ensure this exact account has the Windows “Log on as a batch job” user
+right, with no applicable “Deny log on as a batch job” policy. Hosted native
+probes returned Win32 1385 / NTSTATUS 0xc000015b when that right was absent.
+Do not broaden rights to the Users group or override organizational policy.
 
 Sign into the same standard user and enable via Startup Settings. The GUI
 stops its authenticated interactive manager, then enables/starts the one

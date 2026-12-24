@@ -596,11 +596,11 @@ fn render_boot_status<R: tauri::Runtime>(app: &tauri::AppHandle<R>, result: Opti
     let (status, registration, runtime, last, can_enable, can_start, can_stop, can_disable) =
         match state {
             Ok(s) if s.missing() => (
-                "未登记".to_owned(),
+                "尚需管理员登记".to_owned(),
                 "无".to_owned(),
                 "未运行".to_owned(),
                 "无".to_owned(),
-                true,
+                false,
                 false,
                 false,
                 false,
@@ -1291,7 +1291,8 @@ fn main() {
     #[cfg(not(windows))]
     let boot_test_id = String::new();
     let boot_attach_test = !boot_test_id.is_empty();
-    if boot_attach_test
+    let normal_boot_attach_test = boot_test_id == "normal";
+    if boot_attach_test && !normal_boot_attach_test
         && (boot_test_id.len() != 32
             || !boot_test_id
                 .bytes()
@@ -1368,7 +1369,7 @@ fn main() {
             }
             // Tauri/WebView may create its own app-local root with inherited
             // ACLs. The daemon owns a dedicated child created with private ACLs.
-            let dir = if boot_attach_test {
+            let dir = if boot_attach_test && !normal_boot_attach_test {
                 app.path().app_local_data_dir()?.join(format!("boot-test-{boot_test_id}")).join("service")
             } else {
                 app.path().app_local_data_dir()?.join(if recovery_test {
@@ -1432,7 +1433,7 @@ fn main() {
             app.state::<ShutdownState>()
                 .starting
                 .store(true, Ordering::Release);
-            let boot_id = boot_test_id.clone();
+            let boot_id = if normal_boot_attach_test { String::new() } else { boot_test_id.clone() };
             thread::spawn(move || {
                 #[cfg(windows)]
                 let launched = launch_or_attach(&dir, test, recovery_test, &boot_id);

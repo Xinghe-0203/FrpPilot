@@ -2,7 +2,7 @@ name: Native qualification
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, candidate/windows-standard-enrollment]
     tags: ['v*']
   workflow_dispatch:
     inputs:
@@ -44,8 +44,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Inspect actual UAC and ordinary same-user split-token capability
-        shell: pwsh
+      - name: Inspect actual dedicated standard-user medium token and profile
+        shell: powershell
         run: tests/windows_boot_user_fixture.ps1 -DiagnosticOnly
   native:
     needs: preflight
@@ -217,13 +217,14 @@ jobs:
           Remove-Item Env:FRP_PILOT_CI_METADATA_TOKEN -ErrorAction SilentlyContinue
           $setup=@(Get-ChildItem desktop/target/release/bundle/nsis/*.exe)
           if($setup.Count -ne 1){throw "Expected one installer"}
-          $dest=Join-Path $env:LOCALAPPDATA 'FRP Pilot'
+          $dest=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'FRP Pilot'
           $p=Start-Process $setup[0].FullName -ArgumentList @('/S',"/D=$dest") -Wait -PassThru
           if($p.ExitCode -ne 0){throw "Install failed"}
           $exe=Join-Path $dest 'frp-pilot-desktop.exe'
           if(-not(Test-Path $exe)){throw "Launcher not installed"}
           $sidecar=Join-Path $dest 'frp-pilot.exe'
           if(-not(Test-Path $sidecar)){throw "Manager sidecar not installed"}
+          if(-not(Test-Path (Join-Path $dest 'boot-enrollment.ps1') -PathType Leaf)){throw "Machine enrollment resource not installed"}
           python packaging/check_runtime.py $sidecar
           if($LASTEXITCODE -ne 0){throw "Installed manager sidecar smoke failed"}
           $machineBytes=[IO.File]::ReadAllBytes($exe)
@@ -264,7 +265,8 @@ jobs:
           if($recovery.ExitCode -ne 0){throw "Recovery test failed"}
           try {
             $env:FRP_PILOT_CI_METADATA_TOKEN=$bootMetadata
-            & tests/windows_boot_user_fixture.ps1 -Pilot $sidecar -Desktop $exe -Archive $env:FRP_ARCHIVE
+            & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/windows_boot_user_fixture.ps1 -Pilot $sidecar -Desktop $exe -Archive $env:FRP_ARCHIVE
+            if($LASTEXITCODE -ne 0){throw "Dedicated standard-account qualification failed"}
           } finally {
             Remove-Item Env:FRP_PILOT_CI_METADATA_TOKEN -ErrorAction SilentlyContinue
             $bootMetadata=$null

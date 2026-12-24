@@ -512,7 +512,7 @@ mod win_privacy {
     pub(super) fn verify_background_token() -> Result<()> {
         use windows_sys::Win32::Security::{
             GetSidSubAuthority, GetSidSubAuthorityCount, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL,
-            TokenElevation, TokenIntegrityLevel, WinAccountAdministratorSid, WinLocalServiceSid,
+            TokenElevation, TokenElevationType, TokenElevationTypeDefault, TokenIntegrityLevel, WinAccountAdministratorSid, WinLocalServiceSid,
             WinNetworkServiceSid,
         };
         let current = CurrentSid::new()?;
@@ -553,6 +553,16 @@ mod win_privacy {
             bail!("unable to verify background desktop token elevation");
         }
         if elevation.TokenIsElevated != 0 {
+            bail!("background desktop refuses an elevated Windows token");
+        }
+        // A dedicated standard account must not carry a linked/split admin
+        // token, even when the current half has medium integrity. Recheck
+        // this on every launch, including after account group changes.
+        let mut kind = 0i32;
+        if unsafe { GetTokenInformation(token.0, TokenElevationType, (&mut kind as *mut i32).cast(), std::mem::size_of::<i32>() as u32, &mut returned) } == 0 || returned != std::mem::size_of::<i32>() as u32 {
+            bail!("unable to verify background desktop token elevation");
+        }
+        if kind != TokenElevationTypeDefault {
             bail!("background desktop refuses an elevated Windows token");
         }
         let mut needed = 0u32;

@@ -72,6 +72,20 @@ try {
             $sid -match '-(500|501|503|504)
             @($identity.Groups | Where-Object { $_.Value -eq 'S-1-5-32-544' }).Count -ne 0) { throw 'Account is not an ordinary standard user.' }
     } finally { $identity.Dispose() }
+    # Fail closed on policy denial. Never grant the right or edit policy.
+    $batchToken=[IntPtr]::Zero
+    if(-not [FrpEnrollment]::LogonUser($account.Name,'.',$ptr,4,0,[ref]$batchToken)){
+        $code=[Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if($code -eq 1385){throw 'The selected account does not have effective Log on as a batch job permission. Ask the administrator to configure that exact account and verify no applicable deny.'}
+        throw "Windows batch logon preflight failed (Win32 $code)."
+    }
+    try {
+        $batchIdentity=[Security.Principal.WindowsIdentity]::new($batchToken)
+        try { if($batchIdentity.User.Value -cne $sid){throw 'Batch token identity mismatch.'} }
+        finally {$batchIdentity.Dispose()}
+        $batchKind=0;$batchReturned=0
+        if(-not [FrpEnrollment]::GetTokenInformation($batchToken,18,[ref]$batchKind,4,[ref]$batchReturned) -or $batchReturned -ne 4 -or $batchKind -ne 1){throw 'Batch token not standard.'}
+    } finally {$null=[FrpEnrollment]::CloseHandle($batchToken)}
     $profileKey = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\'+$sid
     $profile = [Environment]::ExpandEnvironmentVariables((Get-ItemPropertyValue -LiteralPath $profileKey -Name ProfileImagePath))
     $profile = [IO.Path]::GetFullPath($profile)
