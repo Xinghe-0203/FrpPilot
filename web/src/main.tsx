@@ -361,13 +361,12 @@ function App() {
           .then((x) => {
             if (!current()) return;
             const key = x.state + ":" + (x.message ?? "");
-            if (
-              lastVersionStatus.current &&
-              lastVersionStatus.current !== key &&
-              x.state === "ready"
-            )
-              void refreshCatalog(signal);
+            // The bundled install may finish before the very first status
+            // poll while an in-flight installed catalog is still empty.
+            const changed = lastVersionStatus.current !== key;
             lastVersionStatus.current = key;
+            if (changed && x.state === "ready")
+              void refreshCatalog(signal, true);
             setVersionStatus(old=>sameSnapshot(old,x));
           })
           .catch(() => {});
@@ -385,6 +384,8 @@ function App() {
       lastVersionStatus.current = "";
       setCatalogLoaded(false);
       setInstalled([]);
+      setReleases([]);
+      setReleaseError("");
       setHealth(null);
       setCatalogError("");
       return;
@@ -715,6 +716,10 @@ function App() {
   const safeServerPage=Math.min(serverProxyPage,Math.max(0,Math.ceil(serverRows.length/12)-1));
   const filteredReleases=useMemo(()=>releases.filter(v=>v.version.includes(releaseSearch.trim())),[releases,releaseSearch]);
   const safeReleasePage=Math.min(releasePage,Math.max(0,Math.ceil(filteredReleases.length/16)-1));
+  const bundledCore=health?.bundled_core;
+  const sameBundleVersion=installed.find(v=>v.version===bundledCore?.version);
+  const bundleInstalled=!!bundledCore&&!!sameBundleVersion&&sameBundleVersion.sha256===bundledCore.sha256;
+  const bundleConflict=!!sameBundleVersion&&!bundleInstalled;
   const pageSize = 12;
   const safePage = Math.min(
     connectionPage,
@@ -1676,16 +1681,17 @@ function App() {
                   role="status"
                 >
                   <CloudDownload size={17} />
-                  自动核心下载 ·{" "}
+                  核心安装任务 ·{" "}
                   {(
                     {
                       idle: "待处理",
-                      downloading: "正在下载",
+                      downloading: "正在安装",
                       ready: "已就绪",
-                      error: "下载失败",
+                      error: "安装失败",
                     } as Record<string, string>
                   )[versionStatus.state] ?? versionStatus.state}
                   {versionStatus.message ? " · " + versionStatus.message : ""}
+                  {versionStatus.state === "error" && installed.length>0 ? " · 已安装核心仍可使用" : ""}
                 </div>
               )}
               <Card
@@ -1696,23 +1702,29 @@ function App() {
                     : "仅显示服务确认存在的核心。"
                 }
                 action={
-                  <Button
-                    kind="primary"
-                    disabled={!!working}
-                    onClick={() =>
-                      void action(
-                        "latest",
-                        () =>
-                          api("/versions/install", "POST", {
-                            version: "latest",
-                          }),
-                        "最新核心安装请求完成",
-                      )
-                    }
-                  >
-                    <CloudDownload size={17} />
-                    下载最新版
-                  </Button>
+                  <div className="actions">
+                    {bundledCore&&<Button disabled={!!working||versionStatus?.state==="downloading"||!!sameBundleVersion}
+                      onClick={()=>void action("bundled",()=>api("/versions/install","POST",{version:bundledCore.version}),"内置核心已安装")}>
+                      <Box size={16}/>内置 {bundledCore.version} {bundleInstalled?"已安装":bundleConflict?"同版本摘要不同":"离线安装"}
+                    </Button>}
+                    <Button
+                      kind="primary"
+                      disabled={!!working||versionStatus?.state==="downloading"}
+                      onClick={() =>
+                        void action(
+                          "latest",
+                          () =>
+                            api("/versions/install", "POST", {
+                              version: "latest",
+                            }),
+                          "最新核心安装请求完成",
+                        )
+                      }
+                    >
+                      <CloudDownload size={17} />
+                      下载最新版
+                    </Button>
+                  </div>
                 }
               >
                 {catalogError && (
@@ -1720,6 +1732,7 @@ function App() {
                     {catalogError}
                   </div>
                 )}
+                {bundleConflict&&<div className="banner" role="status">已有相同版本，但归档校验值与内置核心不同。不会自动覆盖；如需使用内置核心，请先确认没有配置引用旧核心，再移除并离线安装。</div>}
                 {installed.length ? (
                   <div className="table-wrap">
                     <table className="table">
@@ -1793,10 +1806,15 @@ function App() {
               </Card>
               <Card
                 title="官方发布版本"
-                subtitle="从官方发布源获取适用版本，仅在成功安装后列入已安装。旧版本可能缺少安全修复，建议优先使用新版。"
+                subtitle="内置官方核心可离线安装；联网查询更多版本。只有成功查询官方发布源才会标记最新版。旧版本可能缺少安全修复。"
               >
                 {releaseError && (
                   <div className="banner error">{releaseError}</div>
+                )}
+                {releases.some(v=>v.catalog_warning) && (
+                  <div className="banner" role="status">
+                    {releases.some(v=>v.catalog_warning?.includes("does not match")) ? "联网返回的版本校验值与内置核心不一致；不会下载变化的文件。" : releases.some(v=>v.catalog_warning?.includes("rate limit")) ? "GitHub 接口暂时限流，未确认在线最新版本。内置官方核心仍可离线安装。" : "暂时无法获取在线官方版本。内置官方核心仍可离线安装。"}
+                  </div>
                 )}
                 {releases.length ? (
                   <>
@@ -1816,7 +1834,8 @@ function App() {
                           <tr key={v.version}>
                             <td className="strong">
                               {v.version}{" "}
-                              {v.is_latest && <Badge kind="good">最新</Badge>}
+                              {v.is_latest && <Badge kind="good">联网核实最新</Badge>}
+                              {v.verification_source==="bundled_official_archive"&&<Badge>内置 · 离线可用</Badge>}
                               {v.verification_source==="official_manifest_pending"&&<Badge>安装时校验官方清单</Badge>}
                             </td>
                             <td>{date(v.published_at)}</td>
@@ -1840,8 +1859,8 @@ function App() {
                               >
                                 <CloudDownload size={14} />
                                 {installed.some((i) => i.version === v.version)
-                                  ? "已安装"
-                                  : "下载并安装"}
+                                  ? (v.verification_source==="bundled_official_archive"&&bundleConflict?"同版本摘要不同":"已安装")
+                                  : v.verification_source==="bundled_official_archive" ? "离线安装" : "下载并安装"}
                               </Button>
                             </td>
                           </tr>

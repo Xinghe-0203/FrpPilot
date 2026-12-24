@@ -21,7 +21,7 @@ cargo test
 cargo build --release
 ```
 
-进入 `desktop/` 使用该目录的构建配置生成桌面安装包；Linux Web 与 FPK 的构建及服务管理由 `packaging/` 中的脚本和 GitHub Actions 完成。发行平台、处理器架构、产物名称以同一 commit 的 CI 结果为准。 Linux 候选包使用 `packaging/linux/debian12-qualification.sh` 在固定摘要的官方 Node/Debian 12 容器中原生构建、运行测试并检查 GLIBC 版本需求；Native qualification 使用原始 Web/DEB 字节继续 Ubuntu 24.04 原生系统测试和最终校验，避免新系统重新链接旧基线产物。容器不代表独立 Debian 12 整机。
+上述裸 Cargo 命令是无内置归档的开发构建。正式候选包必须使用 `bundled-frp` feature 和经校验的官方平台归档，具体命令见[内置核心说明](bundled-frp.md)。进入 `desktop/` 使用该目录的构建配置生成桌面安装包；Linux Web 与 FPK 的构建及服务管理由 `packaging/` 中的脚本和 GitHub Actions 完成。发行平台、处理器架构、产物名称以同一 commit 的 CI 结果为准。 Linux 候选包使用 `packaging/linux/debian12-qualification.sh` 在固定摘要的官方 Node/Debian 12 容器中原生构建、运行测试并检查 GLIBC 版本需求；Native qualification 使用原始 Web/DEB 字节继续 Ubuntu 24.04 原生系统测试和最终校验，避免新系统重新链接旧基线产物。容器不代表独立 Debian 12 整机。
 
 ## 真实集成测试
 
@@ -33,16 +33,18 @@ python3 tests/loopback_e2e.py --pilot target/release/frp-pilot
 
 本地阶段验收：Linux x64 云端 debug 构建已实际执行 `python3 tests/loopback_e2e.py --pilot target/debug/frp-pilot --archive /tmp/frp-pilot-qa/frp_0.72.1_linux_amd64.tar.gz`（其中归档为官方 v0.72.1 下载文件），官方 v0.72.1 frps 固定归档校验、管理器真实下载官方 frpc、64 KiB TCP 二进制回显、TLS/压缩/代理加密设置、实际 frpc Admin 代理注册运行状态、真实 Prometheus 流入与流出统计、会话与 CSRF、复制/启停/重启/退出、完整和脱敏备份 API、导入预览及创建新 ID 的禁用恢复均通过。额外的独立 Rust 测试实际通过 frps 故障和同 PID 重连、错误认证停止（使用同一官方 0.72.1 版本）。备份相关 5 项单元测试包含原子事务失败、重复名称、容量、脱敏和恢复。此结果并非 Windows、Linux ARM64、fnOS 或正式安装包验收证明。
 
-### 首次启动自动下载与随管理器重启自动连接
+### 内置核心首次离线安装与随管理器重启自动连接
+
+先按[内置核心说明](bundled-frp.md)构建带内置核心的后台；裸开发构建不满足此测试。
 
 ```sh
 python3 tests/first_launch_e2e.py --pilot target/release/frp-pilot
 # 可选：--archive /path/to/frp_0.72.1_linux_amd64.tar.gz
 ```
 
-该测试使用全新、尚未创建的数据目录且不传入 `--no-auto-download`；不调用手动安装 API。最多等待 210 秒，由管理器自行下载官方最新稳定版，再核对官方 Release 元数据、下载回执、可执行文件 SHA-256 与 `frpc --version`。随后保存一个启用自动启动的回环 TCP 代理，正常退出管理器后使用同一数据目录重新启动，确认无需手动点击连接即可建立真实压缩/加密代理，并通过二进制回显和退出后端口释放验证生命周期。需要访问 GitHub；`--archive` 仅可缓存通过 SHA-256 固定验证的 frps 测试夹具，不替代管理器的真实首次下载。本测试不涉及公网业务流量，也不验证操作系统开机登录项或 fnOS 真机。
+该测试使用全新数据目录且不传入 `--no-auto-download`，不调用手动安装 API，验证随包固定的官方核心离线校验、安装回执、可执行文件 SHA-256 和 `frpc --version`；随后保存启用自动启动的回环 TCP 代理并重启管理器，验证真实压缩/加密转发及退出后的端口释放。`--archive` 指向哈希固定的官方 frps 测试夹具；准备归档需要联网，已构建的内置核心首次启动不需要访问 GitHub。此测试不涉及公网业务流量，也不验证操作系统开机登录项或 fnOS 真机。
 
-Linux x64 云端实际运行当前 debug 管理器，官方最新稳定版为 v0.72.1：首次自动下载及回执/二进制核对、清洁重启后配置自动连接、64 KiB 随机二进制回显与退出后端口释放均通过。
+历史联网安装验收：Linux x64 云端曾运行 debug 管理器，官方稳定版为 v0.72.1；首次自动下载、回执/二进制核对及真实转发通过。内置核心新候选版须在同一提交重新验收。
 
 各平台额外验收：Windows 原生安装与 WebView2、登录与后台退出行为；Linux 桌面实际 WebKitGTK、包安装/卸载；Linux Web 权限、反代和中断恢复；fnOS 真机应用入口、服务管理、账号权限与备份恢复。运行单元测试不等于生产部署验收。
 

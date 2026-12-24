@@ -26,6 +26,7 @@ mkdir "$tmp/stage" "$tmp/out"
 cp -a "$root/fpk/." "$tmp/stage/"
 mkdir -p "$tmp/stage/wizard"
 install -m755 "$binary" "$tmp/stage/app/frp-pilot"
+install -m644 "$root/../../licenses/FRP-LICENSE.txt" "$tmp/stage/app/FRP-LICENSE.txt"
 sed -i "s/^platform=.*/platform=$2/;s/^version=.*/version=$3/" "$tmp/stage/manifest"
 # Local development package only. Official signing/real gateway acceptance required.
 (cd "$tmp/out"; fnpack build --directory "$tmp/stage" --nosign)

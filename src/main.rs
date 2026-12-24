@@ -1,6 +1,8 @@
 mod app_updates;
 mod auth;
 mod backup;
+#[cfg(feature = "bundled-frp")]
+mod bundled_pin;
 mod config;
 mod desktop_boot;
 mod exports;
@@ -56,6 +58,7 @@ struct Args {
     cookie_path: String,
     #[arg(long, env = "FRP_PILOT_SECURE_COOKIE")]
     secure_cookie: bool,
+    /// Disable first-launch automatic core installation (including bundled core).
     #[arg(long)]
     no_auto_download: bool,
 }
@@ -163,7 +166,7 @@ async fn health(State(a): State<App>) -> Json<Value> {
         app_updates::UpdateMode::Nas => "nas",
     };
     Json(
-        json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"setup_required":false,"mode":mode}),
+        json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"setup_required":false,"mode":mode,"bundled_core":a.versions.bundled_release()}),
     )
 }
 async fn session(State(app): State<App>, h: HeaderMap) -> Json<auth::SessionView> {
@@ -1401,7 +1404,7 @@ async fn startup(a: App, auto_download: bool) {
     // owned job rather than returning early and skipping every auto-start profile.
     tokio::select! {_=wait_for_download(&a.download)=>{},_=cancelled(&a.shutdown)=>return}
     if auto_download && a.versions.installed().await.is_ok_and(|v| v.is_empty()) {
-        if let Some(done) = begin_install(&a, "latest".into()) {
+        if let Some(done) = begin_install(&a, a.versions.bootstrap_version()) {
             tokio::select! {_=done=>{},_=cancelled(&a.shutdown)=>return}
         } else {
             tokio::select! {_=wait_for_download(&a.download)=>{},_=cancelled(&a.shutdown)=>return}

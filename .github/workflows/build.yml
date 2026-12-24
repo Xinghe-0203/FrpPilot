@@ -148,8 +148,8 @@ jobs:
       - if: matrix.platform == 'windows'
         shell: bash
         run: |
-          cargo test --locked --all-targets
-          cargo build --locked --release
+          cargo test --locked --all-targets --features bundled-frp
+          cargo build --locked --release --features bundled-frp
           python packaging/check_runtime.py "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
       - name: Real native FRP lifecycle and first-launch tests
         shell: bash
@@ -161,6 +161,12 @@ jobs:
           python tests/loopback_e2e.py --archive "$FRP_ARCHIVE" --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
           python tests/protocol_e2e.py --archive "$FRP_ARCHIVE" --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
           python tests/first_launch_e2e.py --archive "$FRP_ARCHIVE" --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
+      - name: Explicit online core catalog and non-bundled core download (trusted main only)
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        shell: bash
+        env:
+          FRP_PILOT_CI_METADATA_TOKEN: ${{ github.token }}
+        run: python tests/online_core_e2e.py --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
       - if: matrix.platform == 'windows'
         shell: bash
         run: python packaging/prepare.py "${{ github.ref_type == 'tag' && github.ref_name || '-' }}"
@@ -282,6 +288,10 @@ jobs:
           if(-not(Test-Path $exe)){throw "Launcher not installed"}
           $sidecar=Join-Path $dest 'frp-pilot.exe'
           if(-not(Test-Path $sidecar)){throw "Manager sidecar not installed"}
+          if((Get-FileHash -LiteralPath $sidecar -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath 'target/release/frp-pilot.exe' -Algorithm SHA256).Hash){throw 'Installed manager differs from qualified bundled daemon.'}
+          $frpLicense=Join-Path $dest 'FRP-LICENSE.txt'
+          if(-not(Test-Path -LiteralPath $frpLicense -PathType Leaf)){throw 'Official FRP license not installed.'}
+          if((Get-FileHash -LiteralPath $frpLicense -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath 'licenses/FRP-LICENSE.txt' -Algorithm SHA256).Hash){throw 'Official FRP license differs from bundled source.'}
           $installedBroker=Join-Path (Split-Path -Parent $sidecar) 'boot-enrollment.ps1'
           if(-not(Test-Path -LiteralPath $installedBroker -PathType Leaf)){throw "Machine enrollment resource not installed"}
           if((Get-FileHash -LiteralPath $installedBroker -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath desktop/boot-enrollment.ps1 -Algorithm SHA256).Hash){throw 'Installed broker resource bytes differ from packed source.'}

@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Fresh-data automatic latest frpc install + real auto-start across clean daemon restart."""
+"""Fresh-data automatic bundled frpc install without release API + real auto-start."""
 import argparse
 import hashlib
 import http.cookiejar
 import json
 import os
+import platform
 from pathlib import Path
 import secrets
 import signal
 import socket
 import socketserver
 import subprocess
+import tarfile
+import zipfile
 import tempfile
 import threading
 import time
@@ -18,7 +21,7 @@ import urllib.request
 import urllib.error
 import uuid
 
-from loopback_e2e import Echo, eventually, get_fixture, terminate, unused_port, daemon_env
+from loopback_e2e import Echo, eventually, get_fixture, terminate, unused_port, daemon_env, VERSION, DIGESTS
 
 
 def main():
@@ -45,6 +48,27 @@ def main():
             encoding="utf-8",
         )
         env = daemon_env(FRP_PILOT_PASSWORD=password)
+        # MetadataClient validates its bearer token before making a network
+        # request. This deliberately impossible token makes every metadata
+        # query fail closed. Fresh startup must use the bundled bytes instead.
+        env["FRP_PILOT_GITHUB_METADATA_TOKEN"] = "invalid offline fixture token"
+        # A loopback proxy returning an immediate refusal provides a separate
+        # no-egress guard and records any unexpected download attempt.
+        proxy_connections = []
+        class NoEgress(socketserver.BaseRequestHandler):
+            def handle(self):
+                proxy_connections.append(True)
+                self.request.settimeout(1)
+                try:
+                    self.request.recv(4096)
+                    self.request.sendall(b"HTTP/1.1 503 Offline fixture\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                except OSError:
+                    pass
+        proxy = socketserver.ThreadingTCPServer(("127.0.0.1", 0), NoEgress)
+        proxy.daemon_threads = True
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        unavailable = f"http://127.0.0.1:{proxy.server_address[1]}"
+        env.update(HTTPS_PROXY=unavailable, https_proxy=unavailable, HTTP_PROXY=unavailable, http_proxy=unavailable, ALL_PROXY=unavailable, all_proxy=unavailable, NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
         # No inherited desktop bootstrap credential; authenticate using fixture password.
         env.pop("FRP_PILOT_DESKTOP_TOKEN", None)
         origin = f"http://127.0.0.1:{api_port}"
@@ -132,20 +156,58 @@ def main():
                     if time.monotonic() >= deadline:
                         raise AssertionError("Automatic initial download did not finish within 210 seconds")
                     time.sleep(0.5)
-                releases = api("GET", "/versions/releases")
-                official = next(x for x in releases if x["is_latest"])
                 installed = api("GET", "/versions/installed")
                 assert len(installed) == 1
                 version = installed[0]["version"]
-                assert version == official["version"] and installed[0]["sha256"] == official["sha256"]
+                arch = {"x86_64":"amd64","AMD64":"amd64","aarch64":"arm64","ARM64":"arm64"}[platform.machine()]
+                expected_digest = DIGESTS[(platform.system(), arch)]
+                assert version == VERSION and installed[0]["sha256"] == expected_digest
+                assert not proxy_connections, "First launch unexpectedly attempted network download"
                 version_dir = data / "versions" / version
                 binary = version_dir / ("frpc.exe" if os.name == "nt" else "frpc")
                 receipt = json.loads((version_dir / "receipt.json").read_text(encoding="utf-8"))
-                assert receipt["sha256"] == official["sha256"]
+                assert receipt["sha256"] == expected_digest
                 with binary.open("rb") as stream:
                     assert hashlib.file_digest(stream, "sha256").hexdigest() == receipt["binary_sha256"]
+                stem = f"frp_{VERSION}_{platform.system().lower()}_{arch}"
+                member_name = stem + ("/frpc.exe" if os.name=="nt" else "/frpc")
+                fixture_archive = args.archive or (base / (stem + (".zip" if os.name=="nt" else ".tar.gz")))
+                if os.name=="nt":
+                    with zipfile.ZipFile(fixture_archive) as archive:
+                        expected_binary_sha = hashlib.sha256(archive.read(member_name)).hexdigest()
+                        expected_license_sha = hashlib.sha256(archive.read(stem+"/LICENSE")).hexdigest()
+                else:
+                    with tarfile.open(fixture_archive) as archive:
+                        member=archive.getmember(member_name)
+                        assert member.isfile()
+                        with archive.extractfile(member) as stream:
+                            expected_binary_sha=hashlib.file_digest(stream,"sha256").hexdigest()
+                        notice=archive.getmember(stem+"/LICENSE")
+                        assert notice.isfile()
+                        with archive.extractfile(notice) as stream:
+                            expected_license_sha=hashlib.file_digest(stream,"sha256").hexdigest()
+                assert receipt["binary_sha256"] == expected_binary_sha, "Installed core differs from the pinned official binary"
+                with (version_dir/"LICENSE").open("rb") as stream:
+                    assert hashlib.file_digest(stream,"sha256").hexdigest() == expected_license_sha
                 assert subprocess.check_output([str(binary), "--version"], text=True, timeout=10).strip() == version
-                print(f"First launch automatically installed verified official latest frpc {version}", flush=True)
+                print(f"First launch automatically installed verified bundled official frpc (metadata blocked) {version}", flush=True)
+                # Local metadata is exposed without contacting GitHub.
+                health_bundle=api("GET","/health")["bundled_core"]
+                assert health_bundle["version"] == VERSION and health_bundle["sha256"] == expected_digest
+                assert health_bundle["is_latest"] is False
+                # Deliberately attempt an explicit online check only AFTER
+                # demonstrating automatic bootstrap was entirely offline.
+                releases=api("GET","/versions/releases")
+                assert len(releases)==1 and releases[0]["version"]==VERSION
+                assert not releases[0]["is_latest"] and releases[0]["catalog_warning"]
+                try:
+                    api("POST","/versions/install",{"version":"latest"})
+                    raise AssertionError("Explicit latest falsely succeeded despite blocked official metadata")
+                except urllib.error.HTTPError as err:
+                    assert err.code==400
+                assert api("GET","/versions/installed")[0]["sha256"]==expected_digest
+                assert not proxy_connections
+                print("Offline catalog clearly distinguished bundled core from live latest; online latest failed closed",flush=True)
 
                 frps_proc = subprocess.Popen([str(frps), "-c", str(config)], cwd=base,
                     stdout=server_log, stderr=subprocess.STDOUT)
@@ -171,6 +233,7 @@ def main():
                 eventually(forward, timeout=30)
                 assert api("GET", "/profiles/"+pid)["auto_start"]
                 assert api("GET", "/versions/installed")[0]["version"] == version
+                assert not proxy_connections, "Normal startup unexpectedly attempted upstream access"
                 print("Clean restart auto-started saved profile; real encrypted/compressed TCP echo passed", flush=True)
                 # Reuse the already verified official frpc cache and server for
                 # independent batch lifecycle acceptance, without more downloads.
@@ -379,6 +442,8 @@ def main():
                     except Exception:
                         terminate(manager)
                 terminate(frps_proc)
+                proxy.shutdown()
+                proxy.server_close()
                 echo.shutdown()
                 echo.server_close()
 

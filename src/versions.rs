@@ -19,6 +19,9 @@ use tokio::{
 use uuid::Uuid;
 
 const REPO_API: &str = "https://api.github.com/repos/fatedier/frp/releases";
+#[cfg(feature = "bundled-frp")]
+const MAX_ARCHIVE: u64 = crate::bundled_pin::MAX_ARCHIVE;
+#[cfg(not(feature = "bundled-frp"))]
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 const MAX_EXPANSION: u64 = 192 * 1024 * 1024;
 const MAX_BINARY: u64 = 64 * 1024 * 1024;
@@ -28,6 +31,31 @@ const MANIFEST_NAME: &str = "frp_sha256_checksums.txt";
 const MAX_MANIFEST: u64 = 64 * 1024;
 const MAX_ENTRIES: usize = 1024;
 const RELEASE_TTL: Duration = Duration::from_secs(300);
+const OFFLINE_RELEASE_TTL: Duration = Duration::from_secs(30);
+#[cfg(feature = "bundled-frp")]
+use crate::bundled_pin;
+#[cfg(feature = "bundled-frp")]
+const BUNDLED_VERSION: &str = bundled_pin::VERSION;
+#[cfg(feature = "bundled-frp")]
+const BUNDLED_ARCHIVE: &[u8] = include_bytes!(env!("FRP_PILOT_BUNDLED_ARCHIVE"));
+
+#[cfg(feature = "bundled-frp")]
+fn bundled_release(platform: Platform) -> Option<ReleaseVersion> {
+    Some(ReleaseVersion {
+        version: BUNDLED_VERSION.into(),
+        published_at: "2026-12-11".into(),
+        asset_size: BUNDLED_ARCHIVE.len() as u64,
+        sha256: Some(bundled_pin::archive_sha256(platform.os, platform.arch).expect("Supported bundle target").into()),
+        verification_source: "bundled_official_archive".into(),
+        is_latest: false, // Only a successful live query can assert this.
+        catalog_warning: None,
+    })
+}
+
+#[cfg(not(feature = "bundled-frp"))]
+fn bundled_release(_platform: Platform) -> Option<ReleaseVersion> {
+    None
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstalledVersion {
@@ -56,6 +84,10 @@ pub struct ReleaseVersion {
     pub sha256: Option<String>,
     pub verification_source: String,
     pub is_latest: bool,
+    /// A partial/offline catalog is explicitly labelled; never present it as a
+    /// successful latest-version check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_warning: Option<String>,
 }
 
 struct ReleaseCandidate {
@@ -102,6 +134,7 @@ pub struct VersionManager {
     mutation: Arc<Mutex<()>>,
     install_lock: Arc<Mutex<()>>,
     release_cache: Arc<Mutex<Option<(Instant, Vec<ReleaseVersion>)>>>,
+    metadata_retry_at: Arc<Mutex<Option<Instant>>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -250,6 +283,7 @@ impl VersionManager {
             mutation: Arc::new(Mutex::new(())),
             install_lock: Arc::new(Mutex::new(())),
             release_cache: Arc::new(Mutex::new(None)),
+            metadata_retry_at: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -276,18 +310,54 @@ impl VersionManager {
 
     /// Discover recent stable releases for the current architecture, cache briefly.
     pub async fn releases(&self) -> Result<Vec<ReleaseVersion>> {
-        tokio::time::timeout(Duration::from_secs(150), self.releases_inner())
-            .await
-            .context("Official frpc release discovery timed out")?
+        match tokio::time::timeout(Duration::from_secs(150), self.releases_inner()).await {
+            Ok(result) => result,
+            Err(_) => {
+                let error = anyhow!("Official frpc release discovery timed out");
+                match self.bundled_release() {
+                    Some(bundle) => Ok(offline_catalog(bundle, &error)),
+                    None => Err(error),
+                }
+            }
+        }
     }
 
     async fn releases_inner(&self) -> Result<Vec<ReleaseVersion>> {
         let mut cache = self.release_cache.lock().await;
         if let Some((fetched, versions)) = &*cache {
-            if fetched.elapsed() < RELEASE_TTL {
+            let ttl = if versions.iter().any(|entry| entry.catalog_warning.is_some()) {
+                OFFLINE_RELEASE_TTL
+            } else {
+                RELEASE_TTL
+            };
+            if fetched.elapsed() < ttl {
+                // Cached successful catalog remains a recent observation,
+                // but don't report a live latest check during a known throttle.
+                if self.metadata_retry_at.try_lock().ok().and_then(|until| *until)
+                    .is_some_and(|until| until > Instant::now())
+                {
+                    let hold = MetadataRateLimit { status: None, retry_after: Duration::from_secs(60) };
+                    if let Some(bundle) = self.bundled_release() {
+                        return Ok(offline_catalog(bundle, &hold.into()));
+                    }
+                }
                 return Ok(versions.clone());
             }
         }
+        // A packaged core is independently verified and can be exposed offline.
+        // Do not swallow an unavailable live catalog or call it "latest".
+        let output = match self.fetch_catalog().await {
+            Ok(rows) => merge_bundled_release(rows, bundled_release(self.platform)),
+            Err(error) => match bundled_release(self.platform) {
+                Some(bundle) => offline_catalog(bundle, &error),
+                None => return Err(error),
+            },
+        };
+        *cache = Some((Instant::now(), output.clone()));
+        Ok(output)
+    }
+
+    async fn fetch_catalog(&self) -> Result<Vec<ReleaseVersion>> {
         let latest = self.fetch_release("latest").await?;
         let mut releases = self
             .fetch_json::<Vec<GithubRelease>>(&format!("{REPO_API}?per_page=100"))
@@ -306,8 +376,17 @@ impl VersionManager {
                 .cmp(&Version::parse(&a.version).unwrap())
         });
         output.dedup_by(|a, b| a.version == b.version);
-        *cache = Some((Instant::now(), output.clone()));
         Ok(output)
+    }
+
+    /// First launch must not use GitHub metadata if a verified core ships in
+    /// the executable. Non-bundled development builds preserve online bootstrap.
+    pub fn bundled_release(&self) -> Option<ReleaseVersion> {
+        bundled_release(self.platform)
+    }
+
+    pub fn bootstrap_version(&self) -> String {
+        self.bundled_release().map_or_else(|| "latest".into(), |entry| entry.version)
     }
 
     async fn fetch_release(&self, version: &str) -> Result<ReleaseVersion> {
@@ -351,8 +430,31 @@ impl VersionManager {
     }
 
     async fn fetch_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
+        // Serialize metadata calls so a concurrent release query and install
+        // cannot immediately re-hit a known rate limit. Never sleep inside the
+        // HTTP request or rotate credentials to defeat GitHub limits.
+        let mut retry_at = self.metadata_retry_at.lock().await;
+        if let Some(until) = *retry_at {
+            if let Some(remaining) = until.checked_duration_since(Instant::now()) {
+                return Err(MetadataRateLimit {
+                    status: None,
+                    retry_after: remaining,
+                }.into());
+            }
+            *retry_at = None;
+        }
         let request = self.metadata.get(Url::parse(url)?)?;
-        let bytes = request_bytes(request, MAX_API, FetchPhase::Metadata).await?;
+        let bytes = match request_bytes(request, MAX_API, FetchPhase::Metadata).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                if let Some(limit) = error.downcast_ref::<MetadataRateLimit>() {
+                    let now = Instant::now();
+                    *retry_at = Some(now.checked_add(limit.retry_after)
+                        .unwrap_or_else(|| now + Duration::from_secs(86400)));
+                }
+                return Err(error);
+            }
+        };
         serde_json::from_slice(&bytes).context("Decode upstream release metadata")
     }
 
@@ -370,22 +472,38 @@ impl VersionManager {
         } else {
             canonical_version(version)?
         };
+        let bundle = self.bundled_release();
         if version != "latest" {
             let path = self.root.join(&version);
             let _guard = self.mutation.lock().await;
             if path_present(&path)? {
-                return self.validate_path(path, version).await.map(|r| r.installed);
+                let receipt = self.validate_path(path, version.clone()).await?;
+                if let Some(entry) = bundle.as_ref().filter(|entry| entry.version == version) {
+                    ensure!(entry.sha256.as_deref() == Some(receipt.installed.sha256.as_str()),
+                        "Existing installed version has different archive digest; refusing to replace it");
+                }
+                return Ok(receipt.installed);
             }
         }
-        let info = self.fetch_release(&version).await?;
+        // Explicitly requesting the pinned version is an offline operation;
+        // requesting "latest" always consults the official online release.
+        let info = if let Some(entry) = bundle.as_ref().filter(|entry| entry.version == version) {
+            entry.clone()
+        } else {
+            self.fetch_release(&version).await?
+        };
+        if let Some(entry) = bundle.as_ref().filter(|entry| entry.version == info.version) {
+            ensure!(entry.sha256 == info.sha256 && entry.asset_size == info.asset_size,
+                "Official published archive differs from pinned bundled core; refusing unexpected bytes");
+        }
         let final_dir = self.root.join(&info.version);
         {
             let _guard = self.mutation.lock().await;
             if path_present(&final_dir)? {
-                return self
-                    .validate_path(final_dir, info.version)
-                    .await
-                    .map(|r| r.installed);
+                let receipt = self.validate_path(final_dir, info.version).await?;
+                ensure!(info.sha256.as_deref() == Some(receipt.installed.sha256.as_str()),
+                    "Existing installed version has different official archive digest; refusing to replace it");
+                return Ok(receipt.installed);
             }
         }
 
@@ -393,30 +511,31 @@ impl VersionManager {
             info.sha256.as_deref().is_some_and(valid_digest),
             "No verified official archive checksum"
         );
-        let url = Url::parse(&self.platform.url(&info.version))?;
-        // Download the compressed archive into an anonymous private disk file.
-        // Never retain both archive and executable payloads in RAM. Verify
-        // the actual downloaded disk bytes in the extraction task before parsing.
-        let archive = download_archive(&self.root, self.client.get(url), info.asset_size).await?;
+        let archive = match bundle.filter(|entry| entry.version == info.version) {
+            Some(_) => {
+                check_archive_space(&self.root, info.asset_size)?;
+                // Compiled-in bytes are read only and verified again before
+                // extraction, not trusted merely because they were embedded.
+                #[cfg(feature = "bundled-frp")]
+                { ArchiveSource::Bundled(BUNDLED_ARCHIVE) }
+                #[cfg(not(feature = "bundled-frp"))]
+                unreachable!("A non-bundled build has no bundled release")
+            }
+            None => {
+                let url = Url::parse(&self.platform.url(&info.version))?;
+                // Download to private anonymous disk staging, not RAM.
+                ArchiveSource::Downloaded(download_archive(&self.root, self.client.get(url), info.asset_size).await?)
+            }
+        };
 
         let root = self.root.clone();
         let platform = self.platform;
         let selected = info.clone();
         let (stage, receipt, install_guard) = tokio::task::spawn_blocking(move || {
             safe_dir(&root)?;
-            let mut archive = archive;
-            verify_file_digest(
-                &mut archive,
-                selected.asset_size,
-                MAX_ARCHIVE,
-                selected
-                    .sha256
-                    .as_deref()
-                    .context("No verified official archive checksum")?,
-            )?;
-            archive.seek(SeekFrom::Start(0))?;
+            let expected = selected.sha256.as_deref().context("No verified official archive checksum")?;
+            let (binary, license) = archive.verify_and_unpack(&selected.version, platform, selected.asset_size, expected)?;
             let stage = Stage::new(&root)?;
-            let (binary, license) = unpack_reader(archive, &selected.version, platform)?;
             platform.verify_binary(&binary)?;
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let receipt = Receipt {
@@ -834,9 +953,44 @@ fn release_info(
             verification_source: source.into(),
             asset_size: asset.size,
             is_latest: latest,
+            catalog_warning: None,
         },
         manifest,
     })
+}
+
+fn merge_bundled_release(mut rows: Vec<ReleaseVersion>, bundled: Option<ReleaseVersion>) -> Vec<ReleaseVersion> {
+    let Some(mut bundle) = bundled else { return rows };
+    if let Some(index) = rows.iter().position(|r| r.version == bundle.version) {
+        let reported = &rows[index];
+        // The pinned bytes remain the only installable representation of this
+        // version. A changed upstream tag is not a valid update.
+        if reported.sha256.as_ref().is_some_and(|hash| Some(hash) != bundle.sha256.as_ref())
+            || reported.asset_size != bundle.asset_size
+        {
+            bundle.catalog_warning = Some("Official metadata for bundled version does not match pinned archive; refusing changed bytes".into());
+        } else {
+            bundle.is_latest = reported.is_latest && reported.sha256 == bundle.sha256;
+            bundle.published_at = reported.published_at.clone();
+        }
+        rows[index] = bundle;
+    } else {
+        rows.push(bundle);
+    }
+    rows.sort_by(|a, b| Version::parse(&b.version).unwrap().cmp(&Version::parse(&a.version).unwrap()));
+    rows
+}
+
+fn offline_catalog(mut bundle: ReleaseVersion, error: &anyhow::Error) -> Vec<ReleaseVersion> {
+    bundle.is_latest = false;
+    bundle.catalog_warning = Some(
+        if error.is::<MetadataRateLimit>() {
+            "GitHub rate limit reached; online core versions are unavailable. The bundled official core is available offline."
+        } else {
+            "Online official release catalog unavailable; the bundled official core is available offline. Latest version not checked."
+        }.into()
+    );
+    vec![bundle]
 }
 
 fn manifest_hash(bytes: &[u8], expected_name: &str) -> Result<String> {
@@ -911,12 +1065,42 @@ fn rate_limited(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMa
                 || headers.contains_key(reqwest::header::RETRY_AFTER))
 }
 
+#[derive(Debug)]
+struct MetadataRateLimit {
+    status: Option<u16>,
+    retry_after: Duration,
+}
+impl std::fmt::Display for MetadataRateLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Official FRP release metadata: ")?;
+        if let Some(status) = self.status { write!(f, "HTTP {status}; ")?; }
+        write!(f, "GitHub rate limit reached; wait before retrying ({}s)", self.retry_after.as_secs().max(1))
+    }
+}
+impl std::error::Error for MetadataRateLimit {}
+
+fn metadata_retry_delay(headers: &reqwest::header::HeaderMap, now: u64) -> Duration {
+    // GitHub documents Retry-After (seconds) and x-ratelimit-reset (Unix
+    // epoch). Absent/malformed hints: wait at least one minute. Never include
+    // header values in diagnostics except the computed numeric wait.
+    let retry_after = headers.get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    let reset = headers.get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok())
+        .map(|v| v.saturating_sub(now));
+    Duration::from_secs(retry_after.unwrap_or(0).max(reset.unwrap_or(0)).max(60))
+}
+
 fn http_failure(
     phase: FetchPhase,
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
 ) -> anyhow::Error {
     let code = status.as_u16();
+    if matches!(phase, FetchPhase::Metadata) && rate_limited(status, headers) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        return MetadataRateLimit { status: Some(code), retry_after: metadata_retry_delay(headers, now) }.into();
+    }
     let reason = if rate_limited(status, headers) {
         "GitHub rate limit reached; wait before retrying"
     } else {
@@ -1045,11 +1229,30 @@ async fn bounded_response(
     Ok(bytes)
 }
 
-async fn download_archive(
-    root: &Path,
-    request: reqwest::RequestBuilder,
-    size: u64,
-) -> Result<File> {
+enum ArchiveSource {
+    Downloaded(File),
+    #[cfg(feature = "bundled-frp")]
+    Bundled(&'static [u8]),
+}
+impl ArchiveSource {
+    fn verify_and_unpack(self, version: &str, platform: Platform, size: u64, expected: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+        match self {
+            Self::Downloaded(mut archive) => {
+                verify_file_digest(&mut archive, size, MAX_ARCHIVE, expected)?;
+                archive.seek(SeekFrom::Start(0))?;
+                unpack_reader(archive, version, platform)
+            }
+            #[cfg(feature = "bundled-frp")]
+            Self::Bundled(bytes) => {
+                ensure!(size > 0 && size <= MAX_ARCHIVE && bytes.len() as u64 == size, "Bundled official archive size mismatch");
+                verify_digest(bytes, expected).context("Bundled official archive SHA-256 mismatch")?;
+                unpack_reader(Cursor::new(bytes), version, platform)
+            }
+        }
+    }
+}
+
+fn check_archive_space(root: &Path, size: u64) -> Result<()> {
     ensure!(
         size > 0 && size <= MAX_ARCHIVE,
         "Official archive size outside safe bounds"
@@ -1065,6 +1268,15 @@ async fn download_archive(
         free >= required,
         "Not enough free space to safely stage official frpc archive and executable"
     );
+    Ok(())
+}
+
+async fn download_archive(
+    root: &Path,
+    request: reqwest::RequestBuilder,
+    size: u64,
+) -> Result<File> {
+    check_archive_space(root, size)?;
     tokio::time::timeout(
         Duration::from_secs(120),
         download_archive_inner(root, request, size),
@@ -1582,6 +1794,111 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    fn example_bundled_release() -> ReleaseVersion {
+        ReleaseVersion {
+            version: "0.72.1".into(),
+            published_at: "2026-12-11".into(),
+            asset_size: 100,
+            sha256: Some("a".repeat(64)),
+            verification_source: "bundled_official_archive".into(),
+            is_latest: false,
+            catalog_warning: None,
+        }
+    }
+
+    #[test]
+    fn forbidden_and_too_many_requests_never_mark_bundle_as_latest() {
+        use reqwest::{StatusCode, header::{HeaderMap, HeaderValue, RETRY_AFTER}};
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+        headers.insert("x-ratelimit-reset", HeaderValue::from_static("1600"));
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("100"));
+        assert_eq!(metadata_retry_delay(&headers, 1000), Duration::from_secs(600));
+        for code in [StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+            let err = http_failure(FetchPhase::Metadata, code, &headers);
+            assert!(err.is::<MetadataRateLimit>());
+            let mut bundle = example_bundled_release();
+            bundle.is_latest = true; // A stale previous online result must be cleared.
+            let fallback = offline_catalog(bundle, &err);
+            assert_eq!(fallback.len(), 1);
+            assert!(!fallback[0].is_latest);
+            assert!(fallback[0].catalog_warning.as_deref().unwrap().contains("rate limit"));
+        }
+        let plain_denial = http_failure(FetchPhase::Metadata, StatusCode::FORBIDDEN, &HeaderMap::new());
+        assert!(!plain_denial.is::<MetadataRateLimit>());
+        assert!(offline_catalog(example_bundled_release(), &plain_denial)[0].catalog_warning.is_some());
+    }
+
+    #[test]
+    fn catalog_marks_latest_only_when_remote_matches_pinned_bytes() {
+        let bundle = example_bundled_release();
+        let mut remote = bundle.clone();
+        remote.verification_source = "github_api_digest".into();
+        remote.is_latest = true;
+        assert!(merge_bundled_release(vec![remote.clone()], Some(bundle.clone()))[0].is_latest);
+        remote.sha256 = Some("b".repeat(64));
+        let changed = merge_bundled_release(vec![remote], Some(bundle.clone()));
+        assert!(!changed[0].is_latest && changed[0].catalog_warning.is_some());
+        assert_eq!(changed[0].sha256, bundle.sha256);
+        let mut newer = bundle.clone();
+        newer.version = "0.73.0".into();
+        newer.is_latest = true;
+        let rows = merge_bundled_release(vec![newer], Some(bundle));
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].is_latest && !rows[1].is_latest);
+    }
+
+    #[tokio::test]
+    async fn metadata_cooldown_short_circuits_before_http_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = VersionManager::new(temp.path().join("versions")).unwrap();
+        *manager.metadata_retry_at.lock().await = Some(Instant::now() + Duration::from_secs(120));
+        let err = manager.fetch_json::<GithubRelease>(&format!("{REPO_API}/latest")).await.err().unwrap();
+        assert!(err.is::<MetadataRateLimit>());
+        let current = manager.metadata_retry_at.lock().await;
+        assert!(current.unwrap() > Instant::now());
+    }
+
+    #[cfg(feature = "bundled-frp")]
+    #[tokio::test]
+    async fn bundled_core_install_and_restore_works_during_metadata_throttle() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = VersionManager::new(temp.path().join("versions")).unwrap();
+        let info = manager.bundled_release().unwrap();
+        *manager.metadata_retry_at.lock().await = Some(Instant::now() + Duration::from_secs(120));
+        assert_eq!(manager.bootstrap_version(), info.version);
+        assert!(manager.install("latest").await.unwrap_err().is::<MetadataRateLimit>());
+        let fallback = manager.releases().await.unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert!(!fallback[0].is_latest);
+        assert_eq!(fallback[0].version, info.version);
+        assert!(fallback[0].catalog_warning.is_some());
+
+        // Normal transaction and native --version check, no metadata request.
+        let installed = manager.install(&info.version).await.unwrap();
+        assert_eq!(installed.sha256, info.sha256.unwrap());
+        let path = manager.executable(&installed.version).await.unwrap();
+        let (actual, license) = ArchiveSource::Bundled(BUNDLED_ARCHIVE).verify_and_unpack(
+            &installed.version, manager.platform, info.asset_size, &installed.sha256).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), actual);
+        assert_eq!(fs::read(path.parent().unwrap().join("LICENSE")).unwrap(), license);
+        assert!(ArchiveSource::Bundled(b"tampered").verify_and_unpack(&installed.version,
+            manager.platform, 8, &installed.sha256).is_err());
+
+        // Refuse damaged existing version rather than overwriting, and retain
+        // user files. Exact-version install after explicit quarantine works.
+        manager.remove(&installed.version).await.unwrap();
+        let damaged = manager.root.join(&installed.version);
+        crate::store::private_dir(&damaged).unwrap();
+        write_private(&damaged.join("LICENSE"), b"keep me", false).unwrap();
+        assert!(manager.install(&installed.version).await.is_err());
+        assert_eq!(fs::read(damaged.join("LICENSE")).unwrap(), b"keep me");
+        manager.quarantine(&installed.version).await.unwrap();
+        let restored = manager.install(&installed.version).await.unwrap();
+        assert_eq!(restored.sha256, installed.sha256);
+        assert_eq!(manager.installed().await.unwrap().len(), 1);
+    }
+
     #[test]
     fn strict_versions_and_redirects() {
         for version in [
@@ -1949,7 +2266,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires official GitHub release access and native execution"]
+    #[ignore = "requires native execution; non-bundled builds also need official GitHub access"]
     async fn official_pinned_install_0721() {
         let root = std::env::temp_dir().join(format!("frp-pilot-pinned-test-{}", Uuid::new_v4()));
         let manager = VersionManager::new(root.clone()).unwrap();

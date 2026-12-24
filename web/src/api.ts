@@ -49,7 +49,8 @@ export type Version = {
   published_at?: string;
   asset_size?: number;
   is_latest?: boolean;
-  verification_source?:"github_api_digest"|"official_manifest_pending";
+  verification_source?:"github_api_digest"|"official_manifest_pending"|"official_publisher_manifest"|"bundled_official_archive";
+  catalog_warning?: string;
 };
 export type VersionProblem={version:string;reason:string;can_quarantine:boolean;blocked_by_profiles:boolean};
 export type Log = { timestamp: number; level: string; message: string };
@@ -73,6 +74,7 @@ export type Health = {
   arch: string;
   setup_required: boolean;
   mode?: string;
+  bundled_core?: Version | null;
 };
 export type MetricSettings = {
   server_url: string;

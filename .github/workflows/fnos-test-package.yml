@@ -51,15 +51,19 @@ jobs:
           rustup toolchain install "1.100.1-${{ matrix.target }}" --profile minimal
           rustup default "1.100.1-${{ matrix.target }}"
           test "$(rustc --print host-tuple)" = "${{ matrix.target }}"
-          cargo build --locked --release
+          python tests/prepare_ci_fixture.py "$RUNNER_TEMP/frp-pilot-fixture"
+          archive=$(find "$RUNNER_TEMP/frp-pilot-fixture" -maxdepth 1 -name "*.tar.gz")
+          test -f "$archive"
+          export FRP_PILOT_BUNDLED_ARCHIVE="$archive"
+          cargo build --locked --release --features bundled-frp
           python packaging/check_runtime.py target/release/frp-pilot
       - name: Real native FRP lifecycle and first-launch tests
         env:
           FRP_PILOT_CI_METADATA_TOKEN: ${{ github.token }}
         run: |
-          python tests/loopback_e2e.py --pilot target/release/frp-pilot
-          python tests/protocol_e2e.py --pilot target/release/frp-pilot
-          python tests/first_launch_e2e.py --pilot target/release/frp-pilot
+          python tests/loopback_e2e.py --archive "$FRP_ARCHIVE" --pilot target/release/frp-pilot
+          python tests/protocol_e2e.py --archive "$FRP_ARCHIVE" --pilot target/release/frp-pilot
+          python tests/first_launch_e2e.py --archive "$FRP_ARCHIVE" --pilot target/release/frp-pilot
       - run: packaging/fnos/test-lifecycle.sh target/release/frp-pilot
       - name: Download official fnpack and verify pinned checksum
         env:
