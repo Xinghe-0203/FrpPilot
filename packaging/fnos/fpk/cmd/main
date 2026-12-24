@@ -35,6 +35,12 @@ same_process() {
 owned() {
   read_identity && same_process && [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$bin" ]
 }
+# The path can become visible before the daemon finishes its permission
+# setup. Do not advertise an unfinished or indirect socket as ready.
+socket_ready() {
+  [ -S "$sock" ] && [ ! -L "$sock" ] &&
+    [ "$(stat -c '%u:%a' "$sock" 2>/dev/null)" = "$(id -u):600" ]
+}
 wait_stopped() {
   # 90 seconds, comfortably above the daemon's bounded drain/parallel cleanup contract.
   for _ in $(seq 1 450); do
@@ -57,7 +63,7 @@ start)
     read_identity || { echo "Invalid ownership marker; manual inspection required." >&2; exit 1; }
   fi
   if read_identity && same_process; then
-    owned && [ -S "$sock" ] && exit 0
+    owned && socket_ready && exit 0
     echo "Recorded process is still active or ownership is uncertain; refusing duplicate launch." >&2
     exit 1
   fi
@@ -99,7 +105,7 @@ start)
   fi
   for _ in $(seq 1 150); do
     if ! same_process; then break; fi
-    if owned && [ -S "$sock" ]; then exit 0; fi
+    if owned && socket_ready; then exit 0; fi
     sleep .2
   done
   if owned; then
@@ -121,6 +127,6 @@ stop)
   [ ! -e "$sock" ] && [ ! -L "$sock" ] || exit 1
   rm -f "$pidfile"
   ;;
-status) owned && [ -S "$sock" ] && exit 0; exit 3;;
+status) owned && socket_ready && exit 0; exit 3;;
 *) exit 1;;
 esac

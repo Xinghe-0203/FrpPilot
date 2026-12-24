@@ -1402,7 +1402,9 @@ fn router(a: App) -> Router {
 async fn startup(a: App, auto_download: bool) {
     // An interactive install can win the startup race. Wait for that manager-
     // owned job rather than returning early and skipping every auto-start profile.
-    tokio::select! {_=wait_for_download(&a.download)=>{},_=cancelled(&a.shutdown)=>return}
+    // A stop already received during initialization wins before any install or
+    // client launch. The Windows launcher can also close before readiness.
+    tokio::select! {biased;_=cancelled(&a.shutdown)=>return,_=wait_for_download(&a.download)=>{}}
     if auto_download && a.versions.installed().await.is_ok_and(|v| v.is_empty()) {
         if let Some(done) = begin_install(&a, a.versions.bootstrap_version()) {
             tokio::select! {_=done=>{},_=cancelled(&a.shutdown)=>return}
@@ -1488,55 +1490,129 @@ fn data_path(p: Option<PathBuf>) -> Result<PathBuf> {
 /// A detached Windows process may have no console and signal registration
 /// can fail. That is not a shutdown request; the authenticated watch channel
 /// remains available even without Ctrl+C support.
+#[cfg(any(not(unix), test))]
 async fn successful_ctrl_c(signal: impl std::future::Future<Output = std::io::Result<()>>) {
     if signal.await.is_err() {
         tracing::warn!("Console shutdown signal unavailable; waiting for another shutdown request");
         std::future::pending::<()>().await;
     }
 }
-async fn signal(desktop: bool) {
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    if desktop {
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut b = [0u8; 256];
-            while let Ok(n) = std::io::stdin().read(&mut b) {
-                if n == 0 {
-                    break;
-                }
-            }
-            let _ = tx.send(());
-        });
-    }
+/// Register the Unix handlers synchronously, *before* binding a filesystem
+/// socket. A signal future alone is lazy: a lifecycle hook can send TERM
+/// between UnixListener::bind and its first poll, killing the process and
+/// stranding the socket on disk. Tokio buffers notifications on the retained
+/// receivers until the shutdown watcher polls them.
+struct ShutdownSignals {
     #[cfg(unix)]
-    {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("install TERM handler");
-        tokio::select! {_=successful_ctrl_c(tokio::signal::ctrl_c())=>{},_=term.recv()=>{},_=rx,if desktop=>{}}
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+}
+impl ShutdownSignals {
+    fn register() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Ok(Self {
+                terminate: signal(SignalKind::terminate()).context("Install TERM shutdown handler")?,
+                interrupt: signal(SignalKind::interrupt()).context("Install INT shutdown handler")?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
     }
-    #[cfg(not(unix))]
-    {
-        tokio::select! {_=successful_ctrl_c(tokio::signal::ctrl_c())=>{},_=rx,if desktop=>{}}
+
+    async fn wait(self, desktop: bool) {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        if desktop {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut b = [0u8; 256];
+                while let Ok(n) = std::io::stdin().read(&mut b) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let _ = tx.send(());
+            });
+        }
+        #[cfg(unix)]
+        {
+            let Self { mut terminate, mut interrupt } = self;
+            tokio::select! {_=terminate.recv()=>{},_=interrupt.recv()=>{},_=rx,if desktop=>{}}
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::select! {_=successful_ctrl_c(tokio::signal::ctrl_c())=>{},_=rx,if desktop=>{}}
+        }
     }
 }
+
+#[cfg(unix)]
+struct OwnedUnixSocket {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    uid: u32,
+}
+#[cfg(unix)]
+impl OwnedUnixSocket {
+    /// Capture the pathname immediately after successful OS bind and before
+    /// chmod, reactor registration, logging or startup tasks can fail.
+    fn record(path: &std::path::Path) -> Result<Self> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let owner = fs::symlink_metadata(path).context("Read newly bound Unix socket identity")?;
+        let uid = unsafe { libc::geteuid() };
+        anyhow::ensure!(
+            owner.file_type().is_socket() && owner.uid() == uid,
+            "New Unix socket identity is not owned; refusing cleanup guess"
+        );
+        Ok(Self {
+            path: path.to_owned(),
+            device: owner.dev(),
+            inode: owner.ino(),
+            uid,
+        })
+    }
+}
+#[cfg(unix)]
+impl Drop for OwnedUnixSocket {
+    fn drop(&mut self) {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.file_type().is_socket() && meta.uid() == self.uid
+                && meta.dev() == self.device && meta.ino() == self.inode =>
+            {
+                if let Err(error) = fs::remove_file(&self.path) {
+                    tracing::warn!(%error, "Could not remove owned Unix socket; manual inspection may be needed");
+                }
+            }
+            Ok(_) => tracing::warn!("Unix socket pathname identity changed; leaving replacement untouched"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(%error, "Could not verify Unix socket pathname identity; leaving it untouched"),
+        }
+    }
+}
+
 async fn wait_shutdown(mut rx: watch::Receiver<bool>) {
     if !*rx.borrow() {
         let _ = rx.wait_for(|v| *v).await;
     }
 }
-async fn serve_bounded<F>(server: F, a: &App, desktop: bool) -> Result<()>
+async fn serve_bounded<F>(server: F, a: &App) -> Result<()>
 where
     F: std::future::IntoFuture<Output = std::io::Result<()>>,
 {
     let server = server.into_future();
     tokio::pin!(server);
-    let stop = async {
-        tokio::select! {_=signal(desktop)=>{},_=wait_shutdown(a.shutdown.subscribe())=>{}}
-    };
-    tokio::select! {r=&mut server=>{a.shutdown.send_replace(true);r?;},_=stop=>{
-     a.shutdown.send_replace(true);
-     match tokio::time::timeout(Duration::from_secs(18),&mut server).await{Ok(r)=>r?,Err(_)=>tracing::warn!("HTTP drain deadline exceeded; proceeding with owned process cleanup")}
-    }}
+    tokio::select! {biased;
+        _=wait_shutdown(a.shutdown.subscribe())=>{
+            match tokio::time::timeout(Duration::from_secs(18),&mut server).await{Ok(r)=>r?,Err(_)=>tracing::warn!("HTTP drain deadline exceeded; proceeding with owned process cleanup")}
+        },
+        r=&mut server=>{a.shutdown.send_replace(true);r?;}
+    }
     Ok(())
 }
 fn boot_preflight_exit(code: i32, reason: &'static str) -> ! {
@@ -1664,6 +1740,18 @@ async fn main() -> Result<()> {
         .map(|l| desktop_boot::DesktopBoot::new(l.local_addr()?))
         .transpose()?;
     let (shutdown, _) = watch::channel(false);
+    // Synchronously install Unix TERM/INT before exposing any Unix socket.
+    // The same watcher also translates desktop launcher EOF or Ctrl+C into
+    // the existing authenticated-manager shutdown channel.
+    let signals = ShutdownSignals::register()?;
+    let signal_shutdown = shutdown.clone();
+    let desktop = args.desktop;
+    let _signal_task = tokio::spawn(async move {
+        tokio::select! {biased;
+            _=wait_shutdown(signal_shutdown.subscribe())=>{},
+            _=signals.wait(desktop)=>{signal_shutdown.send_replace(true);}
+        }
+    });
     if let Some(status) = boot_status.as_mut() {
         status.phase("profile-store");
     }
@@ -1712,6 +1800,11 @@ async fn main() -> Result<()> {
     // Desktop token remains process-local; never pass any credential environment
     // to the managed client (supervisor sanitizes its child environment).
     let api = router(a.clone());
+    // If stopped during private initialization, don't publish a listener or
+    // start background work. No owned clients have been started yet.
+    if *a.shutdown.borrow() {
+        return Ok(());
+    }
     let background;
     let server_result;
     if let Some(socket) = args.unix_socket {
@@ -1721,27 +1814,27 @@ async fn main() -> Result<()> {
             if !socket.is_absolute() {
                 bail!("Unix socket path must be absolute")
             }
-            if fs::symlink_metadata(&socket).is_ok() {
-                bail!("socket path already exists; verify stale socket manually")
+            match fs::symlink_metadata(&socket) {
+                Ok(_) => bail!("socket path already exists; verify stale socket manually"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("Cannot inspect Unix socket path safely"),
             }
-            let listener = tokio::net::UnixListener::bind(&socket)?;
+            // Capture ownership immediately after OS bind. Tokio's conversion
+            // is itself fallible; the guard handles that and chmod/serve errors.
+            let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+            let owner = OwnedUnixSocket::record(&socket)?;
+            listener.set_nonblocking(true)?;
+            let listener = tokio::net::UnixListener::from_std(listener)?;
             fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
             println!("FRP_PILOT_READY unix:{}", socket.display());
             background = tokio::spawn(startup(a.clone(), !args.no_auto_download));
-            let owner = fs::symlink_metadata(&socket)?;
             let result = serve_bounded(
                 axum::serve(listener, api)
                     .with_graceful_shutdown(wait_shutdown(a.shutdown.subscribe())),
                 &a,
-                args.desktop,
             )
             .await;
-            use std::os::unix::fs::MetadataExt;
-            if fs::symlink_metadata(&socket)
-                .is_ok_and(|m| m.ino() == owner.ino() && m.dev() == owner.dev())
-            {
-                let _ = fs::remove_file(socket);
-            }
+            drop(owner);
             server_result = result;
         }
         #[cfg(not(unix))]
@@ -1791,7 +1884,6 @@ async fn main() -> Result<()> {
             axum::serve(listener, api)
                 .with_graceful_shutdown(wait_shutdown(a.shutdown.subscribe())),
             &a,
-            args.desktop,
         )
         .await;
     }
@@ -1866,6 +1958,39 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod structural_lifecycle_tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn owned_unix_socket_guard_removes_only_original_socket() {
+        use std::os::unix::net::UnixListener;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("app.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let guard = OwnedUnixSocket::record(&path).unwrap();
+        drop(listener);
+        drop(guard);
+        assert!(!path.exists());
+
+        let listener = UnixListener::bind(&path).unwrap();
+        let guard = OwnedUnixSocket::record(&path).unwrap();
+        let detached = root.path().join("detached.sock");
+        fs::rename(&path, &detached).unwrap(); // Ensure old inode remains allocated.
+        let replacement = UnixListener::bind(&path).unwrap();
+        drop(listener);
+        drop(guard);
+        assert!(path.exists(), "Replacement socket must remain untouched");
+        drop(replacement);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&detached).unwrap();
+
+        let listener = UnixListener::bind(&path).unwrap();
+        let guard = OwnedUnixSocket::record(&path).unwrap();
+        fs::rename(&path, &detached).unwrap();
+        fs::write(&path, b"foreign file").unwrap();
+        drop(listener);
+        drop(guard);
+        assert_eq!(fs::read(&path).unwrap(), b"foreign file");
+    }
+
     #[tokio::test]
     async fn failed_console_signal_is_not_an_independent_shutdown() {
         let (shutdown, _) = watch::channel(false);
