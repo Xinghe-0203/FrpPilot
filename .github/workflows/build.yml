@@ -56,6 +56,18 @@ jobs:
             if(@($errors).Count -ne 0){foreach($errorItem in $errors){Write-Output ("PS parse error: {0}:{1} {2}" -f $file.Name,$errorItem.Extent.StartLineNumber,$errorItem.ErrorId)};throw 'PowerShell parser rejected repository script.'}
           }
           Write-Output "PASS native PowerShell parser: $($files.Count) scripts"
+          # The broker and embedded worker must use byte-identical managed ACL
+          # policy definitions, not diverging copies of the security decision.
+          function Get-TypedAclSource([string]$Path) {
+            $source=Get-Content -LiteralPath $Path -Raw
+            $start=$source.IndexOf('public static class FrpTaskAcl')
+            if($start -lt 0){throw 'Typed ACL policy missing.'}
+            $end=$source.IndexOf("'@",$start)
+            if($end -le $start){throw 'Typed ACL source boundary missing.'}
+            return $source.Substring($start,$end-$start)
+          }
+          if((Get-TypedAclSource 'desktop/boot-enrollment.ps1') -cne (Get-TypedAclSource 'desktop/src/windows_boot_task.ps1')){throw 'Broker and worker typed ACL policy differ.'}
+          Write-Output 'PASS broker and worker typed ACL policy identical'
       - name: Inspect actual dedicated standard-user medium token and profile
         shell: powershell
         run: tests/windows_boot_user_fixture.ps1 -DiagnosticOnly
@@ -285,7 +297,7 @@ jobs:
           if($recovery.ExitCode -ne 0){throw "Recovery test failed"}
           try {
             $env:FRP_PILOT_CI_METADATA_TOKEN=$bootMetadata
-            & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/windows_boot_user_fixture.ps1 -Pilot $sidecar -Desktop $exe -Archive $env:FRP_ARCHIVE -MigrationBackup $syntheticBackup
+            & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/windows_boot_user_fixture.ps1 -Pilot $sidecar -Desktop $exe -Archive $env:FRP_ARCHIVE -MigrationBackup $syntheticBackup -Installer $setup[0].FullName
             if($LASTEXITCODE -ne 0){throw "Dedicated standard-account qualification failed"}
           } finally {
             Remove-Item Env:FRP_PILOT_CI_METADATA_TOKEN -ErrorAction SilentlyContinue

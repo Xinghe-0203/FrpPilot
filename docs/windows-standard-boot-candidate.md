@@ -118,3 +118,7 @@ modify another account's files, group membership or batch-logon policy.
 Domain accounts and ordinary administrator accounts remain usable for manual
 operation or login-after-startup only; pre-login enrollment is intentionally
 limited to the dedicated local standard account.
+
+### Native scheduler descriptor normalization
+
+The disposable dual-architecture inert probe [51496342966](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51496342966) verified that Task Scheduler initially reports a COM descriptor without the protected flag even though the actual task-file ACL is already protected and contains only SYSTEM, Administrators and the exact standard-account SID, each with canonical full access (0x1F01FF), no inherited ACE. The administrative enrollment now checks the actual protected file ACL read-only and full disabled task identity, uses the documented `IRegisteredTask.SetSecurityDescriptor(sddl, TASK_DONT_ADD_PRINCIPAL_ACE)` only on that newly created exact inactive task if its logical descriptor requires canonicalization, and then requires both strict COM descriptor and actual effective file ACL protection. It never writes the backing task file ACL directly. Both broker and standard-user worker use the same strongly typed indexed ACL validator; unknown identities, deny/inherited entries and partial-right mismatches fail closed. The inert probe did **not** execute a scheduled FRP binary; full installed product validation and cold boot are still separate release gates.

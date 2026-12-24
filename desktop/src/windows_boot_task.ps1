@@ -50,6 +50,40 @@ $argsString = '--desktop-background --bind 127.0.0.1:0 --data-dir "' + $DataDir 
 $workingDir = [IO.Path]::GetDirectoryName($ExecutablePath)
 $source = 'io.frppilot.desktop.boot.standard.v2'
 $description = "FRP Pilot same-user pre-login manager ($sid)"
+if(-not ('FrpTaskAcl' -as [type])){
+Add-Type -TypeDefinition @'
+using System;
+using System.Security.AccessControl;
+public static class FrpTaskAcl {
+ public sealed class Facts {
+  public bool Owner,Protected,Allowed,System,Admins,Target;
+  public int Control,Inherited,SystemMask,AdminsMask,TargetMask;
+  public bool ExactAcl {get{return Owner&&Allowed&&System&&Admins&&Target&&Inherited==0&&Full(SystemMask)&&Full(AdminsMask)&&Full(TargetMask);}}
+  public bool Valid {get{return Protected&&ExactAcl;}}
+ }
+ static bool Full(int mask){return mask==0x1f01ff||mask==0x10000000||mask==0x101f01ff;}
+ public static Facts Inspect(string sddl,string sid){
+  var d=new RawSecurityDescriptor(sddl);var a=d.DiscretionaryAcl;var f=new Facts();
+  string o=d.Owner==null?"":d.Owner.Value;
+  f.Owner=o=="S-1-5-18"||o=="S-1-5-32-544"||o==sid;
+  f.Control=(int)d.ControlFlags;f.Protected=(d.ControlFlags&ControlFlags.DiscretionaryAclProtected)!=0;
+  f.Allowed=a!=null&&a.Count>0&&a.Count<=64;
+  if(!f.Allowed)return f;
+  for(int i=0;i<a.Count;i++){
+   var e=a[i] as CommonAce;
+   if(e==null||e.IsCallback||e.AceQualifier!=AceQualifier.AccessAllowed||e.AccessMask==0||(e.AceFlags&AceFlags.InheritOnly)!=0){f.Allowed=false;continue;}
+   if((e.AceFlags&AceFlags.Inherited)!=0)f.Inherited++;
+   string s=e.SecurityIdentifier.Value;
+   if(s=="S-1-5-18"){f.System=true;f.SystemMask|=e.AccessMask;}
+   else if(s=="S-1-5-32-544"){f.Admins=true;f.AdminsMask|=e.AccessMask;}
+   else if(s==sid){f.Target=true;f.TargetMask|=e.AccessMask;}
+   else f.Allowed=false;
+  }
+  return f;
+ }
+}
+'@
+}
 $script:FrpPhase = 'scheduler'
 $scheduler = New-Object -ComObject 'Schedule.Service'
 $scheduler.Connect()
@@ -71,19 +105,9 @@ function Resolve-Sid([string]$User) {
 }
 function Assert-Owned($Task) {
     $d = $Task.Definition
-    $sd = [Security.AccessControl.RawSecurityDescriptor]::new($Task.GetSecurityDescriptor(5))
-    if ($null -eq $sd.Owner -or $sd.Owner.Value -notin @('S-1-5-18','S-1-5-32-544',$sid) -or
-        $null -eq $sd.DiscretionaryAcl -or
-        ($sd.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0) { throw 'Task owner or DACL is untrusted.' }
-    $expected=@('S-1-5-18','S-1-5-32-544',$sid)
-    $actualSids=@()
-    foreach ($ace in $sd.DiscretionaryAcl) {
-        if ($ace -isnot [Security.AccessControl.CommonAce] -or
-            $ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed -or
-            $ace.SecurityIdentifier.Value -notin $expected) { throw 'Unexpected task DACL; no modification made.' }
-        $actualSids+=@($ace.SecurityIdentifier.Value)
-    }
-    foreach($expectedSid in $expected){if($expectedSid -notin $actualSids){throw 'Required task DACL identity missing.'}}
+    $raw=[string]($Task.GetSecurityDescriptor(5))
+    $facts=[FrpTaskAcl]::Inspect($raw,$sid)
+    if(-not $facts.Valid){throw 'Task DACL owner, inheritance or identity is untrusted.'}
     if ($Task.Path -ine "\$taskName" -or $d.RegistrationInfo.Source -cne $source -or $d.RegistrationInfo.Description -cne $description -or
         (Resolve-Sid $d.Principal.UserId) -cne $sid -or $d.Principal.LogonType -ne 1 -or $d.Principal.RunLevel -ne 0 -or
         $d.Actions.Count -ne 1 -or $d.Triggers.Count -ne 1) { throw 'Conflicting scheduled task identity; no modification made.' }

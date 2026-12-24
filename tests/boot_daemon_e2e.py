@@ -19,6 +19,7 @@ import socket
 import socketserver
 import subprocess
 import tempfile
+import tomllib
 import threading
 import time
 import urllib.error
@@ -258,6 +259,9 @@ def main():
         # The ordinary medium account creates the private root via the actual
         # manager. Do not synthesize an elevated ACL or change system ACLs.
         task=f"FRP-Pilot-Boot-{sid}"
+        migration_source=json.loads(args.migration_backup.resolve(strict=True).read_text(encoding="utf-8"))
+        migration_original=migration_source["backup"]["profiles"][0]
+        original_toml=tomllib.loads(migration_original["config_toml"])
         def scheduler(op):
             result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",str(script),"-Operation",op,"-ExecutablePath",str(pilot),"-DataDir",str(service),"-ExpectedSid",sid ],capture_output=True,text=True,timeout=90)
             if result.returncode:
@@ -271,7 +275,7 @@ def main():
         scheduler=None
     with tempfile.TemporaryDirectory(prefix="frp-boot-service-e2e-") as tmp:
         root=Path(tmp);service=service if windows else root/"service"
-        frps=get_fixture(root,args.archive);token=secrets.token_urlsafe(32);password=secrets.token_urlsafe(32)
+        frps=get_fixture(root,args.archive);token=original_toml["auth"]["token"] if windows else secrets.token_urlsafe(32);password=secrets.token_urlsafe(32)
         class BootEcho(Echo):
             def handle(self):
                 try: super().handle()
@@ -316,7 +320,7 @@ def main():
                 eventually(lambda:any(x["version"]==VERSION for x in seed_api("GET","/versions/installed")),timeout=180)
                 toml=f'''serverAddr="127.0.0.1"\nserverPort={server_port}\nclientID="boot-fixture"\nloginFailExit=false\nauth.token="{token}"\ntransport.tls.enable=true\n[[proxies]]\nname="boot-echo"\ntype="tcp"\nlocalIP="127.0.0.1"\nlocalPort={echo.server_address[1]}\nremotePort={remote_port}\ntransport.useEncryption=true\ntransport.useCompression=true\n'''
                 if windows:
-                    source=json.loads(args.migration_backup.resolve(strict=True).read_text(encoding="utf-8"))
+                    source=migration_source
                     backup=source["backup"]
                     assert backup["schema_version"]==1 and not backup["redacted"] and len(backup["profiles"])==1
                     original=backup["profiles"][0]
@@ -333,8 +337,9 @@ def main():
                     restored=seed_api("GET",f"/profiles/{restored_id}")
                     assert restored["name"]==original["name"] and restored["version"]==original["version"]
                     assert restored["config_toml"]==original["config_toml"] and not restored["enabled"] and not restored["auto_start"]
-                    # Replace synthetic placeholder endpoint/token for this
-                    # disposable relay, retaining protocol and transport options.
+                    # Replace only the disposable fixture ports; preserve the
+                    # migrated authentication token, client ID and transport options.
+                    toml=toml.replace('clientID="boot-fixture"', 'clientID="migration-fixture"')
                     profile=request(opener,origin,"PATCH",f"/api/v1/profiles/{restored_id}",{"name":restored["name"],"enabled":True,"auto_start":True,"version":restored["version"],"config_toml":toml},csrf,if_match=restored["revision"])
                     assert profile["id"]==restored_id and profile["enabled"] and profile["auto_start"]
                     # Review path is exercised on the real data plane before

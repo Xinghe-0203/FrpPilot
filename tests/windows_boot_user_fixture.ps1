@@ -6,7 +6,8 @@ param(
     [string]$Archive,
     [string]$Python,
     [string]$TestId,
-    [string]$MigrationBackup
+    [string]$MigrationBackup,
+    [string]$Installer
 )
 # Disposable GitHub-hosted Windows qualification ONLY. Production has no
 # identity override. Never alter UAC, token integrity, desktop ACL or broad policy. Only a temporary dedicated account is provisioned.
@@ -295,6 +296,43 @@ try {
         $phase='enrollment-entry'
         try { & $installedBroker }
         finally { Remove-Item Function:\Get-Credential; $credentialObject=$null }
+        # Installed broker compiled the exact production typed ACL helper.
+        # Validate strict positive and negative classes without changing ACLs.
+        $good="O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;$userSid)"
+        $cases=@(
+          @{expected=$true; sddl=$good},
+          @{expected=$false; sddl="O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;$userSid)(A;;GA;;;WD)"},
+          @{expected=$false; sddl="O:BAG:BAD:P(D;;GA;;;WD)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;$userSid)"},
+          @{expected=$false; sddl="O:BAG:BAD:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;$userSid)"},
+          @{expected=$false; sddl="O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)"},
+          @{expected=$false; sddl="O:BAG:BAD:P(A;ID;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;$userSid)"},
+          @{expected=$false; sddl="O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;$userSid)"}
+        )
+        foreach($case in $cases){$facts=[FrpTaskAcl]::Inspect($case.sddl,$userSid);if($facts.Valid -ne $case.expected){throw 'Production typed ACL fixture case failed.'}}
+        Write-Output 'PASS production typed ACL exact/foreign/deny/unprotected/missing/inherited/partial-right cases'
+        $phase='dedicated-guard'
+        if(-not (Test-Path -LiteralPath $Installer -PathType Leaf)){throw 'Native candidate installer missing for guard test.'}
+        $machineDir=Split-Path -Parent $Pilot
+        $uninstaller=Join-Path $machineDir 'uninstall.exe'
+        $guarded=@($Pilot,$Desktop,$installedBroker,$uninstaller)
+        $before=@{}
+        foreach($path in $guarded){$before[$path]=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash}
+        $guardSvc=New-Object -ComObject Schedule.Service;$guardSvc.Connect()
+        $guardFolder=$guardSvc.GetFolder('\')
+        $guardName="FRP-Pilot-Boot-$userSid"
+        $guardTask=$guardFolder.GetTask($guardName)
+        if($guardTask.Enabled -or $guardTask.State -ne 1 -or $guardTask.GetInstances(0).Count -ne 0 -or
+            $guardTask.Definition.RegistrationInfo.Source -cne 'io.frppilot.desktop.boot.standard.v2'){throw 'Dedicated guard requires exact disabled enrollment.'}
+        $guardXml=$guardTask.Xml;$guardAcl=$guardTask.GetSecurityDescriptor(5)
+        $reinstall=Start-Process $Installer -ArgumentList @('/S',"/D=$machineDir") -Wait -PassThru
+        if($reinstall.ExitCode -eq 0){throw 'Machine reinstall accepted dedicated account task.'}
+        $remove=Start-Process $uninstaller -ArgumentList '/S' -Wait -PassThru
+        if($remove.ExitCode -eq 0){throw 'Machine uninstall accepted dedicated account task.'}
+        foreach($path in $guarded){if((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne $before[$path]){throw 'Machine guard changed installed files.'}}
+        $guardTask=$guardFolder.GetTask($guardName)
+        if($guardTask.Enabled -or $guardTask.GetInstances(0).Count -ne 0 -or $guardTask.Xml -cne $guardXml -or
+            $guardTask.GetSecurityDescriptor(5) -cne $guardAcl){throw 'Machine guard changed dedicated account task.'}
+        Write-Output 'PASS actual machine installer and uninstaller rejected another account disabled enrollment preserving task and bytes'
     }
     $phase='worker-launch'
     $process=[Diagnostics.Process]::Start($psi)
@@ -349,10 +387,21 @@ try {
             }
             if($null -ne $task){
                 $d=$task.Definition
-                if($d.RegistrationInfo.Source -cne 'io.frppilot.desktop.boot.standard.v2' -or $d.Actions.Count -ne 1 -or $d.Actions.Item(1).Path -ine $Pilot){throw 'Unexpected test-task ownership.'}
+                $principalSid=$d.Principal.UserId
+                if($principalSid -notmatch '^S-1-'){$principalSid=([Security.Principal.NTAccount]::new($principalSid)).Translate([Security.Principal.SecurityIdentifier]).Value}
+                $profileKey='Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\'+$userSid
+                $profile=[Environment]::ExpandEnvironmentVariables((Get-ItemPropertyValue -LiteralPath $profileKey -Name ProfileImagePath))
+                $expectedData=Join-Path ([IO.Path]::GetFullPath($profile)) 'AppData\Local\io.frppilot.desktop\service'
+                $expectedArgs='--desktop-background --bind 127.0.0.1:0 --data-dir "'+$expectedData+'"'
+                if($task.Path -ine "\$taskName" -or $principalSid -cne $userSid -or $d.Principal.LogonType -ne 1 -or $d.Principal.RunLevel -ne 0 -or
+                    $d.RegistrationInfo.Source -cne 'io.frppilot.desktop.boot.standard.v2' -or $d.Actions.Count -ne 1 -or
+                    $d.Actions.Item(1).Path -ine $Pilot -or $d.Actions.Item(1).WorkingDirectory -ine (Split-Path -Parent $Pilot) -or
+                    $d.Actions.Item(1).Arguments -cne $expectedArgs){throw 'Unexpected test-task ownership.'}
                 $task.Enabled=$false
                 if($task.State -in @(2,4) -or $task.GetInstances(0).Count -ne 0){throw 'Test task still active.'}
                 $folder.DeleteTask($taskName,0)
+                if(@($folder.GetTasks(1)|Where-Object {$_.Name -ieq $taskName}).Count -ne 0){throw 'Fixture removal not confirmed.'}
+                Write-Output 'PASS exact inactive fixture registration removed'
             }
         } catch {
             $canCleanup=$false

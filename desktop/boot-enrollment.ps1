@@ -81,6 +81,40 @@ public static class FrpEnrollment {
  public static extern bool CloseHandle(IntPtr handle);
 }
 '@
+if(-not ('FrpTaskAcl' -as [type])){
+Add-Type -TypeDefinition @'
+using System;
+using System.Security.AccessControl;
+public static class FrpTaskAcl {
+ public sealed class Facts {
+  public bool Owner,Protected,Allowed,System,Admins,Target;
+  public int Control,Inherited,SystemMask,AdminsMask,TargetMask;
+  public bool ExactAcl {get{return Owner&&Allowed&&System&&Admins&&Target&&Inherited==0&&Full(SystemMask)&&Full(AdminsMask)&&Full(TargetMask);}}
+  public bool Valid {get{return Protected&&ExactAcl;}}
+ }
+ static bool Full(int mask){return mask==0x1f01ff||mask==0x10000000||mask==0x101f01ff;}
+ public static Facts Inspect(string sddl,string sid){
+  var d=new RawSecurityDescriptor(sddl);var a=d.DiscretionaryAcl;var f=new Facts();
+  string o=d.Owner==null?"":d.Owner.Value;
+  f.Owner=o=="S-1-5-18"||o=="S-1-5-32-544"||o==sid;
+  f.Control=(int)d.ControlFlags;f.Protected=(d.ControlFlags&ControlFlags.DiscretionaryAclProtected)!=0;
+  f.Allowed=a!=null&&a.Count>0&&a.Count<=64;
+  if(!f.Allowed)return f;
+  for(int i=0;i<a.Count;i++){
+   var e=a[i] as CommonAce;
+   if(e==null||e.IsCallback||e.AceQualifier!=AceQualifier.AccessAllowed||e.AccessMask==0||(e.AceFlags&AceFlags.InheritOnly)!=0){f.Allowed=false;continue;}
+   if((e.AceFlags&AceFlags.Inherited)!=0)f.Inherited++;
+   string s=e.SecurityIdentifier.Value;
+   if(s=="S-1-5-18"){f.System=true;f.SystemMask|=e.AccessMask;}
+   else if(s=="S-1-5-32-544"){f.Admins=true;f.AdminsMask|=e.AccessMask;}
+   else if(s==sid){f.Target=true;f.TargetMask|=e.AccessMask;}
+   else f.Allowed=false;
+  }
+  return f;
+ }
+}
+'@
+}
 $script:EnrollmentPhase='credential-prompt'
 # Admin explicitly approves a local account with real Windows credentials.
 # Password is never a CLI argument, file, environment variable or log.
@@ -178,20 +212,9 @@ try {
         if($User -match '^S-1-'){return ([Security.Principal.SecurityIdentifier]::new($User)).Value}
         return ([Security.Principal.NTAccount]::new($User)).Translate([Security.Principal.SecurityIdentifier]).Value
     }
-    function Assert-Enrolled($Task) {
+    function Assert-DefinitionInactive($Task) {
         $actualDef=$Task.Definition
-        $sd=[Security.AccessControl.RawSecurityDescriptor]::new($Task.GetSecurityDescriptor(5))
-        if($null -eq $sd.Owner -or $sd.Owner.Value -notin @('S-1-5-18','S-1-5-32-544',$sid) -or
-            $null -eq $sd.DiscretionaryAcl -or
-            ($sd.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0) {throw 'Task DACL owner or inheritance invalid.'}
-        $expected=@('S-1-5-18','S-1-5-32-544',$sid)
-        $actualSids=@()
-        foreach($ace in $sd.DiscretionaryAcl){
-            if($ace -isnot [Security.AccessControl.CommonAce] -or $ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed -or
-                $ace.SecurityIdentifier.Value -notin $expected){throw 'Unexpected task DACL entry.'}
-            $actualSids+=@($ace.SecurityIdentifier.Value)
-        }
-        foreach($expectedSid in $expected){if($expectedSid -notin $actualSids){throw 'Required task DACL identity missing.'}}
+        $script:EnrollmentPhase='verify-definition'
         if($Task.Path -ine "\$taskName" -or $actualDef.RegistrationInfo.Source -cne $d.RegistrationInfo.Source -or
             $actualDef.RegistrationInfo.Description -cne $d.RegistrationInfo.Description -or
             (Resolve-EnrollmentSid $actualDef.Principal.UserId) -cne $sid -or
@@ -207,16 +230,58 @@ try {
             -not $s.StartWhenAvailable -or $s.RunOnlyIfNetworkAvailable){throw 'Task configuration invalid.'}
         if($Task.Enabled -or $Task.State -ne 1 -or $Task.GetInstances(0).Count -ne 0){throw 'New task is not disabled and inactive.'}
     }
-    $script:EnrollmentPhase='verify'
-    try { Assert-Enrolled $task }
-    catch {
-        # Never remove an unverified, enabled, or active registration.
-        # If the actual registration is still exactly our disabled task,
-        # rollback that registration only. Else require explicit admin review.
+    function Assert-TaskFileAcl {
+        # Read-only corroboration. Never edit Task Scheduler's backing file.
+        $taskFile=Join-Path ([Environment]::SystemDirectory) ('Tasks\'+$taskName)
+        $item=Get-Item -LiteralPath $taskFile
+        if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Unexpected task-file kind.'}
+        $fileAcl=Get-Acl -LiteralPath $taskFile
+        $sections=[Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access
+        $raw=$fileAcl.GetSecurityDescriptorSddlForm($sections)
+        $facts=[FrpTaskAcl]::Inspect($raw,$sid)
+        if(-not $facts.Valid){throw 'Task-file effective ACL is not exact and protected.'}
+    }
+    function Assert-Enrolled($Task) {
+        Assert-DefinitionInactive $Task
+        $script:EnrollmentPhase='verify-descriptor'
+        $raw=[string]($Task.GetSecurityDescriptor(5))
+        $facts=[FrpTaskAcl]::Inspect($raw,$sid)
+        if(-not $facts.Valid){throw 'Task DACL owner, inheritance, rights or identity invalid.'}
+        Assert-TaskFileAcl
+    }
+    $script:EnrollmentPhase='verify-initial-registration'
+    try {
+        Assert-DefinitionInactive $task
+        $initialAcl=[FrpTaskAcl]::Inspect([string]($task.GetSecurityDescriptor(5)),$sid)
+        if(-not $initialAcl.ExactAcl){throw 'Unexpected initial registered-task ACL.'}
+        # On native Windows, registration preserved the actual task-file D:P
+        # but Scheduler initially omitted it in the COM descriptor. Confirm
+        # actual protection first, then use the documented task API to persist
+        # the complete descriptor on this exact newly created disabled task.
+        Assert-TaskFileAcl
+        if(-not $initialAcl.Protected){
+            $script:EnrollmentPhase='canonicalize-task-descriptor'
+            $task.SetSecurityDescriptor($sddl,16) # TASK_DONT_ADD_PRINCIPAL_ACE
+            $task=$folder.GetTask($taskName)
+        }
+        Assert-Enrolled $task
+    } catch {
+        $originalPhase=$script:EnrollmentPhase
+        $originalException=$_.Exception
+        while($null -ne $originalException.InnerException){$originalException=$originalException.InnerException}
+        Write-Output ("FRP_ENROLLMENT_ORIGINAL {0} {1} {2}" -f $originalPhase,$originalException.GetType().Name,$originalException.HResult)
+        # Rollback only this exact newly created and still disabled inactive
+        # task; no wildcard, no unknown ACL, no force-stop. A missing P flag
+        # in COM is tolerated solely here when effective file protection and
+        # exact explicit ACL are both independently confirmed.
         try {
             $actual=$folder.GetTask($taskName)
-            Assert-Enrolled $actual
+            Assert-DefinitionInactive $actual
+            $rollbackAcl=[FrpTaskAcl]::Inspect([string]($actual.GetSecurityDescriptor(5)),$sid)
+            if(-not $rollbackAcl.ExactAcl){throw 'Rollback ACL uncertain.'}
+            Assert-TaskFileAcl
             $folder.DeleteTask($taskName,0)
+            if(@($folder.GetTasks(1)|Where-Object {$_.Name -ieq $taskName}).Count -ne 0){throw 'Rollback removal not confirmed.'}
         } catch { throw 'Enrollment verification failed; registration preserved for administrator review, never blindly removed.' }
         throw 'Enrollment verification failed; exact disabled registration rolled back.'
     }
