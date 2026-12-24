@@ -4,9 +4,9 @@
 use rand::{distributions::Alphanumeric, Rng};
 use std::{
     collections::VecDeque,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc, Arc, Mutex,
@@ -34,7 +34,13 @@ mod windows_startup;
 
 struct Backend {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    // Closing the private sender closes the actual inherited child stdin;
+    // only the writer owns the potentially blocking operating-system handle.
+    stdin: Option<mpsc::SyncSender<[u8; 32]>>,
+    reconnect: Option<Arc<Mutex<mpsc::Receiver<(String, String)>>>>,
+    reconnect_pending: Option<String>,
+    origin: Option<url::Origin>,
+    identity: Arc<()>,
     #[cfg(windows)]
     background: Option<windows_background::Endpoint>,
 }
@@ -49,6 +55,7 @@ struct ShutdownState {
     recovering: AtomicBool,
     boot_transition: AtomicBool,
     preferences_opening: AtomicBool,
+    reconnecting: AtomicBool,
 }
 
 impl Backend {
@@ -183,6 +190,87 @@ fn owned_daemon_running<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
     }
     #[cfg(not(windows))]
     false
+}
+
+fn reconnect_reply(line: &str) -> Option<(String, String)> {
+    let mut parts = line.strip_prefix("FRP_PILOT_RECONNECT ")?.split_ascii_whitespace();
+    let nonce = parts.next()?;
+    let token = parts.next()?;
+    if nonce.len() != 32 || parts.next().is_some()
+        || !nonce.bytes().all(|b| b.is_ascii_hexdigit())
+        || (token != "ERROR" && (token.len()!=64 || !token.bytes().all(|b| b.is_ascii_hexdigit()))) {
+        return None;
+    }
+    Some((nonce.to_owned(), token.to_owned()))
+}
+fn reconnect_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>, mut origin_url: Url) {
+    let lifecycle = app.state::<ShutdownState>();
+    let Some(_flight) = OpeningGuard::try_acquire(&lifecycle.reconnecting) else { return; };
+    // Serialize against every production path that replaces the Backend.
+    let Some(_transition) = OpeningGuard::try_acquire(&lifecycle.boot_transition) else { return; };
+    if !owned_daemon_running(app) { return; }
+    let expected = origin_url.origin();
+    let state = app.state::<Mutex<Option<Backend>>>();
+    let result: Result<(Url,Arc<()>), &'static str> = (|| {
+        let mut guard = state.lock().map_err(|_| "本机服务繁忙")?;
+        let backend = guard.as_mut().ok_or("本机服务不可用")?;
+        let identity=backend.identity.clone();
+        #[cfg(windows)]
+        if let Some(endpoint) = backend.background.clone() {
+            drop(guard);
+            return endpoint.attach().map(|url|(url,identity));
+        }
+        if backend.origin.as_ref()!=Some(&expected) { return Err("本机服务地址已变化"); }
+        let rx = backend.reconnect.clone().ok_or("无法恢复桌面会话")?;
+        let rx = rx.lock().map_err(|_| "本机服务繁忙")?;
+        // After an ambiguous timeout, never enqueue another frame until the
+        // exact previous request has been drained. A late token is discarded.
+        if let Some(old)=backend.reconnect_pending.as_ref() {
+            let mut drained=false;
+            while let Ok((reply,_))=rx.try_recv() {
+                if &reply==old { drained=true; break; }
+            }
+            if !drained { return Err("本机服务尚未回应上一次请求"); }
+            backend.reconnect_pending=None;
+        }
+        let nonce = format!("{:032x}", rand::random::<u128>());
+        let frame: [u8;32] = nonce.as_bytes().try_into().map_err(|_| "无法恢复桌面会话")?;
+        // Never perform OS pipe I/O on the state mutex or GUI thread.
+        backend.stdin.as_ref().ok_or("本机服务不可用")?.try_send(frame).map_err(|_| "本机服务恢复会话繁忙")?;
+        backend.reconnect_pending=Some(nonce.clone());
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (reply, token) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_| "本机服务恢复会话超时")?;
+            if reply != nonce { continue; }
+            // Avoid lock-order inversion: never acquire the backend mutex
+            // while retaining the response lock.
+            drop(rx);
+            let mut guard=state.lock().map_err(|_| "本机服务繁忙")?;
+            let current=guard.as_mut().ok_or("本机服务不可用")?;
+            if !Arc::ptr_eq(&current.identity,&identity) || current.origin.as_ref()!=Some(&expected) || current.reconnect_pending.as_deref()!=Some(nonce.as_str()){
+                return Err("本机服务身份已变化");
+            }
+            current.reconnect_pending=None;
+            drop(guard);
+            if token=="ERROR" { return Err("本机服务拒绝恢复会话，请稍后重试"); }
+            origin_url.set_path("/bootstrap");
+            origin_url.set_query(None);
+            origin_url.set_fragment(None);
+            origin_url.query_pairs_mut().append_pair("token", &token);
+            return Ok((origin_url,identity));
+        }
+    })();
+    if let Some(w) = app.get_webview_window("main") {
+        let current=|identity:&Arc<()>| state.lock().ok().and_then(|guard|guard.as_ref().map(|b|Arc::ptr_eq(&b.identity,identity))).unwrap_or(false);
+        match result {
+            Ok((url,identity)) if url.origin() == expected && current(&identity) && owned_daemon_running(app) && current(&identity) => {
+                if w.navigate(url).is_err() { let _ = w.set_title("FRP Pilot - 会话恢复失败，请重试"); }
+                else { let _ = w.set_title("FRP Pilot"); }
+            }
+            _ => { let _ = w.set_title("FRP Pilot - 会话恢复失败，请重试"); }
+        }
+    }
 }
 
 fn ready_url(line: &str) -> Option<Url> {
@@ -1196,12 +1284,26 @@ fn launch(data_dir: &Path, smoke_test: bool) -> Result<(Backend, Url), Box<dyn s
         cmd.arg("--no-auto-download");
     }
     let mut child = cmd.spawn()?;
-    let stdin = child.stdin.take();
+    let mut private_stdin = child.stdin.take().ok_or("missing service stdin")?;
+    let (stdin_tx, stdin_rx) = mpsc::sync_channel::<[u8;32]>(1);
+    thread::spawn(move || {
+        let mut usable=true;
+        while let Ok(frame)=stdin_rx.recv() {
+            // Preserve the child's lifetime on a reconnect write error; only
+            // destruction of the sender requests normal EOF shutdown.
+            if usable && private_stdin.write_all(&frame).is_err() { usable=false; }
+        }
+    });
     let stdout = child.stdout.take().ok_or("missing service stdout")?;
     let stderr = child.stderr.take().ok_or("missing service stderr")?;
-    let backend = Backend {
+    let (reconnect_tx, reconnect_rx) = mpsc::sync_channel(8);
+    let mut backend = Backend {
         child: Some(child),
-        stdin,
+        stdin: Some(stdin_tx),
+        reconnect: Some(Arc::new(Mutex::new(reconnect_rx))),
+        reconnect_pending: None,
+        origin: None,
+        identity: Arc::new(()),
         #[cfg(windows)]
         background: None,
     };
@@ -1233,6 +1335,9 @@ fn launch(data_dir: &Path, smoke_test: bool) -> Result<(Backend, Url), Box<dyn s
                     let _ = tx.send(url);
                 }
             }
+            if let Some(reply) = reconnect_reply(&line) {
+                let _ = reconnect_tx.try_send(reply);
+            }
             // Continue draining stdout; never log the token or arbitrary service records.
         }
     });
@@ -1251,6 +1356,7 @@ fn launch(data_dir: &Path, smoke_test: bool) -> Result<(Backend, Url), Box<dyn s
             return Err(std::io::Error::other(format!("本机服务未就绪：{recent}")).into());
         }
     };
+    backend.origin=Some(url.origin());
     url.set_path("/bootstrap");
     url.query_pairs_mut().append_pair("token", &token);
     Ok((backend, url))
@@ -1261,6 +1367,10 @@ fn background_backend(endpoint: windows_background::Endpoint) -> Backend {
     Backend {
         child: None,
         stdin: None,
+        reconnect: None,
+        reconnect_pending: None,
+        origin: None,
+        identity: Arc::new(()),
         background: Some(endpoint),
     }
 }
@@ -1372,6 +1482,7 @@ fn main() {
             recovering: AtomicBool::new(false),
             boot_transition: AtomicBool::new(false),
             preferences_opening: AtomicBool::new(false),
+            reconnecting: AtomicBool::new(false),
         })
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if args.iter().any(|v| v == "--quit") {
@@ -1630,6 +1741,12 @@ fn main() {
                                 });
                                 return false;
                             }
+                            if next.path() == "/__native/reconnect" && next.query().is_none() && next.fragment().is_none() {
+                                let app = navigation_app.clone();
+                                let url = next.clone();
+                                thread::spawn(move || reconnect_window(&app, url));
+                                return false;
+                            }
                             if next.path() == "/__native/startup" && next.query().is_none() && next.fragment().is_none() {
                                 open_startup_window(&navigation_app);
                                 return false;
@@ -1704,6 +1821,20 @@ fn main() {
                                   const fail = () => location.replace('/__desktop_smoke_fail');
                                   const deadline = Date.now() + 25000;
                                   (async () => {
+                                    // Explicit reconnect must restore only the management
+                                    // window, never restart the manager. This runs in the
+                                    // isolated native smoke fixture, not the production UI.
+                                    const reconnectStage = sessionStorage.getItem('frp-smoke-reconnect');
+                                    if (reconnectStage === 'locked') {
+                                      while (!document.querySelector('a[href="./__native/reconnect"]') && Date.now() < deadline) {
+                                        await new Promise(resolve => setTimeout(resolve, 100));
+                                      }
+                                      const link = document.querySelector('a[href="./__native/reconnect"]');
+                                      if (!link || document.querySelector('#root .shell')) return fail();
+                                      sessionStorage.setItem('frp-smoke-reconnect','recovered');
+                                      link.click();
+                                      return;
+                                    }
                                     while (!document.querySelector('#root .shell') && Date.now() < deadline) {
                                       await new Promise(resolve => setTimeout(resolve, 200));
                                     }
@@ -1724,6 +1855,19 @@ fn main() {
                                       location.replace('/__desktop_recovery_test');
                                       return;
                                     }
+                                    if (reconnectStage !== 'recovered') {
+                                      const loggedOut = await fetch('/api/v1/logout', {
+                                        method:'POST', credentials:'same-origin',
+                                        headers:{'X-CSRF-Token':data.csrf_token}
+                                      });
+                                      if (!loggedOut.ok) return fail();
+                                      const denied = await fetch('/api/v1/session', {credentials:'same-origin'});
+                                      if ((await denied.json()).authenticated !== false) return fail();
+                                      sessionStorage.setItem('frp-smoke-reconnect','locked');
+                                      location.reload();
+                                      return;
+                                    }
+                                    sessionStorage.removeItem('frp-smoke-reconnect');
                                     // Real embedded React editor regression. Use DOM events
                                     // (not privileged OS input injection) and never save the
                                     // synthetic profile. The editor must be interactive even
@@ -1885,6 +2029,17 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(OpeningGuard::try_acquire(&flag).is_some());
+    }
+
+    #[test]
+    fn reconnect_reply_accepts_only_exact_private_protocol_frame() {
+        let nonce = "a".repeat(32);
+        let token = "b".repeat(64);
+        assert_eq!(reconnect_reply(&format!("FRP_PILOT_RECONNECT {nonce} {token}")), Some((nonce.clone(), token.clone())));
+        assert!(reconnect_reply(&format!("FRP_PILOT_RECONNECT {nonce} {token} extra")).is_none());
+        assert!(reconnect_reply(&format!("FRP_PILOT_RECONNECT {nonce} x")).is_none());
+        assert_eq!(reconnect_reply(&format!("FRP_PILOT_RECONNECT {nonce} ERROR")), Some((nonce.clone(), "ERROR".into())));
+        assert!(reconnect_reply(&format!("FRP_PILOT_READY {nonce} {token}")).is_none());
     }
 
     #[test]

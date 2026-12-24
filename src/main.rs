@@ -1524,16 +1524,27 @@ impl ShutdownSignals {
         }
     }
 
-    async fn wait(self, desktop: bool) {
+    async fn wait(self, desktop: bool, auth: Auth) {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         if desktop {
             std::thread::spawn(move || {
-                use std::io::Read;
-                let mut b = [0u8; 256];
-                while let Ok(n) = std::io::stdin().read(&mut b) {
-                    if n == 0 {
-                        break;
+                // Launcher-owned inherited pipe, never exposed as an HTTP endpoint.
+                // A fixed-length ASCII nonce requests a fresh, short-lived one-use
+                // bootstrap; EOF retains its existing shutdown semantics.
+                use std::io::{Read, Write};
+                let mut pipe = std::io::stdin().lock();
+                let mut nonce = [0u8; 32];
+                while pipe.read_exact(&mut nonce).is_ok() {
+                    if !nonce.iter().all(u8::is_ascii_hexdigit) {
+                        continue;
                     }
+                    // Even a refused issuance must resolve the exact private
+                    // request, so the parent can retry explicitly later.
+                    let token = auth.issue_desktop_bootstrap().unwrap_or_else(|_| "ERROR".to_owned());
+                    let mut stdout = std::io::stdout().lock();
+                    // A failed reply path is not a shutdown request.
+                    // Continue until the actual inherited input reaches EOF.
+                    let _ = writeln!(stdout, "FRP_PILOT_RECONNECT {} {token}", std::str::from_utf8(&nonce).expect("checked ASCII")).and_then(|_| stdout.flush());
                 }
                 let _ = tx.send(());
             });
@@ -1746,10 +1757,11 @@ async fn main() -> Result<()> {
     let signals = ShutdownSignals::register()?;
     let signal_shutdown = shutdown.clone();
     let desktop = args.desktop;
+    let signal_auth = auth.clone();
     let _signal_task = tokio::spawn(async move {
         tokio::select! {biased;
             _=wait_shutdown(signal_shutdown.subscribe())=>{},
-            _=signals.wait(desktop)=>{signal_shutdown.send_replace(true);}
+            _=signals.wait(desktop, signal_auth)=>{signal_shutdown.send_replace(true);}
         }
     });
     if let Some(status) = boot_status.as_mut() {

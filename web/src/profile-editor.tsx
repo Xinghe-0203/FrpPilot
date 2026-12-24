@@ -3,6 +3,7 @@ import { Plus, Trash2, Check } from "lucide-react";
 import { ApiError,exportText,type Input, type Version } from "./api";
 import {
   readConfig,
+  cloneConfig,
   writeConfig,
   proxies,
   versionSupports,
@@ -29,38 +30,63 @@ export function ProfileEditor({
   onClose: () => void;
 }) {
   const [v, setV] = useState(initial),
-    [raw, setRaw] = useState(()=>{try{readConfig(initial.config_toml);return false}catch{return true}}),
+    [draft, setDraft] = useState<Obj|null>(()=>{try{return readConfig(initial.config_toml)}catch{return null}}),
+    [raw, setRaw] = useState(false),
+    [dirty,setDirty]=useState(false),
     [err, setErr] = useState(""),
-    [busy, setBusy] = useState(false);
+    [busy, setBusy] = useState(false),
+    [importing,setImporting]=useState(false);
+  const importFlight=React.useRef<{id:number;active:boolean}>({id:0,active:false});
+  React.useEffect(()=>()=>{importFlight.current={id:importFlight.current.id+1,active:false}},[]);
   const pageLimit=6;
-  const [proxyPage,setProxyPage]=useState(()=>{try{return Math.max(0,Math.floor(proxies(readConfig(initial.config_toml)).findIndex(p=>p.name===focusProxy)/pageLimit))}catch{return 0}});
+  const [proxyPage,setProxyPage]=useState(()=>{try{return Math.max(0,Math.floor(proxies(draft??{}).findIndex(p=>p.name===focusProxy)/pageLimit))}catch{return 0}});
   const [visitorPage,setVisitorPage]=useState(0);
-  const {config,parseError}=React.useMemo(()=>{if(raw)return {config:{} as Obj,parseError:""};try{return {config:readConfig(v.config_toml),parseError:""}}catch(e){return {config:{} as Obj,parseError:String(e)}}},[v.config_toml,raw]);
+  const config=draft??{};
+  const rawMode=raw||draft===null;
+  const currentToml=()=>!rawMode&&dirty?writeConfig(config):v.config_toml;
   const proxyList=proxies(config),visitorList:Obj[]=Array.isArray(config.visitors)?config.visitors:[];
   const safeProxyPage=Math.min(proxyPage,Math.max(0,Math.ceil(proxyList.length/pageLimit)-1));
   const safeVisitorPage=Math.min(visitorPage,Math.max(0,Math.ceil(visitorList.length/pageLimit)-1));
   React.useEffect(()=>{if(focusProxy)requestAnimationFrame(()=>document.getElementById("editor-proxy-"+focusProxy)?.scrollIntoView({block:"center"}))},[focusProxy]);
-  const update = (fn: (c: Obj) => void) => {
+  const latest=React.useRef(config);latest.current=config;
+  const publish=React.useCallback((c:Obj)=>{latest.current=c;setDraft(c);setDirty(true)},[]);
+  const update=React.useCallback((fn:(c:Obj)=>void)=>{
     try {
-      let c = readConfig(v.config_toml);
-      fn(c);
-      setV({ ...v, config_toml: writeConfig(c) });
-    } catch (e) {
-      setErr(String(e));
-    }
-  };
-  const updateProxy = (i: number, fn: (p: Proxy) => void) =>
-    update((c) => {const oldName=c.proxies[i].name;fn(c.proxies[i]);const newName=c.proxies[i].name;if(oldName!==newName&&Array.isArray(c.start))c.start=c.start.map((name:string)=>name===oldName?newName:name)});
-  const updateVisitor = (i: number, fn: (p: Obj) => void) =>
-    update((c) => fn(c.visitors[i]));
+      const {proxies:priorProxies,visitors:priorVisitors,...rest}=latest.current;
+      const c=cloneConfig(rest);
+      // Root handlers can add/remove entries but never mutate existing items.
+      // Entry handlers below copy just the targeted item and its nested data.
+      if(priorProxies!==undefined)c.proxies=Array.isArray(priorProxies)?[...priorProxies]:cloneConfig(priorProxies);
+      if(priorVisitors!==undefined)c.visitors=Array.isArray(priorVisitors)?[...priorVisitors]:cloneConfig(priorVisitors);
+      fn(c);publish(c);
+    } catch(e){setErr(String(e))}
+  },[publish]);
+  const updateProxy=React.useCallback((i:number,fn:(p:Proxy)=>void)=>{
+    try {
+      const config=latest.current;
+      const next=[...proxies(config)],edited=cloneConfig(next[i]);
+      const oldName=edited.name;fn(edited);next[i]=edited;
+      const c:Obj={...config,proxies:next};
+      if(oldName!==edited.name&&Array.isArray(c.start))c.start=c.start.map((name:string)=>name===oldName?edited.name:name);
+      publish(c);
+    }catch(e){setErr(String(e))}
+  },[publish]);
+  const updateVisitor=React.useCallback((i:number,fn:(p:Obj)=>void)=>{
+    try {
+      const config=latest.current;
+      const next=[...config.visitors],edited=cloneConfig(next[i]);
+      fn(edited);next[i]=edited;publish({...config,visitors:next});
+    }catch(e){setErr(String(e))}
+  },[publish]);
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if(busy)return;
+    if(busy||importFlight.current.active)return;
     setErr("");
     try {
-      const verified=readConfig(v.config_toml);
+      const source=currentToml();
+      const verified=readConfig(source);
       // Paginated structured forms retain all values, including offscreen required inputs.
-      if(!raw){
+      if(!rawMode){
         const entries=proxies(verified);
         for(let i=0;i<entries.length;i++){const p=entries[i];
           if(!p.name||!Number.isInteger(p.localPort)||Number(p.localPort)<1||Number(p.localPort)>65535||(["tcp","udp"].includes(p.type)&&(!Number.isInteger(p.remotePort)||Number(p.remotePort)<0||Number(p.remotePort)>65535))){
@@ -75,7 +101,7 @@ export function ProfileEditor({
         }
       }
       setBusy(true);
-      await onSave(v);
+      await onSave({...v,config_toml:source});
       onClose();
     } catch (e) {
       setErr(e instanceof ApiError&&e.status===409?"配置已在其他窗口修改。保留当前草稿，请先导出，再关闭编辑器并重新载入最新配置。":String(e));
@@ -86,6 +112,7 @@ export function ProfileEditor({
   return (
     <Modal title="连接配置" onClose={onClose} dismissible={!busy}>
       <form onSubmit={submit}>
+        <fieldset disabled={busy||importing} style={{border:0,padding:0,margin:0,minWidth:0}}>
         <div className="form-grid">
           <Field label="配置名称">
             <input
@@ -133,8 +160,8 @@ export function ProfileEditor({
             />
             <strong>服务启动时自动运行</strong>
           </label>
-          <Button onClick={() => {if(raw){try{readConfig(v.config_toml);setErr("")}catch(e){setErr(String(e));return}}setRaw(!raw)}} kind="ghost">
-            {raw ? "结构化编辑" : "原始 TOML"}
+          <Button onClick={() => {try{if(rawMode){setDraft(readConfig(v.config_toml));setDirty(false);setRaw(false)}else{const text=currentToml();setV(x=>({...x,config_toml:text}));setDirty(false);setRaw(true)}setErr("")}catch(e){setErr(String(e))}}} kind="ghost">
+            {rawMode ? "结构化编辑" : "原始 TOML"}
           </Button>
           <label className="btn" style={{ cursor: "pointer" }}>
             导入 TOML
@@ -143,18 +170,24 @@ export function ProfileEditor({
               accept=".toml,text/plain"
               style={{ position: "absolute", width: 1, height: 1, opacity: 0 }}
               onChange={async (e) => {
-                const f = e.target.files?.[0];
-                if (f) {
-                  if (f.size > 262144) {
-                    setErr("文件超出 256 KiB 限制");
-                    return;
-                  }
-                  if (!window.confirm("导入将替换当前编辑器的配置内容，继续？"))
-                    return;
-                  setV((x) => ({ ...x, config_toml: "" }));
-                  const text = await f.text();
-                  setV((x) => ({ ...x, config_toml: text }));
-                  setRaw(true);
+                const f=e.currentTarget.files?.[0];
+                e.currentTarget.value=""; // allow retrying the very same file
+                if(!f||busy||importFlight.current.active)return;
+                if(f.size>262144){setErr("文件超出 256 KiB 限制");return;}
+                if(!window.confirm("导入将替换当前编辑器的配置内容，继续？"))return;
+                const id=importFlight.current.id+1;
+                importFlight.current={id,active:true};setImporting(true);setErr("");
+                let timer:ReturnType<typeof setTimeout>|undefined;
+                try {
+                  const text=await Promise.race([f.text(),new Promise<string>((_,reject)=>{
+                    timer=setTimeout(()=>reject(Error("读取配置文件超时，请重试。")),10_000);
+                  })]);
+                  if(importFlight.current.id!==id)return;
+                  setV(x=>({...x,config_toml:text}));setDirty(false);setRaw(true);
+                }catch(e){if(importFlight.current.id===id)setErr(String(e))}
+                finally{
+                  if(timer!==undefined)clearTimeout(timer);
+                  if(importFlight.current.id===id){importFlight.current.active=false;setImporting(false);}
                 }
               }}
             />
@@ -169,7 +202,7 @@ export function ProfileEditor({
               )
                 return;
               setBusy(true);setErr("");
-              try { await exportText("frpc.toml",v.config_toml,desktop); }
+              try { await exportText("frpc.toml",currentToml(),desktop); }
               catch (e) {setErr("导出失败："+String(e));}
               finally{setBusy(false);}
             }}
@@ -177,7 +210,7 @@ export function ProfileEditor({
             导出 TOML
           </Button>
         </div>
-        {raw || parseError ? (
+        {rawMode ? (
           <Field
             label="原始 frpc.toml"
             help="支持手动填写完整官方配置。结构化编辑保留未知字段，但可能重新格式化注释。"
@@ -349,6 +382,67 @@ export function ProfileEditor({
                 </Button>
               </div>
               {proxyList.slice(safeProxyPage*pageLimit,(safeProxyPage+1)*pageLimit).map((p, localIndex) => {const i=safeProxyPage*pageLimit+localIndex;return (
+                <ProxyCard key={i} p={p} i={i} update={update} updateProxy={updateProxy} />
+              )})}
+              <Pagination label="编辑代理分页" page={safeProxyPage} total={proxyList.length} limit={pageLimit} onPage={setProxyPage}/>
+            </div>
+            <div className="form-section">
+              <div className="card-top">
+                <h3>访问者（私有隧道）</h3>
+                <Button
+                  onClick={() => {
+                    update((c) => {
+                      c.visitors ??= [];
+                      let n=c.visitors.length+1;while(c.visitors.some((v:Obj)=>v.name==="visitor-"+n))n++;
+                      c.visitors.push({
+                        name: "visitor-" + n,
+                        type: "stcp",
+                        serverName: "",
+                        secretKey: "",
+                        bindAddr: "127.0.0.1",
+                        bindPort: 9000,
+                      });
+                    });setVisitorPage(Math.floor(visitorList.length/pageLimit));
+                  }}
+                >
+                  <Plus size={16} />
+                  添加访问者
+                </Button>
+              </div>
+              {visitorList.slice(safeVisitorPage*pageLimit,(safeVisitorPage+1)*pageLimit).map(
+                (v: Obj, localIndex: number) => {const i=safeVisitorPage*pageLimit+localIndex;return (
+                  <VisitorCard key={i} v={v} i={i} update={update} updateVisitor={updateVisitor} />
+                )},
+              )}
+              <Pagination label="编辑访问者分页" page={safeVisitorPage} total={visitorList.length} limit={pageLimit} onPage={setVisitorPage}/>
+            </div>
+          </>
+        )}
+        </fieldset>
+        {importing&&<p className="small muted" role="status">正在读取配置文件…</p>}
+        {err && (
+          <div className="banner error" role="alert">
+            {err}
+          </div>
+        )}
+        <div className="modal-footer">
+          <Button disabled={busy} onClick={onClose}>取消</Button>
+          <Button kind="primary" type="submit" disabled={busy||importing}>
+            <Check size={16} />
+            {busy ? "保存中…" : "保存配置"}
+          </Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+// Stable row props and structural sharing keep unrelated advanced fields out
+// of the typing render path, including polling-driven parent rerenders.
+const ProxyCard=React.memo(function ProxyCard({p,i,update,updateProxy}:{
+  p:Proxy;i:number;update:(fn:(c:Obj)=>void)=>void;updateProxy:(i:number,fn:(p:Proxy)=>void)=>void
+}) {
+  return (
                 <div
                   key={i}
                   id={"editor-proxy-"+p.name}
@@ -499,34 +593,12 @@ export function ProfileEditor({
                   </div>
                   <AdvancedProxy value={p} edit={(fn)=>updateProxy(i, fn)} kind={p.type} />
                 </div>
-              )})}
-              <Pagination label="编辑代理分页" page={safeProxyPage} total={proxyList.length} limit={pageLimit} onPage={setProxyPage}/>
-            </div>
-            <div className="form-section">
-              <div className="card-top">
-                <h3>访问者（私有隧道）</h3>
-                <Button
-                  onClick={() => {
-                    update((c) => {
-                      c.visitors ??= [];
-                      let n=c.visitors.length+1;while(c.visitors.some((v:Obj)=>v.name==="visitor-"+n))n++;
-                      c.visitors.push({
-                        name: "visitor-" + n,
-                        type: "stcp",
-                        serverName: "",
-                        secretKey: "",
-                        bindAddr: "127.0.0.1",
-                        bindPort: 9000,
-                      });
-                    });setVisitorPage(Math.floor(visitorList.length/pageLimit));
-                  }}
-                >
-                  <Plus size={16} />
-                  添加访问者
-                </Button>
-              </div>
-              {visitorList.slice(safeVisitorPage*pageLimit,(safeVisitorPage+1)*pageLimit).map(
-                (v: Obj, localIndex: number) => {const i=safeVisitorPage*pageLimit+localIndex;return (
+  );
+});
+const VisitorCard=React.memo(function VisitorCard({v,i,update,updateVisitor}:{
+  v:Obj;i:number;update:(fn:(c:Obj)=>void)=>void;updateVisitor:(i:number,fn:(p:Obj)=>void)=>void
+}) {
+  return (
                   <div
                     key={i}
                     className="card"
@@ -620,25 +692,5 @@ export function ProfileEditor({
                     </div>
                     <AdvancedVisitor value={v} edit={(fn)=>updateVisitor(i, fn)} kind={v.type} />
                   </div>
-                )},
-              )}
-              <Pagination label="编辑访问者分页" page={safeVisitorPage} total={visitorList.length} limit={pageLimit} onPage={setVisitorPage}/>
-            </div>
-          </>
-        )}
-        {(err || parseError) && (
-          <div className="banner error" role="alert">
-            {err || parseError}
-          </div>
-        )}
-        <div className="modal-footer">
-          <Button disabled={busy} onClick={onClose}>取消</Button>
-          <Button kind="primary" type="submit" disabled={busy || !!parseError}>
-            <Check size={16} />
-            {busy ? "保存中…" : "保存配置"}
-          </Button>
-        </div>
-      </form>
-    </Modal>
   );
-}
+});

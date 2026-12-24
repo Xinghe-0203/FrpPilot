@@ -53,7 +53,7 @@ export function ConfigPage({profile,runtime,onSaved,desktop=false}:{
     {outcome&&<div role="status" className={"banner "+(outcome.includes("失败")?"error":"success")}>{outcome}</div>}
     {err&&<div role="alert" className="banner error">{err}</div>}
     {raw===null?<div className="toml-preview" tabIndex={0} role="region" aria-label="脱敏配置预览">
-      {preview?preview.split("\n").map((line,i)=>{const m=line.match(/^(\s*)([^=]+)(=)(.*)$/);return <div key={i} className="toml-line"><span aria-hidden="true" className="toml-number">{i+1}</span><code>{line.trimStart().startsWith("#")?<span className="toml-comment">{line}</span>:line.trimStart().startsWith("[")?<span className="toml-table">{line}</span>:m?<>{m[1]}<span className="toml-key">{m[2]}</span>{m[3]}<span className="toml-value">{m[4]}</span></>:line}</code></div>}):<p className="muted">正在读取脱敏配置…</p>}
+      <RedactedPreview preview={preview}/>
     </div>:<>
       <p className="banner" role="status">已显示完整配置，可能包含 Token、密码等敏感信息。关闭后恢复脱敏预览。</p>
       <Field label="完整 frpc.toml"><textarea className="toml-editor" rows={20} spellCheck={false} readOnly={locked} value={raw} onChange={e=>setRaw(e.target.value)}/></Field>
@@ -68,3 +68,13 @@ export function ConfigPage({profile,runtime,onSaved,desktop=false}:{
     <p className="small muted" style={{marginTop:12}}>脱敏副本用于审阅，不用于完整恢复。完整配置不应公开分享；导入前检查来源。</p>
   </Card>
 }
+
+// The redacted server response is unchanged during runtime polling. For very
+// large configurations preserve all selectable text without thousands of
+// syntax-highlight DOM nodes (the raw editor is already a single textarea).
+const RedactedPreview=React.memo(function RedactedPreview({preview}:{preview:string}){
+  if(!preview)return <p className="muted">正在读取脱敏配置…</p>;
+  const lines=preview.split("\n");
+  if(lines.length>1000)return <pre style={{margin:0,padding:"0 16px",font:"inherit",whiteSpace:"pre",minWidth:"max-content"}}>{preview}</pre>;
+  return <>{lines.map((line,i)=>{const m=line.match(/^(\s*)([^=]+)(=)(.*)$/);return <div key={i} className="toml-line"><span aria-hidden="true" className="toml-number">{i+1}</span><code>{line.trimStart().startsWith("#")?<span className="toml-comment">{line}</span>:line.trimStart().startsWith("[")?<span className="toml-table">{line}</span>:m?<>{m[1]}<span className="toml-key">{m[2]}</span>{m[3]}<span className="toml-value">{m[4]}</span></>:line}</code></div>})}</>;
+});
