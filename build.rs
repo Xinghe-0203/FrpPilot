@@ -7,6 +7,10 @@ use std::{env, fs::File, io::Read, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=FRP_PILOT_BUNDLED_ARCHIVE");
+    // A rebuilt frontend can add/remove hashed asset names even if Rust sources
+    // are unchanged. Re-run on the dist tree so incremental release bundles
+    // cannot retain a stale embedded index or asset list.
+    println!("cargo:rerun-if-changed=web/dist");
     if env::var_os("CARGO_FEATURE_BUNDLED_FRP").is_none() {
         return;
     }

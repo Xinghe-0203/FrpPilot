@@ -6,37 +6,70 @@ const fs = require('node:fs');
 const os = require('node:os');
 const { randomUUID } = require('node:crypto');
 const { OwnedService } = require('./service.cjs');
-const { classifyNavigation, allowExternal } = require('./policy.cjs');
+const { classifyNavigation, allowExternal, allowClipboardWrite } = require('./policy.cjs');
 const { saveExport } = require('./save.cjs');
+const {launchAllowed,prepareRoot,activationState}=require('./lifecycle.cjs');
+if(!launchAllowed(app.isPackaged,process.argv.slice(1),name=>app.commandLine.hasSwitch(name))){
+  console.error('Unsupported Electron launch arguments; service not started');
+  app.exit(2); return;
+}
 const smoke = process.argv.includes('--smoke-test');
-const smokeDir = smoke ? fs.mkdtempSync(path.join(os.tmpdir(),'frppilot-electron-smoke-')) : null;
-const root = smokeDir ?? path.join(app.getPath('appData'),'FrpPilot-Electron');
-app.setName('FRP Pilot Electron'); app.setPath('userData',root); app.enableSandbox();
+const activation=activationState(process.argv.includes('--tray'));
+let smokeDir,root;
+try{
+  smokeDir = smoke ? fs.mkdtempSync(path.join(os.tmpdir(),'frppilot-electron-smoke-')) : null;
+  root=smokeDir??prepareRoot(process.platform,app.getPath('appData'),process.env.LOCALAPPDATA);
+  app.setName('FRP Pilot Electron'); app.setPath('userData',root); app.enableSandbox();
+}catch{
+  if(!smoke)dialog.showErrorBox('FRP Pilot Electron','本地应用数据目录无效或已重定向。未读取配置或启动服务。');
+  console.error('Application data directory unavailable');
+  app.exit(2);return;
+}
 const data = path.join(root,'data');
 const icon = path.join(__dirname,'icon.png');
 const binary = path.join(app.isPackaged ? process.resourcesPath : path.join(__dirname,'dev-bin'), 'frp-pilot'+(process.platform==='win32'?'.exe':''));
-let win, tray, service, closing=false, exitReady=false, exitCode=0, prefsBusy=false, failureShown=false;
+let win, tray, service, closing=false, exitReady=false, exitCode=0, prefsBusy=false, failureShown=false, loginTransition=null, exitPrompt=false;
 const {loginStatus,setVerified}=require('./login.cjs');
 const message = (w,options) => w && !w.isDestroyed() ? dialog.showMessageBox(w,options) : dialog.showMessageBox(options);
-function show(){if(win && !win.isDestroyed()){ if(win.isMinimized())win.restore(); win.show(); win.focus(); }}
+function show(){
+  if(closing || smoke)return;
+  const ready=activation.request();
+  if(ready && win && !win.isDestroyed()){if(win.isMinimized())win.restore();win.show();win.focus();}
+}
 async function preferences() {
   if(smoke || prefsBusy || closing || !win) return;
   prefsBusy=true;
   try {
     const installedWindows=process.platform==='win32' && app.isPackaged;
     const status=installedWindows?await loginStatus():'off';
+    if(closing || !win || win.isDestroyed())return;
     const enabled=status==='on';
     const supported=installedWindows && (status==='on'||status==='off');
     const r=await message(win,{type:'info',title:'启动设置',message:'Electron 实验版启动设置',detail:(supported?'登录后启动：'+(enabled?'已开启':'已关闭'):(status==='disabled'?'登录后启动已在 Windows 启动应用中禁用，请在系统设置中更改':status==='conflict'?'登录启动项与当前安装不符，保持不变':'当前环境不提供登录启动设置'))+'。关闭窗口会保留托盘与隧道；从托盘退出才停止本实验版的连接。实验版使用独立数据，不接管正式版的登录前计划任务。',buttons:supported?['关闭',enabled?'关闭登录后启动':'开启登录后启动']:['关闭'],defaultId:0,cancelId:0});
-    if(!closing && supported && r.response===1)await setVerified(app,status);
+    if(!closing && supported && r.response===1){
+      loginTransition=setVerified(app,status,loginStatus,()=>!closing);
+      try{await loginTransition;}finally{loginTransition=null;}
+    }
   } finally {prefsBusy=false;}
 }
-function brief(text){ if(!closing && win && !win.isDestroyed()) void message(win,{type:'info',message:text,buttons:['好']}); }
+function brief(text){ if(!closing && win && !win.isDestroyed()) void message(win,{type:'info',message:text,buttons:['好']}).catch(()=>{}); }
+async function confirmExit(){
+  if(exitPrompt||closing||smoke)return;
+  exitPrompt=true;
+  try{
+    const r=await message(win,{type:'warning',message:'退出实验版并停止全部连接？',detail:'未保存的配置编辑会丢失。若有操作尚未确认，请先核对并保存。',buttons:['取消','退出并停止'],defaultId:0,cancelId:0});
+    if(r.response===1)await shutdown();
+  }catch{/* leave running if confirmation cannot be shown */}finally{exitPrompt=false;}
+}
 async function shutdown(code=0) {
   if(closing) return;
   closing=true; exitCode=code;
   if(win && !win.isDestroyed()) win.destroy();
-  tray?.destroy();
+  try{tray?.destroy();}catch{}
+  tray=null;
+  // A confirmed mutation already in progress must finish its verification /
+  // conditional rollback. An unstarted change is cancelled on closing.
+  if(loginTransition)await loginTransition.catch(()=>{});
   // Never force-kill frpc or terminate an independently owned service.
   if(service) {
     const stopped=service.stop();
@@ -46,14 +79,19 @@ async function shutdown(code=0) {
       if(done){
         if(exitCode===0 && !service.cleanlyClosed){
           exitCode=5;
-          if(!smoke)await message(null,{type:'warning',message:'本机服务未正常退出',detail:'无法确认所有隧道已停止。请在任务管理器中核对实验版进程。',buttons:['关闭']});
+          if(!smoke)await message(null,{type:'warning',message:'本机服务未正常退出',detail:'无法确认所有隧道已停止。请在任务管理器中核对实验版进程。',buttons:['关闭']}).catch(()=>{});
         }
         break;
       }
       if(smoke){console.error('Rust service graceful shutdown timed out');exitCode=4;break;}
-      const r=await message(null,{type:'warning',message:'仍在等待本机服务安全停止',detail:'已请求关闭本实验版的后台连接。可以继续等待，或先退出界面；不会强杀其他服务。',buttons:['继续等待','仅退出界面'],defaultId:0,cancelId:0});
-      if(r.response===1)break;
+      const r=await message(null,{type:'warning',message:'仍在等待本机服务安全停止',detail:'已请求关闭本实验版的后台连接。可以继续等待，或先退出界面；不会强杀其他服务。',buttons:['继续等待','仅退出界面'],defaultId:0,cancelId:0}).catch(()=>({response:1}));
+      if(r.response===1){if(exitCode===0)exitCode=4;break;}
     }
+  }
+  // Only the newly allocated disposable smoke profile is eligible for cleanup.
+  // Chromium may still hold some Windows files; never delete active user data.
+  if(smokeDir && (!service || service.cleanlyClosed)){
+    await fs.promises.rm(smokeDir,{recursive:true,force:true,maxRetries:2,retryDelay:50}).catch(()=>{});
   }
   exitReady=true; app.exit(exitCode);
 }
@@ -61,7 +99,7 @@ function renderFailure(text) {
   if(closing || failureShown)return;
   failureShown=true;
   if(smoke) { console.error(text); void shutdown(3); return; }
-  void message(null,{type:'error',message:text,detail:'现有正式版的数据与启动任务没有改动。',buttons:['退出']}).finally(()=>shutdown(1));
+  void message(null,{type:'error',message:text,detail:'现有正式版的数据与启动任务没有改动。',buttons:['退出']}).then(()=>shutdown(1),()=>shutdown(1));
 }
 async function main() {
   if(process.platform==='win32') app.setAppUserModelId('io.frppilot.electron.experiment');
@@ -80,9 +118,12 @@ async function main() {
   const live=()=>!closing && owned.live() && win===w && !w.isDestroyed();
   const isRoot=()=> live() && wc.getURL()===expected+'/';
   const assertOwned=()=>{ if(!isRoot())throw Error('桌面会话已经改变');return true; };
-  let bootstrapURL=boot, reconnecting=false, saving=false, allowShow=!process.argv.includes('--tray');
+  let bootstrapURL=boot, reconnecting=false, saving=false;
   wc.setUserAgent(wc.getUserAgent()+' FrpPilotElectron/1');
-  ses.setPermissionRequestHandler((_w,_p,reply)=>reply(false)); ses.setPermissionCheckHandler(()=>false);
+  const clipboardWrite=(sender,permission,details,requestedOrigin=expected)=>
+    isRoot() && sender===wc && allowClipboardWrite(permission,expected,details,requestedOrigin);
+  ses.setPermissionRequestHandler((sender,permission,reply,details)=>reply(clipboardWrite(sender,permission,details)));
+  ses.setPermissionCheckHandler((sender,permission,requestedOrigin,details)=>typeof requestedOrigin==='string' && clipboardWrite(sender,permission,details,requestedOrigin));
   ses.setDevicePermissionHandler(()=>false);
   ses.on('will-download',e=>e.preventDefault());
   wc.on('will-attach-webview',e=>e.preventDefault());
@@ -124,7 +165,11 @@ async function main() {
       }
       if(action.kind==='reconnect' && !reconnecting){
         reconnecting=true;
-        try{const url=await owned.reconnect();assertOwned();bootstrapURL=url;await wc.loadURL(url);}
+        try{
+          let url;
+          try{url=await owned.reconnect();}catch(error){brief(error.message);return;}
+          assertOwned();bootstrapURL=url;await wc.loadURL(url);
+        }
         finally{reconnecting=false; bootstrapURL=null;}return;
       }
       if(action.kind==='exports' && !saving){
@@ -136,9 +181,11 @@ async function main() {
   });
   owned.onExit=()=>{
     if(closing)return;
+    // Set the failure state before closing the last window, otherwise
+    // window-all-closed can request an ordinary success exit during startup.
+    renderFailure('本机服务意外停止，界面已断开。请重新启动实验版。');
     if(!w.isDestroyed())w.destroy();
     void ses.clearStorageData().catch(()=>{});
-    renderFailure('本机服务意外停止，界面已断开。请重新启动实验版。');
   };
   wc.on('render-process-gone',()=>{if(live())renderFailure('界面进程意外停止，请重新启动实验版。');});
   w.on('closed',()=>{if(win===w)win=null;});
@@ -147,14 +194,14 @@ async function main() {
   if(!smoke) {
     try{
       tray=new Tray(icon);tray.setToolTip('FRP Pilot · Electron');
-      tray.setContextMenu(Menu.buildFromTemplate([{label:'打开管理界面',click:show},{label:'启动设置',click:()=>{show();void preferences().catch(()=>brief('启动设置未能更改。'));}},{type:'separator'},{label:'退出并停止实验版连接',click:()=>void shutdown()}]));
+      tray.setContextMenu(Menu.buildFromTemplate([{label:'打开管理界面',click:show},{label:'启动设置',click:()=>{show();void preferences().catch(()=>brief('启动设置未能更改。'));}},{type:'separator'},{label:'退出并停止实验版连接',click:()=>void confirmExit()}]));
       tray.on('click',show);tray.on('double-click',show);
-    }catch{tray=null;allowShow=true;}
+    }catch{try{tray?.destroy();}catch{}tray=null;}
   }
   try {
     await wc.loadURL(boot);boot=null;
     if(!live())return;
-    if(allowShow && !smoke)w.show();
+    if(activation.finish(!!tray) && !smoke)w.show();
     if(smoke) {
       // Verify the actual authenticated React dashboard, lock, and the native
       // link-driven reattachment handshake; assertions run only in temp profile.
@@ -169,16 +216,24 @@ async function main() {
       };
       const authenticated="(async()=>{const s=await fetch('/api/v1/session').then(r=>r.json());return s.authenticated===true && !!document.querySelector('.sidebar')})()";
       if(!await waitFor(authenticated))throw Error('authenticated dashboard not ready');
+      // Verify the matching Rust sidecar serves preferences and actual React
+      // controls commit to the disposable profile, not just localStorage.
+      if(!await waitFor("document.querySelector('button[aria-label=切换明暗主题]')?.disabled===false"))throw Error('preferences not ready');
+      const desired=await wc.executeJavaScript("(()=>{const b=document.querySelector('button[aria-label=切换明暗主题]');if(!b||b.disabled)return null;const d=document.documentElement.dataset.theme==='dark'?'light':'dark';b.click();return d})()");
+      if(!['light','dark'].includes(desired))throw Error('preference toggle unavailable');
+      const applied="(async()=>{const p=await fetch('/api/v1/desktop-preferences').then(r=>r.json());return p.theme==="+JSON.stringify(desired)+"&&document.documentElement.dataset.theme==="+JSON.stringify(desired)+"})()";
+      if(!await waitFor(applied))throw Error('preference did not persist');
       if(!await wc.executeJavaScript("(()=>{const b=document.querySelector('button[aria-label=锁定界面]');if(!b)return false;b.click();return true})()"))throw Error('lock action missing');
       if(!await waitFor("(async()=>{const s=await fetch('/api/v1/session').then(r=>r.json());return !s.authenticated && !!document.querySelector('a[href$=reconnect]')})()"))throw Error('dashboard did not lock');
       if(!await wc.executeJavaScript("(()=>{const a=document.querySelector('a[href$=reconnect]');if(!a)return false;a.click();return true})()"))throw Error('reattach link missing');
       if(!await waitFor(authenticated))throw Error('dashboard failed to reattach');
-      console.log('Electron authenticated desktop smoke passed (lock and native reconnect verified)'); await shutdown(0);
+      if(!await waitFor(applied))throw Error('preference did not restore');
+      console.log('Electron authenticated desktop smoke passed (lock and native reconnect verified; preferences restored)'); await shutdown(0);
     }
   }catch{renderFailure('管理界面未通过本机会话验证。');}
 }
 app.on('before-quit',e=>{if(!exitReady){e.preventDefault();void shutdown();}});
-app.on('window-all-closed',()=>{if(!tray && !closing && !smoke)app.quit();});
+app.on('window-all-closed',()=>{if(!tray && !closing && !failureShown && !smoke)app.quit();});
 if(!smoke && !app.requestSingleInstanceLock()){app.exit(0);}
 else{
   app.on('second-instance',show);app.on('activate',show);

@@ -105,6 +105,7 @@ import {
 } from "./telemetry-panels";
 import {usePageVisible,sameSnapshot} from "./hooks";
 import "./styles.css";
+import {electronMarker,useDesktopPreferences} from "./desktop-preferences";
 
 const nav = [
   ["overview", "总览", LayoutDashboard],
@@ -123,7 +124,6 @@ function App() {
   const [runtimeStore]=useState(()=>new RuntimeStore());
   const logPrefs=useRef<LogPreferences>({search:"",level:"all",follow:false,paused:false});
   const leaveConfig=useRef<null|(()=>boolean)>(null);
-  const [effects,setEffects]=useState(()=>localStorage.getItem("visualEffects")??"auto");
   const refreshSequence=useRef(0),authEpoch=useRef(0),actionLock=useRef(false);
   const metricDraftVersion=useRef(0);
   const refreshFlight=useRef<{controller:AbortController;run:Promise<void>}|null>(null);
@@ -153,9 +153,6 @@ function App() {
     [authError, setAuthError] = useState(""),
     [password, setPassword] = useState(""),
     [page, setPage] = useState<Page>("overview"),
-    [theme, setTheme] = useState(
-      () => localStorage.getItem("theme") ?? "system",
-    ),
     [menu, setMenu] = useState(false),
     [notice, setNotice] = useState<Notice | null>(null),
     [profiles, setProfiles] = useState<Profile[]>([]),
@@ -196,15 +193,16 @@ function App() {
     [metricErr, setMetricErr] = useState(""),
     [metricCheck, setMetricCheck] = useState<Metrics | null>(null),
     [metricTesting, setMetricTesting] = useState(false),
-    [sampling, setSampling] = useState(() => {
-      const n = Number(localStorage.getItem("metricsInterval"));
-      return [5000, 10000, 30000, 60000].includes(n) ? n : 10000;
-    }),
     [passwordChange, setPasswordChange] = useState({
       old_password: "",
       new_password: "",
       confirmation: "",
     });
+  const uiPreferences=useDesktopPreferences(serviceMode,!!session?.authenticated,()=>resetSession());
+  const {theme,effects,metrics_interval_ms:sampling}=uiPreferences.preferences;
+  const setTheme=(v:string)=>uiPreferences.change("theme",v);
+  const setEffects=(v:string)=>uiPreferences.change("effects",v);
+  const setSampling=(v:number)=>uiPreferences.change("metrics_interval_ms",v);
   const [media] = useState(()=>window.matchMedia("(prefers-color-scheme: dark)"));
   const mounted = useRef(true);
   const catalogInFlight = useRef<{
@@ -788,10 +786,14 @@ function App() {
     setMenu(false);
     setNotice(null);
   }
-  const desktopMode=serviceMode==="desktop"||health?.mode==="desktop";
+  // The initial authenticated dashboard can render before the slower core
+  // catalog finishes. Native exports must not accidentally use the Web
+  // download route while the health snapshot is still waiting. The Electron
+  // marker is only a temporary presentation hint, never an authorization.
+  const desktopMode=serviceMode==="desktop"||health?.mode==="desktop"||(serviceMode===null&&electronMarker);
   // Presentation only. The desktop main process owns all policy decisions;
   // spoofing this token in a normal browser grants no native capabilities.
-  const electronExperiment=desktopMode && /(?:^| )FrpPilotElectron\/1(?: |$)/.test(navigator.userAgent);
+  const electronExperiment=desktopMode && electronMarker;
   if (!session?.authenticated)
     return (
       <div
@@ -968,6 +970,7 @@ function App() {
               <button
                 className="icon-btn"
                 aria-label="切换明暗主题"
+                disabled={uiPreferences.disabled}
                 onClick={() =>
                   setTheme(
                     document.documentElement.dataset.theme === "dark"
@@ -987,7 +990,12 @@ function App() {
                 aria-label={desktopMode?"锁定界面":"退出登录"}
                 title={desktopMode?"锁定界面（保留后台连接）":"退出登录"}
                 disabled={!!working}
-                onClick={() =>
+                onClick={() => {
+                  // Explicit lock/logout may discard only after warning. A
+                  // session that expires must still immediately clear secrets.
+                  if(page==="config"&&draftAnchor&&!window.confirm(
+                    "锁定或退出将清除当前未保存的配置草稿。已提交的保存可能继续完成，重新连接后请核对。继续？"
+                  ))return;
                   void action(
                     "logout",
                     async () => {
@@ -995,8 +1003,8 @@ function App() {
                       resetSession();
                     },
                     desktopMode?"界面已锁定":"已退出登录",
-                  )
-                }
+                  );
+                }}
               >
                 {desktopMode?<LockKeyhole size={16}/>:<LogOut size={16}/>}
               </button>
@@ -1680,7 +1688,7 @@ function App() {
           <Card title="选择客户端" action={<div className="actions">{workspaceProfile&&!orphaned&&<>
             <Button disabled={!!working||!workspaceProfile.enabled||["running","starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"start")}><Play size={15}/>启动客户端</Button>
             <Button disabled={!!working||!["running","starting","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"stop")}><Square size={15}/>停止客户端</Button></>}<Button onClick={create}><Plus size={15}/>新建配置</Button></div>}><Field label="当前配置"><select value={workspaceProfile?.id??""} onChange={e=>chooseProfile(e.target.value)}>{orphaned&&<option value={orphaned.id} disabled>{orphaned.name}（已删除）</option>}{profileOptions}</select></Field></Card>
-          {workspaceProfile&&page==="config"&&<ConfigPage missing={!!orphaned} onDraftChange={noteDraft} leaveGuard={leaveConfig} desktop={health?.mode==="desktop"} key={workspaceProfile.id} profile={workspaceProfile} runtime={rt(workspaceProfile)} onSaved={async()=>{void refresh();setProfileRevision(x=>x+1)}}/>}
+          {workspaceProfile&&page==="config"&&<ConfigPage missing={!!orphaned} onDraftChange={noteDraft} leaveGuard={leaveConfig} desktop={desktopMode} key={workspaceProfile.id} profile={workspaceProfile} runtime={rt(workspaceProfile)} onSaved={async()=>{void refresh();setProfileRevision(x=>x+1)}}/>}
           {workspaceProfile&&page==="proxies"&&<Card title="代理工作区" subtitle="运行中修改代理需确认重启；转换状态期间禁止修改。">
             <div className="proxy-quick-add">{["tcp","udp","http","https","stcp","xtcp","sudp","tcpmux"].map(t=><Button key={t} disabled={!!working||["starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void edit(workspaceProfile,undefined,t)}><Plus size={15}/>{t.toUpperCase()}</Button>)}</div>
             <ProfileProxyManager key={workspaceProfile.id+"-"+profileRevision} id={workspaceProfile.id} runtime={rt(workspaceProfile)} globalBusy={!!working} onBusy={v=>setWorking(v?"proxy":"")} onRefresh={()=>refresh()} onEdit={name=>void edit(workspaceProfile,name)} onDelete={(name,revision)=>{if(!window.confirm("删除代理 "+name+"？"))return;void action("delete-proxy",async()=>{const p=await api<Profile>("/profiles/"+enc(workspaceProfile.id));if(p.revision!==revision)throw Error("配置已在其他窗口修改，请刷新并重新检查后操作。");const c=readConfig(p.config_toml??"");c.proxies=c.proxies.filter((q:any)=>q.name!==name);if(Array.isArray(c.start)){const prior=c.start;c.start=prior.filter((q:any)=>q!==name);if(prior.length&&!c.start.length)c.start=["__frp_pilot_no_proxy__"];}const outcome=await applyProfile(p.id,{name:p.name,version:p.version,enabled:p.enabled,auto_start:p.auto_start,config_toml:writeConfig(c)},revision);setProfileRevision(x=>x+1);if(outcome.includes("失败"))throw Error(outcome)},"代理已删除")}}/>
@@ -1976,7 +1984,9 @@ function App() {
               aria-labelledby="settings-tab-general"
               hidden={settingsTab !== "general"}
             >
-              <Card title="外观" subtitle="主题选择仅保存在当前浏览器。">
+              <Card title="外观" subtitle={electronExperiment?"实验版的主题、视觉效果和流量采样间隔保存在独立本机数据目录。":"主题选择仅保存在当前浏览器。"}>
+                {uiPreferences.pending&&<p role="status" className="muted">正在同步本机界面设置…</p>}
+                {uiPreferences.message&&<div className="banner error" role="alert">{uiPreferences.message} <Button onClick={uiPreferences.retry}>重新读取</Button> {uiPreferences.requiresReload&&<Button onClick={()=>{if(window.confirm("重新打开管理界面？未保存的编辑会丢失。"))window.location.reload();}}>重新打开界面</Button>}</div>}
                 <div className="fieldrow">
                   {[
                     ["system", "跟随系统"],
@@ -1986,6 +1996,7 @@ function App() {
                     <Button
                       key={t}
                       kind={theme === t ? "primary" : ""}
+                      disabled={uiPreferences.disabled}
                       onClick={() => setTheme(t)}
                     >
                       {t === "dark" ? (
@@ -2000,7 +2011,7 @@ function App() {
                   ))}
                 </div>
               </Card>
-              <div style={{marginTop:16}}><Card title="界面性能" subtitle="减少额外阴影与渐变，适合虚拟机、远程桌面及低性能显卡；不影响后台连接。"><Field label="视觉效果"><select value={effects} onChange={e=>setEffects(e.target.value)}><option value="auto">自动（桌面减少效果）</option><option value="reduced">减少效果</option><option value="full">完整玻璃效果</option></select></Field></Card></div>
+              <div style={{marginTop:16}}><Card title="界面性能" subtitle="减少额外阴影与渐变，适合虚拟机、远程桌面及低性能显卡；不影响后台连接。"><Field label="视觉效果"><select value={effects} disabled={uiPreferences.disabled} onChange={e=>setEffects(e.target.value)}><option value="auto">自动（桌面减少效果）</option><option value="reduced">减少效果</option><option value="full">完整玻璃效果</option></select></Field></Card></div>
               {health?.mode === "desktop" && (
                 <div style={{ marginTop: 16 }}>
                   <Card
@@ -2183,6 +2194,7 @@ function App() {
                   >
                     <select
                       value={sampling}
+                      disabled={uiPreferences.disabled}
                       onChange={(e) => setSampling(Number(e.target.value))}
                     >
                       {[5000, 10000, 30000, 60000].map((n) => (
@@ -2306,10 +2318,10 @@ function App() {
               aria-labelledby="settings-tab-backup"
               hidden={settingsTab !== "backup"}
             >
-              <BackupPanel desktop={health?.mode==="desktop"} onImported={() => refresh()} />
+              <BackupPanel active={settingsTab==="backup"} desktop={desktopMode} onImported={() => refresh()} />
               {electronExperiment
                 ? <Card title="Electron 实验版更新" subtitle="这是独立的 Windows 桌面候选版，不会用正式版安装包覆盖实验版。"><p>此实验版尚无自动更新渠道。更新实验版请使用对应测试构建；FRP 核心仍可在核心管理中单独更新。</p><a className="btn" href="https://github.com/Xinghe-0203/FrpPilot/releases" target="_blank" rel="noopener noreferrer">查看正式版发行说明</a></Card>
-                : <AppUpdatePanel desktop={health?.mode === "desktop"} />}
+                : <AppUpdatePanel desktop={desktopMode} />}
             </div>
             <div
               className="settings-tabpanel"
@@ -2379,7 +2391,7 @@ function App() {
         {editor && (
           <StableProfileEditor
             initial={editor.input}
-            desktop={health?.mode==="desktop"}
+            desktop={desktopMode}
             focusProxy={editor.focusProxy}
             versions={installed}
             onClose={closeEditor}

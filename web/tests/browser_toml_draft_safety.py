@@ -65,7 +65,23 @@ def main():
             assert sum(m=="PATCH" and p=="/profiles/profile-1" for m,p in f.calls)==1
             btn("运行日志").click()
             expect(page.get_by_role("region",name="运行日志")).to_be_visible()
-            print("PASS: dirty navigation/profile guard, in-flight edit block, single confirmed save")
+            # Unlike an expired session, explicit lock can warn before
+            # discarding the raw draft. Accept still clears plaintext.
+            btn("配置文件").click()
+            page.once("dialog",lambda d:d.accept())
+            btn("查看 / 编辑完整 TOML").click()
+            lock_draft=editor.input_value()+"\n# lock-draft-secret"
+            editor.fill(lock_draft)
+            page.once("dialog",lambda d:d.dismiss())
+            btn("锁定界面").click()
+            expect(editor).to_have_value(lock_draft)
+            assert f.authenticated
+            page.once("dialog",lambda d:d.accept())
+            btn("锁定界面").click()
+            expect(page.get_by_role("heading",name="重新连接本机服务")).to_be_visible()
+            expect(editor).to_have_count(0)
+            assert not f.authenticated and "lock-draft-secret" not in page.locator("body").inner_text()
+            print("PASS: dirty navigation/profile/explicit lock guard, in-flight edit block, single confirmed save")
             browser.close()
     finally:
         f.release_patch.set()

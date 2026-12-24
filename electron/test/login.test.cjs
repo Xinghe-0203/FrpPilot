@@ -19,3 +19,9 @@ test('never restores over an externally changed entry',async()=>{
  await assert.rejects(setVerified({setLoginItemSettings(){writes++;}},'off',async()=>states[i++]));
  assert.equal(writes,1);
 });
+test('a closing application cannot perform a late registry write after async probe',async()=>{
+ let release,writes=0,canWrite=true;
+ const pending=setVerified({setLoginItemSettings(){writes++;}},'off',()=>new Promise(r=>{release=r;}),()=>canWrite);
+ canWrite=false;release('off');
+ await assert.rejects(pending);assert.equal(writes,0);
+});

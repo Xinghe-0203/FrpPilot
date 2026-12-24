@@ -9,6 +9,53 @@ concurrency:
   group: electron-windows-x64-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  browser-regression:
+    if: github.ref == 'refs/heads/experiment/electron-windows-x64'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build shared React and run browser regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd web && npm ci && npm test && npm run build)
+          python -m pip install playwright==1.62.0
+          python -m playwright install --with-deps chromium
+          export CHROMIUM="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
+          python web/tests/browser_fixture.py
+          python web/tests/browser_electron_experiment.py
+          python web/tests/browser_backup_safety.py
+          python web/tests/browser_native_handoff_race.py
+          python web/tests/browser_input_resilience.py
+          python web/tests/browser_reading_position.py
+          python web/tests/browser_toml_draft_safety.py
+          python web/tests/browser_active_profile.py
+          python web/tests/browser_desktop_session.py
+          python web/tests/browser_startup_preferences.py
+          echo "CHROMIUM=$CHROMIUM" >> "$GITHUB_ENV"
+      - name: Exact Linux backend UI preference persistence
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu --profile minimal
+          rustup default 1.100.1-x86_64-unknown-linux-gnu
+          python tests/prepare_ci_fixture.py "$RUNNER_TEMP/frp-electron-linux"
+          # prepare_ci_fixture exports pins through GITHUB_ENV for the next step.
+      - name: Build verified Linux service and exercise persistence on restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --all-targets --features bundled-frp
+          cargo build --release --locked --features bundled-frp
+          python tests/desktop_preferences_e2e.py --pilot "$PWD/target/release/frp-pilot" --chromium "$CHROMIUM"
   build-install-verify:
     if: github.ref == 'refs/heads/experiment/electron-windows-x64'
     runs-on: windows-2022
@@ -27,13 +74,13 @@ jobs:
       - name: Build shared React with interaction regressions
         working-directory: web
         shell: bash
-        run: npm ci && npm test && npm run build
+        run: npm ci && npm audit --package-lock-only --ignore-scripts --audit-level=low && npm audit --package-lock-only --ignore-scripts --audit-level=low --omit=dev && npm test && npm run build
       - name: Test Electron-only contracts and pin packaging tools
         shell: bash
         run: |
           set -euo pipefail
           npm ci --prefix packaging/electron --ignore-scripts --no-audit
-          npm audit --prefix packaging/electron --audit-level=high
+          npm audit --prefix packaging/electron --package-lock-only --ignore-scripts --audit-level=low
           python -m unittest discover -s packaging/electron -p 'test_*.py'
       - name: Verify official FRP and build native x64 Rust manager with embedded UI/core
         shell: bash
@@ -43,8 +90,12 @@ jobs:
           rustup default 1.100.1-x86_64-pc-windows-msvc
           test "$(rustc --print host-tuple)" = x86_64-pc-windows-msvc
           python tests/prepare_ci_fixture.py "$RUNNER_TEMP/frp-electron-frp"
-      - shell: bash
-        run: cargo build --release --locked --features bundled-frp
+      - name: Test native Rust manager and build exact embedded candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --all-targets --features bundled-frp
+          cargo build --release --locked --features bundled-frp
       - name: Exercise Electron policy and authenticated export against actual built daemon
         shell: bash
         run: |

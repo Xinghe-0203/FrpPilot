@@ -48,8 +48,8 @@ async function loginStatus(){
   const {stdout}=await execFile(path.join(sysroot,'System32','WindowsPowerShell','v1.0','powershell.exe'),['-NoLogo','-NoProfile','-NonInteractive','-Command',probe],{timeout:6000,windowsHide:true,maxBuffer:2048,env:{...process.env,FRPPILOT_CHECK_EXE:process.execPath}});
   const s=stdout.trim(); if(!['on','off','conflict','disabled'].includes(s))throw Error('无法核对启动项');return s;
 }
-async function setVerified(app,before,read=loginStatus) {
-  if(!['on','off'].includes(before) || await read()!==before)throw Error('启动设置已更改');
+async function setVerified(app,before,read=loginStatus,canWrite=()=>true) {
+  if(!['on','off'].includes(before) || await read()!==before || !canWrite())throw Error('启动设置已更改');
   const want=before==='off'?'on':'off'; const write=desired=>app.setLoginItemSettings({...options(),openAtLogin:desired==='on'});
   try{write(want); if(await read()!==want)throw Error('未完成');}
   catch(error){

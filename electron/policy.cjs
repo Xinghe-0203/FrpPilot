@@ -34,4 +34,14 @@ function allowExternal(raw) {
   const version = /^https:\/\/github\.com\/Xinghe-0203\/FrpPilot\/releases\/tag\/v(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})$/.exec(raw);
   return !!version && version[0] === raw;
 }
-module.exports = {validOrigin,classifyNavigation,allowExternal};
+// The diagnostics action needs a sanitized clipboard write. Never grant read,
+// unsanitized clipboard, background/worker, iframe or foreign permissions.
+// Electron 45 check handlers report requestingOrigin with or without a trailing slash;
+// both check/request handlers identify the requesting main frame with metadata.
+function allowClipboardWrite(permission, origin, details, requestingOrigin=origin) {
+  return permission==='clipboard-sanitized-write' && validOrigin(origin) &&
+    details?.isMainFrame===true && details.requestingUrl===origin+'/' &&
+    (requestingOrigin===origin || requestingOrigin===origin+'/') &&
+    (details.embeddingOrigin===undefined || details.embeddingOrigin===origin || details.embeddingOrigin===origin+'/');
+}
+module.exports = {validOrigin,classifyNavigation,allowExternal,allowClipboardWrite};

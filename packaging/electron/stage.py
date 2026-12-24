@@ -11,7 +11,7 @@ ARCHIVE = f'electron-v{ELECTRON}-win32-x64.zip'
 URL = f'https://github.com/electron/electron/releases/download/v{ELECTRON}/{ARCHIVE}'
 PIN = '995589212d0daceb6e37e828dcc565765c343aba9bf2b7acbc4f912c8b1be3b3'
 SIZE = 158598101
-APP_FILES = ('main.cjs','service.cjs','login.cjs','policy.cjs','save.cjs','icon.png')
+APP_FILES = ('main.cjs','service.cjs','lifecycle.cjs','login.cjs','policy.cjs','save.cjs','icon.png')
 
 def digest(p):
     with p.open('rb') as f:

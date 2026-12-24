@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { CloudDownload, Shield, RefreshCw } from "lucide-react";
 import {
   api,
+  ApiError,
   exportText,
   attachmentUrl,
   type PreparedUpdate,
@@ -11,6 +12,8 @@ import {
   type BackupImport,
   type AppUpdate,
 } from "./api";
+import { readLocalText } from "./local-import";
+import { redactDiagnostic } from "./operations";
 import {
   Button,
   Card,
@@ -38,55 +41,89 @@ function safeOfficialRelease(raw: string | null | undefined) {
 export function BackupPanel({
   onImported,
   desktop=false,
+  active=true,
 }: {
   desktop?:boolean;
+  active?:boolean;
   onImported: () => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false),
+    [reading, setReading] = useState(false),
     [notification, setNotification] = useState<Notice | null>(null),
     [backup, setBackup] = useState<Backup | null>(null),
     [preview, setPreview] = useState<BackupImport | null>(null),
-    [duplicates, setDuplicates] = useState<"reject" | "rename" | "skip">(
-      "reject",
-    );
+    [duplicates, setDuplicates] = useState<"reject" | "rename" | "skip">("reject");
+  const reader = React.useRef<AbortController | null>(null);
+  const operation = React.useRef(false);
+  const generation = React.useRef(0);
+  const mounted = React.useRef(false);
+  const approved = React.useRef<{backup:Backup; duplicates:typeof duplicates} | null>(null);
+  React.useLayoutEffect(()=>{
+    mounted.current=true;
+    return ()=>{mounted.current=false;reader.current?.abort();generation.current++;approved.current=null;};
+  },[]);
+  React.useLayoutEffect(()=>{
+    if(active)return;
+    generation.current++;
+    reader.current?.abort();reader.current=null;approved.current=null;
+    // Settings tab panels remain mounted for accessibility. Discard the
+    // sensitive contents on hiding; never retain a previously approved plan.
+    setReading(false);setBackup(null);setPreview(null);
+    if(!operation.current)setNotification(null);
+  },[active]);
+  function cancelRead(){
+    generation.current++;
+    reader.current?.abort();reader.current=null;approved.current=null;
+    setReading(false);setBackup(null);setPreview(null);setNotification(null);
+  }
   const download = async (redacted: boolean) => {
+    if (!active || operation.current || reader.current) return;
     if (
       !redacted &&
       !window.confirm(
         "完整备份包含明文 Token、访问密钥和服务器等敏感配置。只应保存到您信任的设备，确定下载？",
       )
-    )
-      return;
-    setBusy(true);
+    ) return;
+    operation.current=true;setBusy(true);
     setNotification(null);
     try {
       // Server builds backups directly: never re-upload plaintext backup content.
       await exportText("frp-pilot-" + (redacted ? "template" : "private-backup") + ".json",undefined,desktop);
-      setNotification({
+      if(mounted.current)setNotification({
         kind: "success",
         text: redacted
           ? "已提交脱敏模板下载（不是完整备份）"
           : "已提交完整私有备份下载，请妥善保管",
       });
     } catch (e) {
-      setNotification({ kind: "error", text: String(e) });
+      if(mounted.current)setNotification({ kind: "error", text: redactDiagnostic(String(e)) });
     } finally {
-      setBusy(false);
+      operation.current=false;
+      if(mounted.current)setBusy(false);
     }
   };
   const checkBackup = async (file: File) => {
-    setPreview(null);
-    setBackup(null);
-    setNotification(null);
+    if (!active || operation.current) return;
+    const g=++generation.current;
+    reader.current?.abort();
+    const ctrl=new AbortController();reader.current=ctrl;approved.current=null;
+    setReading(true);setPreview(null);setBackup(null);setNotification(null);
+    const current=()=>mounted.current&&g===generation.current&&!ctrl.signal.aborted;
     try {
       if (file.size > 16 * 1024 * 1024) throw Error("备份文件超过 16 MiB 限制");
-      const x = JSON.parse(await file.text()) as Backup;
+      const text=await readLocalText(file,ctrl.signal);
+      if(!current())return;
+      let x:Backup;
+      // JSON.parse error messages can contain the original sensitive file.
+      try{x=JSON.parse(text) as Backup;}catch{throw Error("不是有效的 JSON 备份文件");}
       if (
+        !x||typeof x!=="object"||
         x.schema_version !== 1 ||
         !Array.isArray(x.profiles) ||
+        x.profiles.length>128 ||
         typeof x.redacted !== "boolean"
-      )
-        throw Error("需要受支持的备份或脱敏模板");
+      ) throw Error("需要受支持的备份或脱敏模板（最多 128 个配置）");
+      if(!current())return;
       setBackup(x);
       setNotification({
         kind: "success",
@@ -98,56 +135,79 @@ export function BackupPanel({
           "，尚未写入。请先预演。",
       });
     } catch (e) {
-      setNotification({ kind: "error", text: String(e) });
+      if(current())setNotification({ kind: "error", text: e instanceof Error&&["备份文件超过 16 MiB 限制","不是有效的 JSON 备份文件","需要受支持的备份或脱敏模板（最多 128 个配置）","读取配置文件超时，请重试。"].includes(e.message)?e.message:"无法读取备份文件，请重新选择" });
+    } finally {
+      if(reader.current===ctrl)reader.current=null;
+      if(current())setReading(false);
     }
   };
   const run = async (dry: boolean) => {
-    if (!backup || (!dry && !preview)) return;
+    if (!active || !backup || reader.current || operation.current ||
+        (!dry && (!preview?.dry_run || approved.current?.backup!==backup || approved.current.duplicates!==duplicates))) return;
     if (
       !dry &&
       !window.confirm(
         "导入这些配置？新配置将禁用，不覆盖现有配置，也不会自动启动。",
       )
-    )
-      return;
-    setBusy(true);
-    setNotification(null);
+    ) return;
+    const g=generation.current;
+    approved.current=null;
+    setPreview(null);operation.current=true;setBusy(true);setNotification(null);
     try {
       const v = await api<BackupImport>("/backup/import", "POST", {
         backup,
         dry_run: dry,
         duplicates,
+      },undefined,undefined,(body)=>{
+        if(!body||typeof body!=="object")return false;
+        const result=body as BackupImport;
+        return result.dry_run===dry && Array.isArray(result.imported) && Array.isArray(result.skipped) &&
+          Array.isArray(result.warnings) &&
+          result.imported.every(x=>x&&typeof x.name==="string")&&
+          result.skipped.every(x=>x&&typeof x.name==="string"&&typeof x.reason==="string")&&
+          result.warnings.every(x=>typeof x==="string");
       });
-      if (v.dry_run !== dry) throw Error("导入返回类型不匹配");
-      setPreview(v);
+      if(!mounted.current)return;
+      if(g===generation.current){
+        setPreview(v);
+        if(dry)approved.current={backup,duplicates};
+      }
       if (!dry) {
         setBackup(null);
-        await onImported();
-        setNotification({
+        // A successful mutation is not made unsuccessful by a later refresh
+        // failure. Do not allow the same approved plan to be submitted again.
+        const refreshed=await onImported().then(()=>true,()=>false);
+        if(mounted.current)setNotification({
           kind: "success",
           text:
             "导入完成：新增 " +
             v.imported.length +
             "，跳过 " +
             v.skipped.length +
-            "。",
+            "。" + (refreshed?"":" 刷新失败，请手动核对实际配置。"),
         });
       }
     } catch (e) {
-      setPreview(null);
-      setNotification({ kind: "error", text: String(e) });
+      if(mounted.current&&(!dry||g===generation.current)){
+        setPreview(null);
+        // Never display arbitrary parser excerpts of the file. Unknown write
+        // outcomes require reconciliation rather than re-submission.
+        const uncertain=!dry&&e instanceof ApiError&&(e.status===408||e.status>=500);
+        setNotification({kind:"error",text:uncertain?"本次操作结果未知，请先刷新并核对实际配置，不要重复导入。":(dry?"预演失败，请检查备份结构、配置内容和重复名称处理。":"导入未确认成功，请核对实际配置。")});
+      }
     } finally {
-      setBusy(false);
+      operation.current=false;
+      if(mounted.current)setBusy(false);
     }
   };
   return (
     <Card title="备份与恢复" subtitle="本地文件导出、导入预演及重复配置处理。">
       <div className="actions">
-        <Button disabled={busy} onClick={() => void download(true)}>
+        <Button disabled={busy||reading} onClick={() => void download(true)}>
           <CloudDownload size={15} />
           脱敏模板
         </Button>
-        <Button disabled={busy} onClick={() => void download(false)}>
+        <Button disabled={busy||reading} onClick={() => void download(false)}>
           <Shield size={15} />
           完整私有备份
         </Button>
@@ -162,7 +222,7 @@ export function BackupPanel({
           <Field label="选择 JSON 备份">
             <span className="local-file-control">
               <span>
-                {backup
+                {reading?"正在读取备份…":backup
                   ? backup.profiles.length + " 个配置已选择"
                   : "选择备份文件"}
               </span>
@@ -185,7 +245,7 @@ export function BackupPanel({
               value={duplicates}
               onChange={(e) => {
                 setDuplicates(e.target.value as typeof duplicates);
-                setPreview(null);
+                approved.current=null;setPreview(null);
               }}
             >
               <option value="reject">拒绝整个导入</option>
@@ -195,12 +255,13 @@ export function BackupPanel({
           </Field>
         </div>
         <div className="actions" style={{ marginTop: 14 }}>
-          <Button disabled={!backup || busy} onClick={() => void run(true)}>
+          {reading&&<Button onClick={cancelRead}>取消读取备份</Button>}
+          <Button disabled={!backup || busy || reading} onClick={() => void run(true)}>
             检查 / 预演
           </Button>
           <Button
             kind="primary"
-            disabled={!backup || busy || !preview?.dry_run}
+            disabled={!backup || busy || reading || !preview?.dry_run || approved.current?.backup!==backup || approved.current.duplicates!==duplicates}
             onClick={() => void run(false)}
           >
             确认导入

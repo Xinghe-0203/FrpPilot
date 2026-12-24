@@ -51,3 +51,13 @@ test("deferred draft copy preserves unknown TOML data and date/time values",()=>
  assert.equal(String(result.custom.when),String(original.custom.when));
  assert.deepEqual(result.custom.items[0].ports,[80,443,8080]);
 });
+
+test("TOML parser failures expose location but never private source fragments",()=>{
+  const secret="very-private-unknown-field-secret";
+  assert.throws(()=>readConfig('customPrivateKey="'+secret+'" trailing'), e=>{
+    assert.match(e.message,/TOML 配置语法无效（第 1 行/);
+    assert.ok(!String(e).includes(secret));
+    assert.ok(!String(e).includes('customPrivateKey'));
+    return true;
+  });
+});

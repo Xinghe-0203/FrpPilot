@@ -106,6 +106,7 @@ export async function api<T>(
   data?: unknown,
   signal?: AbortSignal,
   revision?: string,
+  validate?: (body:unknown)=>boolean,
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (data !== undefined) headers["Content-Type"] = "application/json";
@@ -114,7 +115,11 @@ export async function api<T>(
     headers["X-CSRF-Token"] = token;
   // Bound both headers and response-body reads. A cancelled mutation may still
   // finish in the service: never retry automatically or report it as failed.
-  const readOnly = method === "GET" || method === "HEAD";
+  // This one POST validates a plan without committing any profiles. It still
+  // needs CSRF authentication; a failed preview cannot have written data.
+  const readOnly = method === "GET" || method === "HEAD" ||
+    (method === "POST" && path === "/backup/import" && data!==null &&
+      typeof data==="object" && (data as {dry_run?:unknown}).dry_run===true);
   const writeKey=method+" "+path;
   if(!readOnly&&uncertainWrites.has(writeKey))throw new ApiError(408,"上一次操作结果未知。请核对实际状态，重新打开管理界面后再决定是否提交。");
   const deadline = readOnly ? (
@@ -146,6 +151,7 @@ export async function api<T>(
       return null;
     });
     if (!r.ok) throw new ApiError(r.status, body?.error ?? "HTTP " + r.status);
+    if(validate&&!validate(body))throw Error("响应结构异常");
     return body as T;
   } catch(error) {
     // A response with a definite 4xx status rejects the operation; transport

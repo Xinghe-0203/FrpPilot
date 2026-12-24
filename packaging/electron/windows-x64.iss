@@ -31,6 +31,97 @@ Source: "{#Stage}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs i
 [Icons]
 Name: "{userprograms}\FRP Pilot Electron Experiment"; Filename: "{app}\FrpPilotElectron.exe"; IconFilename: "{app}\resources\FrpPilot.ico"
 [Code]
+{ RegQueryStringValue accepts both REG_SZ and REG_EXPAND_SZ.
+  Electron only owns literal REG_SZ. Refuse expansion or unknown value kinds. }
+function RegGetValueW(hKey: LongWord; SubKey, ValueName: String;
+  Flags: LongWord; var ValueType: LongWord; Data: LongWord;
+  var DataSize: LongWord): Longint;
+  external 'RegGetValueW@advapi32.dll stdcall';
+
+function OwnedLoginValueType(): Boolean;
+var ValueType, DataSize: LongWord;
+begin
+  ValueType := 0;
+  DataSize := 0;
+  { HKCU, 64-bit view, REG_SZ only. NULL data asks for exact type and size. }
+  Result := (RegGetValueW($80000001, 'Software\Microsoft\Windows\CurrentVersion\Run',
+    'FrpPilotElectronExperiment', $10002, ValueType, 0, DataSize) = 0) and
+    (ValueType = 1);
+end;
+
+{ Never follow a junction/symlink/reparse point or an inaccessible target.
+  Check parents top-down before touching a child. Nonexistent components are
+  permitted, but a broken link is still an existing reparse point. }
+function GetFileAttributesW(const Filename: String): LongWord;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function ReadAttributes(const Filename: String; var Attr: LongWord; var Present: Boolean): Boolean;
+var ErrorCode: Longint;
+begin
+  Attr := GetFileAttributesW(Filename);
+  ErrorCode := DLLGetLastError;
+  Present := Attr <> $FFFFFFFF;
+  Result := Present or (ErrorCode = 2) or (ErrorCode = 3);
+end;
+
+function PlainDirectoryPath(const Dir: String): Boolean;
+var Parent: String; Attr: LongWord; Present: Boolean;
+begin
+  Result := False;
+  { The experiment only accepts a local drive absolute path. }
+  if (Length(Dir) < 3) or (Dir[2] <> ':') or (Dir[3] <> '\') then Exit;
+  if Length(Dir) > 3 then
+  begin
+    Parent := ExtractFileDir(RemoveBackslashUnlessRoot(Dir));
+    if Length(Parent) = 2 then Parent := Parent + '\';
+    if (Parent = Dir) or (Length(Parent) < 3) then Exit;
+    if not PlainDirectoryPath(Parent) then Exit;
+  end;
+  if not ReadAttributes(Dir, Attr, Present) then Exit;
+  Result := (not Present) or (((Attr and $10) <> 0) and ((Attr and $400) = 0));
+end;
+
+function PlainInstallTree(const Dir: String): Boolean;
+var Entry: TFindRec; Attr: LongWord; Present: Boolean;
+begin
+  Result := False;
+  if not ReadAttributes(Dir, Attr, Present) then Exit;
+  if not Present then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if ((Attr and $10) = 0) or ((Attr and $400) <> 0) then Exit;
+  { Fail closed if an existing directory cannot be enumerated. }
+  if not FindFirst(AddBackslash(Dir) + '*', Entry) then Exit;
+  try
+    repeat
+      if (Entry.Name <> '.') and (Entry.Name <> '..') then
+      begin
+        if (Entry.Attributes and $400) <> 0 then Exit;
+        if ((Entry.Attributes and $10) <> 0) and
+          (not PlainInstallTree(AddBackslash(Dir) + Entry.Name)) then Exit;
+      end;
+    until not FindNext(Entry);
+    Result := True;
+  finally
+    FindClose(Entry);
+  end;
+end;
+
+function SafeExperimentPaths(const Dir: String): Boolean;
+var Target, DataRoot: String;
+begin
+  Target := RemoveBackslashUnlessRoot(ExpandFileName(Dir));
+  DataRoot := ExpandConstant('{localappdata}\FrpPilot-Electron');
+  Result := False;
+  if CompareText(Target, ExpandConstant('{localappdata}\Programs\FrpPilotElectronExperiment')) <> 0 then Exit;
+  if not PlainDirectoryPath(Target) then Exit;
+  if not PlainDirectoryPath(DataRoot) then Exit;
+  if not PlainDirectoryPath(AddBackslash(DataRoot) + 'data') then Exit;
+  Result := PlainInstallTree(Target);
+end;
+
 { Open without writing. Windows denies write access to active mapped program images. }
 function ImageIsIdle(const Filename: String): Boolean;
 var Stream: TFileStream;
@@ -53,6 +144,12 @@ end;
 
 function InitializeUninstall(): Boolean;
 begin
+  if not SafeExperimentPaths(ExpandConstant('{app}')) then
+  begin
+    Result := False;
+    SuppressibleMsgBox('Unsafe or redirected experiment installation/data path. No files or startup entries were changed.', mbError, MB_OK, IDOK);
+    Exit;
+  end;
   Result := ExperimentIsIdle(ExpandConstant('{app}'));
   if not Result then
     SuppressibleMsgBox('Exit FRP Pilot Electron Experiment from its tray before uninstalling. Active tunnels will not be stopped by Setup.', mbError, MB_OK, IDOK);
@@ -63,6 +160,8 @@ begin
   Result := '';
   if CompareText(ExpandFileName(WizardDirValue), ExpandFileName(ExpandConstant('{localappdata}\Programs\FrpPilotElectronExperiment'))) <> 0 then
     Result := 'Use the isolated experiment installation directory. Production and custom directories are not supported.'
+  else if not SafeExperimentPaths(WizardDirValue) then
+    Result := 'Unsafe or redirected experiment installation/data path. No files or startup entries were changed.'
   else if not ExperimentIsIdle(WizardDirValue) then
     Result := 'Exit FRP Pilot Electron Experiment from its tray before installing. Active tunnels will not be stopped by Setup.';
 end;
@@ -73,10 +172,10 @@ begin
   if CurUninstallStep = usPostUninstall then
   begin
     Exe := ExpandConstant('{app}\FrpPilotElectron.exe');
-    if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'FrpPilotElectronExperiment', Value) and
+    if OwnedLoginValueType() and RegQueryStringValue(HKCU64, 'Software\Microsoft\Windows\CurrentVersion\Run', 'FrpPilotElectronExperiment', Value) and
       ((CompareText(Value, '"' + Exe + '" --tray') = 0) or
        (CompareText(Value, '"' + Exe + '" "--tray"') = 0) or
        ((Pos(' ', Exe) = 0) and (CompareText(Value, Exe + ' --tray') = 0))) then
-      RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'FrpPilotElectronExperiment');
+      RegDeleteValue(HKCU64, 'Software\Microsoft\Windows\CurrentVersion\Run', 'FrpPilotElectronExperiment');
   end;
 end;
