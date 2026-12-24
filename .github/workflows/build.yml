@@ -37,6 +37,7 @@ jobs:
           python -m unittest discover -s tests -p test_cold_boot_verifier.py
           python -m unittest discover -s tests -p test_qualification_manifest.py
   windows-boot-environment:
+    needs: preflight
     name: Windows boot environment (${{ matrix.runner }})
     strategy:
       fail-fast: false

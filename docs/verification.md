@@ -103,3 +103,15 @@ Microsoft 文档规定，注册 BootTrigger 需要管理员权限；S4U 有 Wind
 5. 使用真实任务验证手动停止、启用/停用启动模式、重新启动后实际转发、无遗留 PID 和端口。注入任务更新、启动回执或私有目录写入失败，验证原任务及旧状态不会被误删；不可恢复时明确报告错误，而不是声称成功。
 6. 在运行中按程序定义的安全流程重装、卸载；核查任务、系统登录项、后台和 frpc 清理，以及用户备份/私有数据保留策略。非本应用的任务不可更改。
 7. **实际冷启动另行验收：** 重启隔离 Windows 虚拟机，在不登录桌面前从独立授权访问端进行真实转发测试；再登录并附着同一后台。普通 runner 的任务手动启动即使为非交互，也不能证明冷启动已验收。公网和依赖域凭据、EFS 的场景分别验证，不对所有网络环境作保证。
+
+### 历史证据链（不是最后集成提交的通过证明）
+
+| 提交 | 原生运行 | 证明和限制 |
+|---|---|---|
+| `a0a2e94290ac` | [51413467850](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51413467850) | 受限管理员任务仍取得高完整性／启用管理员组，拒绝该模式 |
+| `99583976b7a3` | [51488128051](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51488128051) | 标准用户无有效批处理登录权，S4U/PASSWORD 真实拒绝，0xc000015b/1385 |
+| `fe670d3ffab0` | [51488862661](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51488862661) | 精确临时账户批处理权、双架构 Session 0 非提升令牌、权利撤销；惰性探针 |
+| `880c236aa9c6` | [51496342966](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51496342966) | 双架构受保护登记及类型化 ACL；惰性任务，无 FRP 转发 |
+| `537841347619` | [51490103520](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51490103520) | Debian 12 原生双架构用户空间，同一精确产物在 Ubuntu 24.04 安装及用户系统服务通过 |
+| `e22670ad8054` | [51501999395](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51501999395) | Windows 原生实际安装产品的双架构 Session0 按需任务及 FRP 转发、Linux 双架构成功；非冷启动 |
+| `54a89bf8ec70` | [51504559158](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51504559158) | 最终集成历史轮次四架构及两架构 Windows 环境成功；Windows [x64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51504559158/job/159171059767)、[ARM64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51504559158/job/159171059805) 均确认实际安装、独立标准账户真实按需任务转发、迁移与守卫；真实 UI Automation 尝试均明确为 HOSTED_UIA_UNAVAILABLE（window-not-accessible），不算真实按钮验收，不是冷启动。 |

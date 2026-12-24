@@ -32,7 +32,7 @@ are **not** sufficient proof of login-before-boot behavior.
 
 ## Procedure, each architecture
 
-1. Install, configure using the actual desktop path, seed a unique FRPC
+1. Install, configure using the actual desktop path. From the same dedicated standard user's actual preferences UI (open via tray or the installed executable `--startup-settings`), verify the consent expansion, Enable, Stop, Start, and Remove buttons each change the expected actual task state and real relay; never substitute direct scheduler calls or simulated events for this UI check. If a hosted runner reports `HOSTED_UIA_UNAVAILABLE`, require an observed interactive isolated session for this sequence. Re-enroll and seed a unique FRPC
    auto-start profile with test plaintext echo only over TLS and optional
    compression/encryption from a verified frpc executable. Test task identity,
    limited token, desktop attach, private configuration and independent
