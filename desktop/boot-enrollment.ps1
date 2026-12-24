@@ -5,11 +5,19 @@
 # until native startup/rollback/installer acceptance has passed.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$script:EnrollmentPhase='argument-check'
+trap {
+    $e=$_.Exception
+    while($null -ne $e.InnerException){$e=$e.InnerException}
+    Write-Output ('FRP_ENROLLMENT_ERROR '+$script:EnrollmentPhase+' '+$e.GetType().Name+' '+[string]$e.HResult)
+    throw
+}
 if ($args.Count -ne 0) { throw 'No command-line enrollment parameters are accepted.' }
 $me = [Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not [Security.Principal.WindowsPrincipal]::new($me).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run the protected enrollment utility interactively as administrator.'
 }
+$script:EnrollmentPhase='protected-path'
 $pf = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
 $install = Join-Path $pf 'FRP Pilot'
 $exe = Join-Path $install 'frp-pilot.exe'
@@ -32,9 +40,7 @@ Assert-Protected $pf $true
 Assert-Protected $install $true
 Assert-Protected $exe $false
 Assert-Protected $expectedScript $false
-# Windows LocalAccounts cmdlets from the operating system, not caller modules.
-$localModule = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\Modules\Microsoft.PowerShell.LocalAccounts\Microsoft.PowerShell.LocalAccounts.psd1'
-Import-Module -Name $localModule -ErrorAction Stop
+$script:EnrollmentPhase='native-api'
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -75,36 +81,43 @@ public static class FrpEnrollment {
  public static extern bool CloseHandle(IntPtr handle);
 }
 '@
+$script:EnrollmentPhase='credential-prompt'
 # Admin explicitly approves a local account with real Windows credentials.
 # Password is never a CLI argument, file, environment variable or log.
 $credential = Get-Credential -Message 'FRP Pilot: enter the credentials of a dedicated local STANDARD user, not an administrator. The Windows Task Scheduler stores the task password.'
 if ($null -eq $credential) { throw 'Enrollment cancelled.' }
 $name = $credential.UserName
+$machine=[Environment]::MachineName
 if ($name.StartsWith('.\')) { $name = $name.Substring(2) }
-elseif ($name.StartsWith($env:COMPUTERNAME+'\',[StringComparison]::OrdinalIgnoreCase)) { $name = $name.Substring($env:COMPUTERNAME.Length+1) }
+elseif ($name.StartsWith($machine+'\',[StringComparison]::OrdinalIgnoreCase)) { $name = $name.Substring($machine.Length+1) }
 if ($name -notmatch '^[A-Za-z0-9_.-]{1,20}$') { throw 'Only a dedicated local account with a simple account name is supported.' }
-$account = Get-LocalUser -Name $name
-if (-not $account.Enabled) { throw 'Selected account is disabled.' }
+$script:EnrollmentPhase='local-account'
+# Resolve an explicit machine-qualified local principal without importing a
+# script module from the caller's environment. LogonUser below verifies its
+# actual token and rejects disabled accounts or invalid credentials.
+$expectedSid=[Security.Principal.NTAccount]::new($machine,$name).Translate([Security.Principal.SecurityIdentifier]).Value
 $ptr = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($credential.Password)
 $token = [IntPtr]::Zero
 try {
+    $script:EnrollmentPhase='interactive-token'
     # Interactive token is used solely to authenticate identity and group
     # membership. It does not create a desktop session or task process.
-    if (-not [FrpEnrollment]::LogonUser($account.Name,'.',$ptr,2,0,[ref]$token)) { throw 'Windows could not authenticate this local account.' }
+    if (-not [FrpEnrollment]::LogonUser($name,'.',$ptr,2,0,[ref]$token)) { throw 'Windows could not authenticate this local account.' }
     $kind=0;$returned=0
     if (-not [FrpEnrollment]::GetTokenInformation($token,18,[ref]$kind,4,[ref]$returned) -or $returned -ne 4 -or $kind -ne 1) { throw 'Account has a split/elevated token; dedicated standard account required.' }
     if(-not [FrpEnrollment]::HasStandardGroupsAndIntegrity($token)){throw 'Account token includes an administrator group or is not medium integrity.'}
     $identity = [Security.Principal.WindowsIdentity]::new($token)
     try {
         $sid = $identity.User.Value
-        if ($sid -cne $account.SID.Value -or $sid -notmatch '^S-1-5-21-(\d+-){3}\d+$' -or
+        if ($sid -cne $expectedSid -or $sid -notmatch '^S-1-5-21-(\d+-){3}\d+$' -or
             $sid -match '-(500|501|503|504)$' -or
             [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
             @($identity.Groups | Where-Object { $_.Value -eq 'S-1-5-32-544' }).Count -ne 0) { throw 'Account is not an ordinary standard user.' }
     } finally { $identity.Dispose() }
+    $script:EnrollmentPhase='batch-token'
     # Fail closed on policy denial. Never grant the right or edit policy.
     $batchToken=[IntPtr]::Zero
-    if(-not [FrpEnrollment]::LogonUser($account.Name,'.',$ptr,4,0,[ref]$batchToken)){
+    if(-not [FrpEnrollment]::LogonUser($name,'.',$ptr,4,0,[ref]$batchToken)){
         $code=[Runtime.InteropServices.Marshal]::GetLastWin32Error()
         if($code -eq 1385){throw 'The selected account does not have effective Log on as a batch job permission. Ask the administrator to configure that exact account and verify no applicable deny.'}
         throw "Windows batch logon preflight failed (Win32 $code)."
@@ -117,6 +130,7 @@ try {
         if(-not [FrpEnrollment]::GetTokenInformation($batchToken,18,[ref]$batchKind,4,[ref]$batchReturned) -or $batchReturned -ne 4 -or $batchKind -ne 1){throw 'Batch token not standard.'}
         if(-not [FrpEnrollment]::HasStandardGroupsAndIntegrity($batchToken)){throw 'Batch token includes an administrator group or is not medium integrity.'}
     } finally {$null=[FrpEnrollment]::CloseHandle($batchToken)}
+    $script:EnrollmentPhase='profile'
     $profileKey = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\'+$sid
     $profile = [Environment]::ExpandEnvironmentVariables((Get-ItemPropertyValue -LiteralPath $profileKey -Name ProfileImagePath))
     $profile = [IO.Path]::GetFullPath($profile)
@@ -125,6 +139,7 @@ try {
     # LocalAppData path. Redirected known folders are intentionally unsupported.
     $data = Join-Path $profile 'AppData\Local\io.frppilot.desktop\service'
     $taskName = 'FRP-Pilot-Boot-'+$sid
+    $script:EnrollmentPhase='scheduler'
     $scheduler = New-Object -ComObject Schedule.Service
     $scheduler.Connect()
     $folder = $scheduler.GetFolder('\')
@@ -155,6 +170,7 @@ try {
     $sddl="O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;$sid)"
     # COM expects an immutable string; keep the unavoidable managed plaintext
     # lifetime as short as practical. The system owns credential storage.
+    $script:EnrollmentPhase='registration'
     $plain=[Runtime.InteropServices.Marshal]::PtrToStringUni($ptr)
     try { $task=$folder.RegisterTaskDefinition($taskName,$d,2,$sid,$plain,1,$sddl) }
     finally { $plain=$null }
@@ -191,6 +207,7 @@ try {
             -not $s.StartWhenAvailable -or $s.RunOnlyIfNetworkAvailable){throw 'Task configuration invalid.'}
         if($Task.Enabled -or $Task.State -ne 1 -or $Task.GetInstances(0).Count -ne 0){throw 'New task is not disabled and inactive.'}
     }
+    $script:EnrollmentPhase='verify'
     try { Assert-Enrolled $task }
     catch {
         # Never remove an unverified, enabled, or active registration.

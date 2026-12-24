@@ -5,7 +5,8 @@ param(
     [string]$Desktop,
     [string]$Archive,
     [string]$Python,
-    [string]$TestId
+    [string]$TestId,
+    [string]$MigrationBackup
 )
 # Disposable GitHub-hosted Windows qualification ONLY. Production has no
 # identity override. Never alter UAC, token integrity, desktop ACL or broad policy. Only a temporary dedicated account is provisioned.
@@ -60,7 +61,7 @@ if ($Worker) {
     # only the actual seed manager receives the credential.
     try {
         if($metadata){$env:FRP_PILOT_CI_METADATA_TOKEN=$metadata}
-        & $Python (Join-Path $PSScriptRoot 'boot_daemon_e2e.py') --pilot $Pilot --archive $Archive --scheduler-script (Join-Path $PSScriptRoot 'windows_boot_task.ps1') --desktop $Desktop
+        & $Python (Join-Path $PSScriptRoot 'boot_daemon_e2e.py') --pilot $Pilot --archive $Archive --scheduler-script (Join-Path $PSScriptRoot 'windows_boot_task.ps1') --desktop $Desktop --migration-backup $MigrationBackup
         if($LASTEXITCODE -ne 0){throw "Ordinary-user boot fixture failed (exit=$LASTEXITCODE)."}
     } finally {
         Remove-Item Env:FRP_PILOT_CI_METADATA_TOKEN -ErrorAction SilentlyContinue
@@ -217,6 +218,8 @@ try {
     Copy-Verified $PSCommandPath (Join-Path $stage 'windows_boot_user_fixture.ps1')
     if(-not $DiagnosticOnly){
         Copy-Verified $Archive (Join-Path $stage 'frp-archive')
+        if(-not (Test-Path -LiteralPath $MigrationBackup -PathType Leaf)){throw 'Cross-account synthetic backup missing.'}
+        Copy-Verified $MigrationBackup (Join-Path $stage 'migration-backup.json')
         Copy-Verified (Join-Path $PSScriptRoot 'boot_daemon_e2e.py') (Join-Path $stage 'boot_daemon_e2e.py')
         Copy-Verified (Join-Path $PSScriptRoot 'loopback_e2e.py') (Join-Path $stage 'loopback_e2e.py')
         Copy-Verified (Join-Path $PSScriptRoot '../desktop/src/windows_boot_task.ps1') (Join-Path $stage 'windows_boot_task.ps1')
@@ -234,7 +237,8 @@ try {
     else{
         $pythonPath=(Get-Command python.exe -ErrorAction Stop).Source
         $p=$Pilot; $d=$Desktop; $a=Join-Path $stage 'frp-archive'
-        $psi.Arguments+=" -Pilot `"$p`" -Desktop `"$d`" -Archive `"$a`" -Python `"$pythonPath`" -TestId $id"
+        $backup=Join-Path $stage 'migration-backup.json'
+        $psi.Arguments+=" -Pilot `"$p`" -Desktop `"$d`" -Archive `"$a`" -Python `"$pythonPath`" -TestId $id -MigrationBackup `"$backup`""
     }
     # No ambient secrets. Only the already narrowly scoped metadata token,
     # in environment (never command line, staged file, account password or log).
@@ -278,13 +282,18 @@ try {
         finally { [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($ptr) }
         if($batchResult -ne 0){throw "Dedicated standard batch logon failed (Win32 $batchResult)."}
         Write-Output 'PASS dedicated standard account actual batch logon'
-        $phase='enrollment'
+        $phase='enrollment-resource'
+        $installedBroker=Join-Path (Split-Path -Parent $Pilot) 'boot-enrollment.ps1'
+        if(-not(Test-Path -LiteralPath $installedBroker -PathType Leaf)){throw 'Actual installed enrollment resource missing.'}
+        Write-Output 'PASS installed enrollment resource found beside native sidecar'
+        $phase='enrollment-prompt-fixture'
         # Test-owned secure credential passed in-process to the same installed
         # script entry point, by substituting the interactive prompt only.
         # Production utility has no CLI password/test flag.
         $credentialObject=[PSCredential]::new(".\$name",$password.Copy())
         Set-Item -Path Function:\Get-Credential -Value ({ param([string]$Message) return $credentialObject }.GetNewClosure())
-        try { & (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'FRP Pilot\boot-enrollment.ps1') }
+        $phase='enrollment-entry'
+        try { & $installedBroker }
         finally { Remove-Item Function:\Get-Credential; $credentialObject=$null }
     }
     $phase='worker-launch'
@@ -301,7 +310,7 @@ try {
     }
     $lines=($out.GetAwaiter().GetResult()+"`n"+$err.GetAwaiter().GetResult()) -split '\r?\n'
     foreach($line in $lines | Select-Object -Last 80){
-        if($line -match '^(PASS (dedicated standard account medium token and profile|actual medium-user seed private root owner|official FRP boot-owned TLS/encrypted/compressed TCP relay with no desktop attached|authenticated desktop attach and independently owned graceful shutdown|registered PASSWORD BootTrigger on-demand in noninteractive Session 0, verified SID, actual native desktop attach, active-task overwrite/remove rejection, disable/stop/re-enable/start/remove \(not cold reboot\))|BOOT_WORKER_(IDENTITY: ordinary=(True|False) rid500=(True|False) admin_token=(True|False) medium=(True|False) high=(True|False)|SAME_SID=(True|False)|PROFILE_MATCH=(True|False)|UAC_PROBE_FAILED)|FRP_TASK_ERROR (preflight|identity|paths|scheduler|lookup|ownership|mutation|snapshot) -?[0-9]+|FRP_TASK_IDENTITY match=(true|false) ordinary=(true|false) rid500=(true|false)|FRP_FIXTURE_ERROR [a-z-]{1,40} [A-Za-z0-9_.]{1,80} -?[0-9]+|WARNING disposable task cleanup requires runner teardown)$'){
+        if($line -match '^(PASS (dedicated standard account medium token and profile|actual medium-user seed private root owner|official FRP boot-owned TLS/encrypted/compressed TCP relay with no desktop attached|authenticated desktop attach and independently owned graceful shutdown|source account export imported disabled under dedicated account, reviewed and explicitly enabled|registered PASSWORD BootTrigger on-demand in noninteractive Session 0, verified SID, actual native desktop attach, active-task overwrite/remove rejection, disable/stop/re-enable/start/remove \(not cold reboot\))|BOOT_WORKER_(IDENTITY: ordinary=(True|False) rid500=(True|False) admin_token=(True|False) medium=(True|False) high=(True|False)|SAME_SID=(True|False)|PROFILE_MATCH=(True|False)|UAC_PROBE_FAILED)|FRP_TASK_ERROR (preflight|identity|paths|scheduler|lookup|ownership|mutation|snapshot) -?[0-9]+|FRP_TASK_IDENTITY match=(true|false) ordinary=(true|false) rid500=(true|false)|FRP_FIXTURE_ERROR [a-z-]{1,40} [A-Za-z0-9_.]{1,80} -?[0-9]+|WARNING disposable task cleanup requires runner teardown)$'){
             Write-Output $line
         } elseif($line -match '^(BOOT_TASK_STATUS (unavailable|phase=(register|start|waiting|failed) state=(missing|disabled|ready|queued|running) enabled=(true|false) instances=[0-9]{1,3} result=0x[0-9A-F]{8})|BOOT_STARTUP_STATUS (unavailable|stale|phase=[a-z-]{1,32} state=(starting|ready|failed|stopped) reason=[a-z][a-z0-9-]{0,47} os_code=-?[0-9]{1,11})|BOOT_DAEMON_PROCESS (unavailable|matches=[0-9]{1,5} session0=[0-9]{1,5} sid_match=[0-9]{1,5} sid_unknown=[0-9]{1,5})|BOOT_TASK_EVENT id=[0-9]{1,5} result=(none|0x[0-9a-fA-F]{1,8}|-?[0-9]{1,10})|BOOT_TASK_EVENTS (unavailable|none|disabled))$'){
             Write-Output $line

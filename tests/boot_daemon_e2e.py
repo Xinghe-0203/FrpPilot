@@ -36,13 +36,15 @@ def connection():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
 
-def request(opener, origin, method, route, payload=None, csrf=None, expected=None):
+def request(opener, origin, method, route, payload=None, csrf=None, expected=None, if_match=None):
     req = urllib.request.Request(origin+route, method=method,
         data=json.dumps(payload).encode() if payload is not None else None)
     req.add_header("Content-Type", "application/json")
     req.add_header("Origin", origin)
     if csrf:
         req.add_header("X-CSRF-Token", csrf)
+    if if_match:
+        req.add_header("If-Match", chr(34)+if_match+chr(34))
     try:
         response=opener.open(req, timeout=180)
     except urllib.error.HTTPError as error:
@@ -236,9 +238,10 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--pilot",type=Path,required=True);p.add_argument("--archive",type=Path)
     p.add_argument("--scheduler-script",type=Path);p.add_argument("--desktop",type=Path)
+    p.add_argument("--migration-backup",type=Path)
     args=p.parse_args();pilot=args.pilot.resolve(strict=True);windows=os.name=="nt"
     if windows:
-        if os.environ.get("GITHUB_ACTIONS")!="true" or not args.scheduler_script or not args.desktop:
+        if os.environ.get("GITHUB_ACTIONS")!="true" or not args.scheduler_script or not args.desktop or not args.migration_backup:
             p.error("Windows task fixture is restricted to disposable GitHub Actions runners")
         script=args.scheduler_script.resolve(strict=True);desktop=args.desktop.resolve(strict=True)
         if os.environ.get("FRP_BOOT_FIXTURE_WORKER")!="1":
@@ -264,7 +267,7 @@ def main():
                 raise RuntimeError(f"Production scheduler {op} failed (exit={result.returncode})")
             return json.loads(result.stdout.strip().splitlines()[-1])
     else:
-        if args.scheduler_script or args.desktop:p.error("Windows native flags not supported on Linux")
+        if args.scheduler_script or args.desktop or args.migration_backup:p.error("Windows native flags not supported on Linux")
         scheduler=None
     with tempfile.TemporaryDirectory(prefix="frp-boot-service-e2e-") as tmp:
         root=Path(tmp);service=service if windows else root/"service"
@@ -312,7 +315,37 @@ def main():
                 seed_api("POST","/versions/install",{"version":VERSION},csrf)
                 eventually(lambda:any(x["version"]==VERSION for x in seed_api("GET","/versions/installed")),timeout=180)
                 toml=f'''serverAddr="127.0.0.1"\nserverPort={server_port}\nclientID="boot-fixture"\nloginFailExit=false\nauth.token="{token}"\ntransport.tls.enable=true\n[[proxies]]\nname="boot-echo"\ntype="tcp"\nlocalIP="127.0.0.1"\nlocalPort={echo.server_address[1]}\nremotePort={remote_port}\ntransport.useEncryption=true\ntransport.useCompression=true\n'''
-                profile=seed_api("POST","/profiles",{"name":"Private boot fixture","enabled":True,"auto_start":True,"version":VERSION,"config_toml":toml},csrf)
+                if windows:
+                    source=json.loads(args.migration_backup.resolve(strict=True).read_text(encoding="utf-8"))
+                    backup=source["backup"]
+                    assert backup["schema_version"]==1 and not backup["redacted"] and len(backup["profiles"])==1
+                    original=backup["profiles"][0]
+                    assert original["enabled"] and original["auto_start"] and original["name"]=="Synthetic migration profile"
+                    before=seed_api("GET","/profiles")
+                    assert len(before)==0,"Dedicated profile must be clean before migration"
+                    plan={"backup":backup,"dry_run":True,"duplicates":"reject"}
+                    preview=seed_api("POST","/backup/import",plan,csrf)
+                    assert preview["dry_run"] and len(preview["imported"])==1 and "id" not in preview["imported"][0]
+                    plan["dry_run"]=False
+                    applied=seed_api("POST","/backup/import",plan,csrf)
+                    restored_id=applied["imported"][0]["id"]
+                    assert restored_id!=source["source_id"]
+                    restored=seed_api("GET",f"/profiles/{restored_id}")
+                    assert restored["name"]==original["name"] and restored["version"]==original["version"]
+                    assert restored["config_toml"]==original["config_toml"] and not restored["enabled"] and not restored["auto_start"]
+                    # Replace synthetic placeholder endpoint/token for this
+                    # disposable relay, retaining protocol and transport options.
+                    profile=request(opener,origin,"PATCH",f"/api/v1/profiles/{restored_id}",{"name":restored["name"],"enabled":True,"auto_start":True,"version":restored["version"],"config_toml":toml},csrf,if_match=restored["revision"])
+                    assert profile["id"]==restored_id and profile["enabled"] and profile["auto_start"]
+                    # Review path is exercised on the real data plane before
+                    # moving the same profile to the boot manager.
+                    seed_api("POST",f"/profiles/{restored_id}/start",{},csrf)
+                    eventually(forward,timeout=60)
+                    seed_api("POST",f"/profiles/{restored_id}/stop",{},csrf)
+                    eventually(lambda:not forward(),timeout=40)
+                    print("PASS source account export imported disabled under dedicated account, reviewed and explicitly enabled",flush=True)
+                else:
+                    profile=seed_api("POST","/profiles",{"name":"Private boot fixture","enabled":True,"auto_start":True,"version":VERSION,"config_toml":toml},csrf)
                 profile_id=profile["id"];terminate(seed);seed=None
                 # Simulate a boot where the remote server/network is not ready yet.
                 # This profile explicitly enables official frpc initial retry.

@@ -61,7 +61,12 @@ The machine installer does **not** automatically remove old per-user
 installations. Before using it, in every account that previously installed
 v0.1.0, export a backup, disable login-autostart, stop connections and quit,
 then uninstall that per-user application. Preserve its user profile. The new
-machine package uses the same per-user profile directory. The native migration
+machine package uses the same per-user profile directory. There are two supported migration paths:
+
+1. **Existing dedicated standard account:** keep the same Windows user profile, export a backup, stop/disable login startup, uninstall old per-user package, install the protected machine package, then review saved profiles in that same account before enrollment.
+2. **Daily/admin account to new dedicated standard account:** export a full profile backup while signed into the source account; it may contain FRP tokens, so transfer it privately (never share publicly). Stop all old connections, disable the old login startup and quit. Sign into the dedicated standard user, install the needed official frpc versions, preview/import the backup, and verify imported profiles have new IDs and are disabled with auto-start off. Review server addresses, credentials and local services; explicitly enable each chosen profile and its auto-start only after verifying normal forwarding. Do not share/copy the old private endpoint descriptor, runtime directory, credentials database or instance locks across accounts. Remove the temporary backup after migration.
+
+The native fixture exports a real, synthetic profile from the immutable v0.1.0 binary under the source account, stops that process, transfers only the synthetic backup to the dedicated account, imports it disabled, checks profile equivalence, edits test endpoints and explicitly enables auto-start, then verifies the registered task's real FRP relay. No real user data is involved. The native migration
 fixture checks the immutable public v0.1.0 package, actual old/new GUI launch,
 uninstall/install, and profile sentinel preservation; it is not a substitute
 for backing up real configurations. Do not run old and new managers concurrently.

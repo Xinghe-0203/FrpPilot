@@ -1,6 +1,6 @@
 # Native disposable GitHub runner only: verify the documented v0.1.0
 # per-user uninstall -> per-machine install migration. No production install.
-param([Parameter(Mandatory=$true)][ValidateSet('x64','arm64')][string]$Arch)
+param([Parameter(Mandatory=$true)][ValidateSet('x64','arm64')][string]$Arch,[Parameter(Mandatory=$true)][string]$ExportBackup)
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows'){throw 'Disposable hosted Windows migration fixture only.'}
 $expected=if($Arch -eq 'arm64'){'65f1d3b0512ce44e275724e0c24d9d477692df92c8d192825ef8e100e573ef05'}else{'7ef6c3d60e90546a5f7067076d011951dfe029ecfc8e6c1b00cb5a0dab2a4174'}
@@ -23,6 +23,8 @@ try {
     if(-not $disable.WaitForExit(90000) -or $disable.ExitCode -ne 0){throw 'Legacy login startup disable failed.'}
     if(-not(Test-Path -LiteralPath $data -PathType Container)){throw 'Legacy profile was not created.'}
     Set-Content -LiteralPath $marker -Value 'legacy-profile-preserved'
+    & python tests/windows_cross_account_export.py --pilot (Join-Path $dest 'frp-pilot.exe') --out $ExportBackup
+    if($LASTEXITCODE -ne 0){throw 'Legacy cross-account profile export failed.'}
     $u=Start-Process (Join-Path $dest 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
     if($u.ExitCode -ne 0 -or (Test-Path -LiteralPath $exe)){throw 'Legacy uninstall failed.'}
     if(-not(Test-Path -LiteralPath $marker -PathType Leaf) -or (Get-Content -LiteralPath $marker -Raw).Trim() -cne 'legacy-profile-preserved'){throw 'Legacy uninstall removed user profile.'}
