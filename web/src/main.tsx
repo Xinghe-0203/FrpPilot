@@ -35,7 +35,6 @@ import {
 } from "lucide-react";
 import {
   api,
-  exportText,
   ApiError,
   enc,
   date,
@@ -50,20 +49,20 @@ import {
   type Health,
   type Metrics,
   type MetricSettings,
-  type Log,
   type TelemetrySettings,
   type BatchAction,
   type BatchReport,
   type BatchResponse,
 } from "./api";
 import { defaultToml, readConfig, writeConfig, setProxyType } from "./config";
+import {RuntimeStore,useRuntimeRows} from "./runtime-store";
+import {LogWorkspace,type LogPreferences} from "./log-workspace";
 import {ConfigPage} from "./config-page";
 import {
   connectionCounts,
   connectionFilterOptions,
   filterConnections,
   redactDiagnostic,
-  safeLogText,
   type ConnectionFilter,
 } from "./operations";
 import {
@@ -119,20 +118,22 @@ const nav = [
 type Page = (typeof nav)[number][0];
 type EditorSelection={id?:string;input:Input;focusProxy?:string;revision?:string};
 const StableProfileEditor=React.memo(ProfileEditor);
-const LogLine=React.memo(function LogLine({timestamp,level,message}:Log){
-  return (
-    <div className={"log-line log-"+level.toLowerCase().replace(/[^a-z]/g,"")}>
-      <span className="muted">{date(timestamp)}</span> [{level}] {redactDiagnostic(message)}
-    </div>
-  );
-});
 function App() {
   const foreground=usePageVisible();
+  const [runtimeStore]=useState(()=>new RuntimeStore());
+  const logPrefs=useRef<LogPreferences>({search:"",level:"all",follow:false,paused:false});
+  const leaveConfig=useRef<null|(()=>boolean)>(null);
   const [effects,setEffects]=useState(()=>localStorage.getItem("visualEffects")??"auto");
   const refreshSequence=useRef(0),authEpoch=useRef(0),actionLock=useRef(false);
   const metricDraftVersion=useRef(0);
   const refreshFlight=useRef<{controller:AbortController;run:Promise<void>}|null>(null);
   const statusFlight=useRef<AbortController|null>(null);
+  // Keep only a non-secret identity when a different client deletes a
+  // profile while the raw editor still owns an unsaved draft.
+  const [draftAnchor,setDraftAnchor]=useState<Profile|null>(null);
+  const noteDraft=useCallback((id:string,name:string,dirty:boolean)=>{
+    setDraftAnchor(old=>dirty?(old?.id===id?old:{id,name,enabled:false,auto_start:false,version:""}):old?.id===id?null:old);
+  },[]);
   const [selectedProfileId, setSelectedProfileId] = useState("");
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
   const [batchSelected, setBatchSelected] = useState<string[]>([]),
@@ -158,7 +159,6 @@ function App() {
     [menu, setMenu] = useState(false),
     [notice, setNotice] = useState<Notice | null>(null),
     [profiles, setProfiles] = useState<Profile[]>([]),
-    [runtime, setRuntime] = useState<Runtime[]>([]),
     [installed, setInstalled] = useState<Version[]>([]),
     [catalogLoaded, setCatalogLoaded] = useState(false),
     [catalogError, setCatalogError] = useState(""),
@@ -175,14 +175,6 @@ function App() {
       detail: string;
       run: () => Promise<void>;
     } | null>(null),
-    [selectedLog, setSelectedLog] = useState(""),
-    [logs, setLogs] = useState<Log[]>([]),
-    [logError, setLogError] = useState(""),
-    [logSearch, setLogSearch] = useState(""),
-    [logLevel, setLogLevel] = useState("all"),
-    [logRefresh,setLogRefresh] = useState(0),
-    [logPaused, setLogPaused] = useState(false),
-    [logFollow, setLogFollow] = useState(false),
     [query, setQuery] = useState(""),
     [filter, setFilter] = useState<ConnectionFilter>("all"),
     [connectionPage, setConnectionPage] = useState(0),
@@ -213,18 +205,15 @@ function App() {
       new_password: "",
       confirmation: "",
     });
-  const media = useRef(window.matchMedia("(prefers-color-scheme: dark)"));
+  const [media] = useState(()=>window.matchMedia("(prefers-color-scheme: dark)"));
   const mounted = useRef(true);
   const catalogInFlight = useRef<{
     run: Promise<void>;
     signal?: AbortSignal;
   } | null>(null);
   const lastVersionStatus = useRef("");
-  const lastLogRead=useRef({id:"",refresh:-1});
-  const currentLog=useRef(selectedLog);currentLog.current=selectedLog;
   const navToggle = useRef<HTMLButtonElement>(null),
-    navClose = useRef<HTMLButtonElement>(null),
-    logBox = useRef<HTMLDivElement>(null);
+    navClose = useRef<HTMLButtonElement>(null);
   useEffect(()=>{
     localStorage.setItem("visualEffects",effects);
     document.documentElement.dataset.effects=(effects==="reduced"||(effects==="auto"&&health?.mode==="desktop"))?"reduced":"full";
@@ -258,13 +247,13 @@ function App() {
     const apply = () =>
       (document.documentElement.dataset.theme =
         theme === "system"
-          ? media.current.matches
+          ? media.matches
             ? "dark"
             : "light"
           : theme);
     apply();
     localStorage.setItem("theme", theme);
-    const m = media.current;
+    const m = media;
     m.addEventListener("change", apply);
     return () => m.removeEventListener("change", apply);
   }, [theme]);
@@ -279,17 +268,17 @@ function App() {
   const resetSession = () => {
     authEpoch.current++;refreshSequence.current++;refreshFlight.current?.controller.abort();statusFlight.current?.abort();actionLock.current=false;batchLock.current=false;setWorking("");setBatchPending(null);
     setToken();setSession({authenticated:false,setup_required:false});
-    setProfiles([]);setRuntime([]);setInstalled([]);setCatalogLoaded(false);
+    setProfiles([]);runtimeStore.replace([]);setInstalled([]);setCatalogLoaded(false);
     setCatalogError("");setHealth(null);lastVersionStatus.current="";setVersionProblems(null);setProblemError("");setProblemBusy(false);
-    setMetrics(null);setSamples([]);setLogs([]);setLogError("");
+    setMetrics(null);setSamples([]);logPrefs.current={search:"",level:"all",paused:false,follow:false};
     setTelemetrySettings(null);setTelemetrySettingsError("");
     // Never resurrect plaintext configuration, password fields or stale confirmations
     // from a previous login when a new session starts.
     setEditor(null);setConfirm(null);setPassword("");setPasswordChange({old_password:"",new_password:"",confirmation:""});
     setMetricConfig({server_url:"",username:""});setMetricCheck(null);setNotice(null);
-    setSelectedProfileId("");setSelectedLog("");setBatchSelected([]);setBatchReport(null);
+    setSelectedProfileId("");setDraftAnchor(null);setBatchSelected([]);setBatchReport(null);
     setPage("overview");setMenu(false);setLoadError("");setLoading(true);
-    setQuery("");setFilter("all");setConnectionPage(0);setLogSearch("");setLogLevel("all");setLogPaused(false);setServerProxySearch("");setServerProxyPage(0);setReleaseSearch("");setReleasePage(0);
+    setQuery("");setFilter("all");setConnectionPage(0);setServerProxySearch("");setServerProxyPage(0);setReleaseSearch("");setReleasePage(0);
   };
   const unauthorized = (e: unknown) => {
     if (e instanceof ApiError && e.status === 401) { resetSession(); return true; }
@@ -349,7 +338,7 @@ function App() {
           ]);
           if (signal?.aborted||epoch!==authEpoch.current) return;
           setInstalled(x=>sameSnapshot(x,v));
-          setHealth(h);setServiceMode(h.mode??"web");
+          setHealth(old=>sameSnapshot(old,h));setServiceMode(h.mode??"web");
           setCatalogLoaded(true);
           setCatalogError("");
         } catch (e) {
@@ -389,7 +378,7 @@ function App() {
           ]);
           if(!current())return;
           setProfiles(old=>sameSnapshot(old,p));
-          setRuntime(old=>sameSnapshot(old,r));
+          runtimeStore.replace(r);
           setLoadError("");
           // Status refresh is independently single-flight: a slow optional
           // install observation must not hold process-state polling hostage.
@@ -460,7 +449,7 @@ function App() {
       try {
         const m = await api<Metrics>("/metrics", "GET", undefined, ctrl.signal);
         if (ctrl.signal.aborted) return;
-        setMetrics(m);
+        setMetrics(old=>sameSnapshot(old,m));
         const a = sum(m, "traffic_in_bytes"),
           b = sum(m, "traffic_out_bytes");
         if (a !== null && b !== null && m.sampled_at) {
@@ -475,7 +464,7 @@ function App() {
                 ? s
                 : [...s.slice(-59), { t, input: a, output: b }],
             );
-        } else setSamples([]);
+        } else setSamples(old=>old.length?[]:old);
       } catch (e) {
         if (!ctrl.signal.aborted) {
           setMetrics(null);
@@ -536,47 +525,8 @@ function App() {
     }
   }, [page, session?.authenticated]);
   useEffect(() => {
-    if (!session?.authenticated || page !== "logs" || !selectedLog) {
-      setLogs([]);lastLogRead.current={id:"",refresh:-1};
-      return;
-    }
-    if(!foreground)return;
-    const previous=lastLogRead.current;
-    if(previous.id!==selectedLog){setLogs([]);setLogError("");}
-    if(logPaused&&previous.id===selectedLog&&previous.refresh===logRefresh)return;
-    lastLogRead.current={id:selectedLog,refresh:logRefresh};
-    const ctrl = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const run = async () => {
-      try {
-        const v = await api<Log[]>(
-          "/profiles/" + enc(selectedLog) + "/logs",
-          "GET",
-          undefined,
-          ctrl.signal,
-        );
-        if (!ctrl.signal.aborted) {
-          setLogs(old=>sameSnapshot(old,v.slice(-300)));
-          setLogError("");
-        }
-      } catch (e) {
-        if (!ctrl.signal.aborted&&!unauthorized(e)) setLogError(String(e));
-      }
-      if (!ctrl.signal.aborted && !logPaused) timer = setTimeout(run, 2500);
-    };
-    void run();
-    return () => {
-      ctrl.abort();
-      clearTimeout(timer);
-    };
-  }, [page, selectedLog, session?.authenticated, logPaused,logRefresh,foreground]);
-  useEffect(() => {
     localStorage.setItem("metricsInterval", String(sampling));
   }, [sampling]);
-  useEffect(() => {
-    if (logFollow && logBox.current)
-      logBox.current.scrollTop = logBox.current.scrollHeight;
-  }, [logs, logFollow]);
   useEffect(() => {
     if (!menu) return;
     navClose.current?.focus();
@@ -605,10 +555,8 @@ function App() {
     setConnectionPage(0);
   }, [query, filter, page]);
   useEffect(() => {
-    if (!profiles.some((p) => p.id === selectedLog))
-      setSelectedLog(profiles[0]?.id ?? "");
-    setSelectedProfileId(current=>profiles.some(p=>p.id===current)?current:profiles[0]?.id??"");
-  }, [profiles, selectedLog]);
+    setSelectedProfileId(current=>profiles.some(p=>p.id===current)||(page==="config"&&draftAnchor?.id===current)?current:profiles[0]?.id??"");
+  }, [profiles,page,draftAnchor]);
   useEffect(() => {
     const ids = new Set(profiles.map((p) => p.id));
     setBatchSelected((old) => {
@@ -721,7 +669,7 @@ function App() {
   }
   async function applyProfile(id:string,input:Input,revision?:string){
     if(!revision)throw Error("配置版本未知，请关闭编辑器，刷新后重新编辑。");
-    const active=runtime.some(r=>r.profile_id===id&&r.state==="running");
+    const active=runtimeStore.get(id)?.state==="running";
     if(!active){const epoch=authEpoch.current;const row=await api<Profile>("/profiles/"+enc(id),"PATCH",input,undefined,revision);publishSavedProfile(row,epoch);return "连接配置已保存"}
     if(!window.confirm("客户端正在运行。应用配置需先验证，然后停止并重启客户端，现有连接将短暂中断。继续？"))throw Error("已取消应用配置");
     const epoch=authEpoch.current;
@@ -757,7 +705,7 @@ function App() {
     action(
       cmd + p.id,
       async () => {const epoch=authEpoch.current;const result=await api<Runtime>("/profiles/" + enc(p.id) + "/" + cmd, "POST");
-        if(epoch===authEpoch.current && result?.profile_id===p.id){refreshSequence.current++;setRuntime(old=>old.some(r=>r.profile_id===p.id)?old.map(r=>r.profile_id===p.id?result:r):[...old,result]);}
+        if(epoch===authEpoch.current && result?.profile_id===p.id){refreshSequence.current++;runtimeStore.publish(result);}
       },
       {
         start: "已提交启动请求；以进程状态为准",
@@ -765,6 +713,10 @@ function App() {
         restart: "已提交重启请求",
       }[cmd] ?? "操作成功",
     );
+  const selectedExisting=profiles.find(p=>p.id===selectedProfileId);
+  const orphaned=page==="config"&&!selectedExisting&&draftAnchor?.id===selectedProfileId?draftAnchor:null;
+  const workspaceProfile=selectedExisting??orphaned??profiles[0];
+  const runtime=useRuntimeRows(runtimeStore,page==="profiles"||page==="overview"?"all":page==="config"||page==="proxies"?"one":"none",workspaceProfile?.id??"");
   const runtimeIndex=useMemo(()=>new Map(runtime.map(r=>[r.profile_id,r])),[runtime]);
   const rt=(p:Profile)=>runtimeIndex.get(p.id);
   const metricAvailable = metrics?.source === "frps_prometheus";
@@ -788,31 +740,9 @@ function App() {
     Math.max(0, Math.ceil(filteredProfiles.length / pageSize) - 1),
   );
   const visibleProfiles=useMemo(()=>filteredProfiles.slice(safePage*pageSize,(safePage+1)*pageSize),[filteredProfiles,safePage]);
-  const workspaceProfile=profiles.find(p=>p.id===selectedProfileId)??profiles[0];
   const [profileRevision,setProfileRevision]=useState(0);
   const selectedProfile=workspaceProfile;
   const detailOutsidePage=!!selectedProfile&&!visibleProfiles.some(p=>p.id===selectedProfile.id);
-  const visibleLogs = useMemo(()=>logs.filter(
-    (l) =>
-      (logLevel === "all" || l.level.toLowerCase() === logLevel) &&
-      (l.message + " " + l.level)
-        .toLowerCase()
-        .includes(logSearch.trim().toLowerCase()),
-  ),[logs,logLevel,logSearch]);
-  const availableLevels=useMemo(()=>[...new Set(logs.map(l=>l.level.toLowerCase()))].sort(),[logs]);
-  // Preserve React element identity across independent process polls and
-  // input edits. Only redraw/redact logs when their visible snapshot changes.
-  const logRows=useMemo(()=>{
-    const counts=new Map<string,number>();
-    return visibleLogs.map(l=>{
-      // Timestamp+ordinal (not message text) avoids putting secrets in
-      // React keys. A sliding ring buffer keeps surviving rows mounted.
-      const k=String(l.timestamp);
-      const occurrence=(counts.get(k)??0)+1;
-      counts.set(k,occurrence);
-      return <LogLine key={k+"-"+occurrence} timestamp={l.timestamp} level={l.level} message={l.message}/>;
-    });
-  },[visibleLogs]);
   const profileOptions=useMemo(()=>profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>),[profiles]);
   // Stable editor props prevent dashboard status changes from re-rendering a
   // large controlled editor. Save still uses the latest lifecycle functions
@@ -832,26 +762,6 @@ function App() {
   const saveEditor=useCallback(async(v:Input)=>{
     if(editor)await saveEditorRef.current(editor,v);
   },[editor]);
-  const copyOrSaveLogs = async (save: boolean) => {
-    try {
-      const text = safeLogText(visibleLogs);
-      if (save) {
-        await exportText("frp-pilot-diagnostics.txt",text,health?.mode==="desktop");
-      } else if (navigator.clipboard) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        throw Error("当前浏览器不支持安全剪贴板，请使用下载日志");
-      }
-      setNotice({
-        kind: "success",
-        text: save
-          ? "已提交脱敏日志下载，请检查保存结果后再分享"
-          : "已复制脱敏诊断日志，请检查后再分享",
-      });
-    } catch (e) {
-      setNotice({ kind: "error", text: String(e) });
-    }
-  };
   const verifyMetrics = async () => {
     setMetricTesting(true);
     setMetricCheck(null);
@@ -865,7 +775,15 @@ function App() {
       setMetricTesting(false);
     }
   };
+  // V1 starts each new workspace at the heading. Never reset scroll for
+  // process polling, filtering, or switching the profile within a page.
+  React.useLayoutEffect(()=>{window.scrollTo(0,0)},[page]);
+  function chooseProfile(id:string) {
+    if(id!==workspaceProfile?.id && page==="config" && leaveConfig.current && !leaveConfig.current())return false;
+    setSelectedProfileId(id);return true;
+  }
   function go(p: Page) {
+    if(page==="config" && page!==p && leaveConfig.current && !leaveConfig.current())return;
     setPage(p);
     setMenu(false);
     setNotice(null);
@@ -957,7 +875,7 @@ function App() {
             <X size={16} />
           </button>
         </div>
-        {profiles.length > 0 && (
+        {(profiles.length > 0 || orphaned) && (
           <div className="sidebar-profile">
             <label htmlFor="quick-profile">快速定位配置</label>
             <select
@@ -966,14 +884,14 @@ function App() {
               onChange={(e) => {
                 const target = e.target.value;
                 if (!target) return;
-                setSelectedProfileId(target);
-                setQuery(target);
-                setFilter("all");
+                if(!chooseProfile(target))return;
+                if(page!=="overview"&&page!=="proxies"&&page!=="config"&&page!=="logs"){setQuery(target);setFilter("all");}
                 setInspectorTab("overview");
-                if(page!=="proxies"&&page!=="config")go("profiles");
+                if(page!=="overview"&&page!=="proxies"&&page!=="config"&&page!=="logs")go("profiles");
               }}
             >
               <option value="">选择配置</option>
+              {orphaned&&<option value={orphaned.id} disabled>{orphaned.name}（已删除）</option>}
               {profileOptions}
             </select>
           </div>
@@ -1112,6 +1030,20 @@ function App() {
                 </Button>
               }
             />
+            {workspaceProfile && <section className="connection-hero" aria-label="当前连接">
+              <div className="connection-hero-main">
+                <span className="connection-hero-label">当前连接</span>
+                <h2 className="connection-hero-title">{workspaceProfile.name}</h2>
+                <div className="connection-hero-meta">
+                  <span className="mono">{profileEndpoint(workspaceProfile)}</span>
+                  <ProcessStatus state={rt(workspaceProfile)?.state}/><Status runtime={rt(workspaceProfile)}/>
+                </div>
+              </div>
+              <div className="connection-hero-actions actions">
+                <Button kind="primary" disabled={!!working||loading||!!loadError||!canOperate(workspaceProfile,rt(workspaceProfile),"start")} onClick={()=>void command(workspaceProfile,"start")}><Play size={16}/>启动连接</Button>
+                <Button disabled={!!working||loading||!!loadError||!canOperate(workspaceProfile,rt(workspaceProfile),"stop")} onClick={()=>void command(workspaceProfile,"stop")}><Square size={16}/>停止连接</Button>
+              </div>
+            </section>}
             <div className="overview-grid">
               <section className="card usage-card">
                 <div className="card-top">
@@ -1534,7 +1466,7 @@ function App() {
                         </Button>
                         <Button
                           onClick={() => {
-                            setSelectedLog(p.id);
+                            setSelectedProfileId(p.id);
                             go("logs");
                           }}
                         >
@@ -1742,10 +1674,10 @@ function App() {
         )}
         {(page==="proxies"||page==="config")&&<>
           <Head title={page==="proxies"?"代理管理":"配置文件"} detail={page==="proxies"?"按连接管理代理、检测 TCP 握手、编辑与启停。":"查看脱敏配置、导入、编辑和导出完整 TOML。"}/>
-          <Card title="选择客户端" action={<div className="actions">{workspaceProfile&&<>
+          <Card title="选择客户端" action={<div className="actions">{workspaceProfile&&!orphaned&&<>
             <Button disabled={!!working||!workspaceProfile.enabled||["running","starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"start")}><Play size={15}/>启动客户端</Button>
-            <Button disabled={!!working||!["running","starting","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"stop")}><Square size={15}/>停止客户端</Button></>}<Button onClick={create}><Plus size={15}/>新建配置</Button></div>}><Field label="当前配置"><select value={workspaceProfile?.id??""} onChange={e=>setSelectedProfileId(e.target.value)}>{profileOptions}</select></Field></Card>
-          {workspaceProfile&&page==="config"&&<ConfigPage desktop={health?.mode==="desktop"} key={workspaceProfile.id} profile={workspaceProfile} runtime={rt(workspaceProfile)} onSaved={async()=>{void refresh();setProfileRevision(x=>x+1)}}/>}
+            <Button disabled={!!working||!["running","starting","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"stop")}><Square size={15}/>停止客户端</Button></>}<Button onClick={create}><Plus size={15}/>新建配置</Button></div>}><Field label="当前配置"><select value={workspaceProfile?.id??""} onChange={e=>chooseProfile(e.target.value)}>{orphaned&&<option value={orphaned.id} disabled>{orphaned.name}（已删除）</option>}{profileOptions}</select></Field></Card>
+          {workspaceProfile&&page==="config"&&<ConfigPage missing={!!orphaned} onDraftChange={noteDraft} leaveGuard={leaveConfig} desktop={health?.mode==="desktop"} key={workspaceProfile.id} profile={workspaceProfile} runtime={rt(workspaceProfile)} onSaved={async()=>{void refresh();setProfileRevision(x=>x+1)}}/>}
           {workspaceProfile&&page==="proxies"&&<Card title="代理工作区" subtitle="运行中修改代理需确认重启；转换状态期间禁止修改。">
             <div className="proxy-quick-add">{["tcp","udp","http","https","stcp","xtcp","sudp","tcpmux"].map(t=><Button key={t} disabled={!!working||["starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void edit(workspaceProfile,undefined,t)}><Plus size={15}/>{t.toUpperCase()}</Button>)}</div>
             <ProfileProxyManager key={workspaceProfile.id+"-"+profileRevision} id={workspaceProfile.id} runtime={rt(workspaceProfile)} globalBusy={!!working} onBusy={v=>setWorking(v?"proxy":"")} onRefresh={()=>refresh()} onEdit={name=>void edit(workspaceProfile,name)} onDelete={(name,revision)=>{if(!window.confirm("删除代理 "+name+"？"))return;void action("delete-proxy",async()=>{const p=await api<Profile>("/profiles/"+enc(workspaceProfile.id));if(p.revision!==revision)throw Error("配置已在其他窗口修改，请刷新并重新检查后操作。");const c=readConfig(p.config_toml??"");c.proxies=c.proxies.filter((q:any)=>q.name!==name);if(Array.isArray(c.start)){const prior=c.start;c.start=prior.filter((q:any)=>q!==name);if(prior.length&&!c.start.length)c.start=["__frp_pilot_no_proxy__"];}const outcome=await applyProfile(p.id,{name:p.name,version:p.version,enabled:p.enabled,auto_start:p.auto_start,config_toml:writeConfig(c)},revision);setProfileRevision(x=>x+1);if(outcome.includes("失败"))throw Error(outcome)},"代理已删除")}}/>
@@ -1981,118 +1913,7 @@ function App() {
             </div>
           </>
         )}
-        {page === "logs" && (
-          <>
-            <Head
-              title="运行日志"
-              detail="查看客户端运行日志，定位配置、认证及网络问题。"
-            />
-            <Card
-              title="日志查看器"
-              subtitle={
-                logPaused
-                  ? "已暂停自动轮询，当前日志快照保持不变。"
-                  : "自动轮询，每次仅展示服务返回的日志内容。"
-              }
-              action={
-                <Badge>
-                  {visibleLogs.length} / {logs.length} 条记录
-                </Badge>
-              }
-            >
-              <div className="form-grid" style={{ marginBottom: 14 }}>
-                <Field label="客户端">
-                  <select
-                    value={selectedLog}
-                    onChange={(e) => {
-                      setSelectedLog(e.target.value);
-                      setLogs([]);
-                      setLogPaused(false);
-                      setLogLevel("all");
-                    }}
-                  >
-                    <option value="">选择连接</option>
-                    {profileOptions}
-                  </select>
-                </Field>
-                <Field label="搜索日志">
-                  <input
-                    type="search"
-                    placeholder="输入关键词或级别"
-                    value={logSearch}
-                    onChange={(e) => setLogSearch(e.target.value)}
-                  />
-                </Field>
-                <Field label="日志级别">
-                  <select
-                    value={logLevel}
-                    onChange={(e) => setLogLevel(e.target.value)}
-                  >
-                    <option value="all">全部级别</option>
-                    {availableLevels.map((x) => (
-                      <option key={x} value={x}>
-                        {x.toUpperCase()}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <div className="fieldrow">
-                  <label className="check">
-                    <input
-                      type="checkbox"
-                      checked={logFollow}
-                      onChange={(e) => setLogFollow(e.target.checked)}
-                    />
-                    <strong>跟随最新日志</strong>
-                  </label>
-                  <Button disabled={!selectedLog} onClick={()=>setLogRefresh(x=>x+1)}>立即刷新</Button>
-                  <Button kind="danger" disabled={!selectedLog||!!working} onClick={()=>{if(!window.confirm("清空当前客户端的日志缓冲区？"))return;void action("clear-logs",async()=>{const id=selectedLog;await api("/profiles/"+enc(id)+"/logs/clear","POST");if(currentLog.current===id){setLogs([]);setLogRefresh(x=>x+1)}},"当前客户端日志已清空")}}>清空日志</Button>
-                  <Button
-                    kind={logPaused ? "primary" : ""}
-                    onClick={() => setLogPaused(!logPaused)}
-                  >
-                    {logPaused ? "继续轮询" : "暂停轮询"}
-                  </Button>
-                </div>
-              </div>
-              {logError && <div className="banner error">{logError}</div>}
-              <div
-                ref={logBox}
-                className="log-box"
-                tabIndex={0}
-                role="region"
-                aria-label="运行日志"
-              >
-                {visibleLogs.length ? (
-                  logRows
-                ) : (
-                  <span className="muted">
-                    {logs.length ? "没有匹配的日志记录。" : "没有日志记录。"}
-                  </span>
-                )}
-              </div>
-              <div className="actions" style={{ marginTop: 14 }}>
-                <Button
-                  disabled={!visibleLogs.length}
-                  onClick={() => void copyOrSaveLogs(false)}
-                >
-                  <Copy size={15} />
-                  复制脱敏日志
-                </Button>
-                <Button
-                  disabled={!visibleLogs.length}
-                  onClick={() => void copyOrSaveLogs(true)}
-                >
-                  <CloudDownload size={15} />
-                  下载脱敏日志
-                </Button>
-              </div>
-              <p className="small muted" style={{ marginTop: 10 }}>
-                自动移除常见凭据字段，但无法识别任意自由文本中的秘密；分享前请检查域名、地址和其他隐私信息。
-              </p>
-            </Card>
-          </>
-        )}
+        {page === "logs" && <LogWorkspace selectedLog={workspaceProfile?.id??""} setSelectedLog={setSelectedProfileId} profileOptions={profileOptions} preferences={logPrefs} desktop={desktopMode} action={action} unauthorized={unauthorized} setNotice={setNotice} working={!!working}/>}
         {page === "settings" && (
           <>
             <Head
@@ -2192,7 +2013,7 @@ function App() {
                       </a>
                     </div>
                     <p className="small muted" style={{ marginTop: 8 }}>
-                      {health.platform.toLowerCase()==="windows"?"Windows 支持登录后或登录前开机任务；请在本机设置中核对真实登记、后台状态，并明确停止后台连接。":"桌面模式支持登录后启动；Windows 登录前任务不适用于 Linux，Linux Web 版可使用系统服务。"}
+                      {health.platform.toLowerCase()==="windows"?"“登录后打开桌面”只在用户登录后生效。“未登录时后台运行”是单独的开机计划任务：需要受保护的计算机级安装、管理员登记独立标准账户，并在需要的配置中启用“服务启动时自动运行”。它不会在登录屏幕打开窗口。":"桌面模式支持登录后启动；Windows 登录前任务不适用于 Linux，Linux Web 版可使用系统服务。"}
                     </p>
                   </Card>
                 </div>

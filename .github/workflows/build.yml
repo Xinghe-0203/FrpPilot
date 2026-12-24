@@ -183,6 +183,9 @@ jobs:
           printf 'CHROMIUM=%s\nPILOT_BINARY=%s\nSCREENSHOT_DIR=%s\n' "$CHROMIUM" "$PILOT_BINARY" "$SCREENSHOT_DIR" >> "$GITHUB_ENV"
           python web/tests/browser_fixture.py
           python web/tests/browser_input_resilience.py
+          python web/tests/browser_reading_position.py
+          python web/tests/browser_toml_draft_safety.py
+          python web/tests/browser_active_profile.py
           python web/tests/browser_desktop_session.py
           python web/tests/perf_state_bench.py
           python web/tests/browser_editor_performance.py

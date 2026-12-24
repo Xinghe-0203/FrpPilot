@@ -15,6 +15,16 @@
 
 ![FRP Pilot 实际运行总览](docs/screenshots/overview.png)
 
+<details>
+<summary>V1 交互体验重构（开发分支实测，尚未正式发行）</summary>
+
+参考旧版 Frpc-desktop V1.0.1 的侧栏、当前配置和快捷启停体验，保留 Rust 管理器、Tauri 桌面壳和 TypeScript。以下为 Linux Chromium 中重构界面使用真实官方 frpc/frps 的隔离回环测试，TLS、压缩和加密启用，流量为测试实际观测；不代表 Windows WebView2 手感或登录前真实冷启动已验收。
+
+![当前连接与流量总览](docs/screenshots/v1-experience-overview.png)
+![代理管理](docs/screenshots/v1-experience-proxies.png)
+
+</details>
+
 ## 下载与安装
 
 从下表选择系统和 CPU 架构。下载后用同版本 [SHA256SUMS](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/SHA256SUMS) 校验；Windows 安装程序未作 Authenticode 签名。安装不需要 Rust、Node.js 或 Go。

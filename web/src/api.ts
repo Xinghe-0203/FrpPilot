@@ -163,12 +163,15 @@ export async function api<T>(
   }
 }
 export const enc = encodeURIComponent;
+// Constructing an Intl formatter for every line causes long tasks when a log
+// view opens. Use the same locale/options for every timestamp in this session.
+const logDate=new Intl.DateTimeFormat("zh-CN",{year:"numeric",month:"numeric",day:"numeric",hour:"numeric",minute:"numeric",second:"numeric",hour12:false});
 export function date(v: number | string | null | undefined) {
   if (v === null || v === undefined) return "—";
   const d = new Date(typeof v === "number" && v < 100000000000 ? v * 1000 : v);
   return Number.isNaN(d.valueOf())
     ? "—"
-    : d.toLocaleString("zh-CN", { hour12: false });
+    : logDate.format(d);
 }
 export function size(v: number | null | undefined) {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";

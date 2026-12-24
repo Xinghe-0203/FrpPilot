@@ -1,6 +1,25 @@
-# Dedicated standard account Windows boot enrollment (candidate)
+# Windows 开机后、登录前启动连接（独立标准账户）
 
 **Shipped in [v1.0.0](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.0); independent no-login cold boot remains unverified on both x64 and ARM64.** Native Session 0 demand-start is not a power-cycle test. v0.1.0 did not include this feature.
+
+## 我该选哪一种启动方式？
+
+| 目标 | 选哪一项 | 应看到什么 |
+| --- | --- | --- |
+| 登录自己的 Windows 账户后打开托盘和管理器 | 「系统启动设置 → 登录后启动」 | 登录时出现托盘。停在 Windows 登录屏幕时，这项不会启动连接。 |
+| 开机后无人登录也要运行隧道 | 「系统启动设置 → 开机启动（登录前）」 | **后台管理器**由计划任务启动；桌面窗口不会出现在登录屏幕。需再为每条目标配置开启自动启动。 |
+
+两种方式互斥。不需要无人值守时，选第一项即可。下面的设置只适用于第二项，先在隔离测试机验证，不要为测试断开唯一的远程管理路径。
+
+1. **作为专用标准用户准备连接。** 先使用这个本地标准账户登录一次。打开机器级安装的 FRP Pilot，检查所需核心与配置，手动启动并从另一端确认能访问预期服务。目标配置必须同时处于**已启用**、**自动启动**；「自动启动」不是为 Windows 登记任务。完成后停止测试连接并退出桌面管理器。
+2. **由管理员登记。** 在本机管理员 Windows PowerShell（`-NoProfile`）运行下文给出的程序安装目录内登记工具。在 Windows 凭据提示中选择的是**专用标准账户**，不是管理员。程序不会创建账户或修改安全策略。若该账户没有批处理登录权限，或组织策略明确拒绝，请联系管理员或改用登录后启动，勿给整个 Users 组加权。
+3. **回到同一个标准账户启用。** 从托盘打开「系统启动设置」，选择「开机启动（登录前）→ 刷新状态」。初次登记后的任务是**禁用**的。展开「启用前：权限与运行说明」，选择「确认并启用开机任务」。核对任务登记、运行状态和最近运行结果，并从另一端再试一次连接。此时证明的是按需启动，不是冷启动。
+4. **验证无人登录运行。** 在隔离测试机上按[冷启动验收步骤](windows-cold-boot.md)完全关机，由独立设备见证开机；不要登录 Windows 或连接远程桌面，在外部访问预期服务。仅锁屏、退出账户或在计划任务里点「运行」不能替代这一步。
+
+如果显示任务正在运行但服务不通，先检查这条配置是否**已启用且自动启动**、frpc 核心能否运行、frps 及本地目标服务是否可达；不要把管理器的运行状态当成隧道可用。关闭窗口/退出托盘不会停止已登记的独立后台。如需停止当前连接，用「停止当前后台」；如以后也不需要，按下方恢复说明关闭任务，在安装或升级前确认已移除登记。
+
+## Enrollment details
+
 This design removes the per-user encoded-command elevation flow.
 The Windows package is a per-machine install in `C:\Program Files\FRP Pilot`.
 The owner of a boot task is a dedicated standard local user; it is also the
@@ -38,16 +57,10 @@ FRP Pilot boot registrations. Old candidate S4U tasks are not accepted or
 overwritten by this implementation. Redirected user profiles and arbitrary
 install paths are intentionally unsupported.
 
-Acceptance outstanding:
-* Native Windows x64 and ARM64: actual standard-account credential prompt,
-  installed path ownership and action, disabled registration, GUI handoff,
-  Session0 medium token, external FRPS echo, stop/rollback, installer
-  re-run and uninstall.
-* Reject admin/split-token, wrong credentials, cross-account reads,
-  conflicting task (including old S4U), modified or user-writable install
-  path, symlinks/reparse points, concurrent or active task removal.
-* Isolated cold boot verified by independent outside-guest FRPS/client before
-  any interactive login. Hosted demand start does not establish cold boot.
+### v1.0.0 qualification status
+
+- The release build's [Windows x64 job](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51597846854/job/159478999229) and [Windows ARM64 job](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51597846854/job/159478999289) passed scheduled **on-demand** execution in noninteractive Session 0, owner identity, real FRP relay, same-user desktop attachment and task lifecycle checks.
+- Neither job exercised an independently observed power-off boot before any user signed in. Both reported `HOSTED_UIA_UNAVAILABLE` for the actual startup-window click sequence. Treat both checks as outstanding, not as a reason to weaken any security policy. See [the isolated acceptance procedure](windows-cold-boot.md).
 
 Sources:
 - https://learn.microsoft.com/en-us/windows/win32/taskschd/taskfolder-registertaskdefinition
@@ -130,4 +143,4 @@ Hosted product qualification [51499540041](https://github.com/Xinghe-0203/FrpPil
 
 历史候选 e22670ad805472d1348877c6ba66d4b5e6f858a9 [原生验收 51501999395](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51501999395) 四架构全部成功；Windows [x64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51501999395/job/159162607964) 与 [ARM64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51501999395/job/159162608004) 均通过实际已安装受保护登记工具的 SHA-256 绑定、严格任务 ACL、跨账户机器安装/卸载拒绝且文件/任务不变、v0.1.0 实际源账户导出与专用账户禁用导入再显式启用、Session 0 非交互任务真实官方 FRP TLS/加密/压缩 TCP 回环、实际原生桌面认证接管、关闭/停用/重新启用/启动/移除、临时精确账户权利撤销和原生重装卸载。该次证据是调度器按需启动，不是重启或登录前冷启动，也不是启动设置按钮的实际可访问性点击。最终集成提交须重新验收。
 
-The final integration additionally exercises actual native startup-settings accessibility controls when the hosted desktop exposes them. A missing hosted interactive desktop is reported separately, never a successful GUI action. A real isolated no-login cold boot remains mandatory for formal release.
+These historical runs did not verify a full power cycle. See the v1.0.0 qualification status above for the released version; an unavailable hosted desktop is not a passing UI test.

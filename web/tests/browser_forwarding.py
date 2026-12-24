@@ -111,7 +111,7 @@ with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
     page.get_by_role('button',name='暂停轮询').click()
     page.get_by_role('button',name='立即刷新').click()
     page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='清空日志').click()
-    expect(page.get_by_text('当前客户端日志已清空',exact=True)).to_be_visible()
+    expect(page.get_by_text('已清空发起操作时所选客户端的日志',exact=True)).to_be_visible()
     expect(page.get_by_text('没有日志记录。',exact=True)).to_be_visible(timeout=10000)
     page.get_by_role('button',name='设置 / 关于').click()
     page.get_by_role('tab',name='备份与更新').click();expect(page.get_by_role('heading',name='备份与恢复')).to_be_visible()
