@@ -21,11 +21,13 @@ runuser -u pilotbuild -- bash -c '
   export PATH="$HOME/.cargo/bin:$PATH"
   test "$(rustc --print host-tuple)" = "$EXPECTED_MACHINE-unknown-linux-gnu"
   (cd web && npm ci && npm run test && npm run build)
-  cargo test --locked --all-targets
-  cargo build --locked --release
-  python3 packaging/check_runtime.py target/release/frp-pilot
   python3 tests/prepare_ci_fixture.py "$HOME/frp-fixture"
   archive=$(find "$HOME/frp-fixture" -maxdepth 1 -name "*.tar.gz")
+  [[ -f "$archive" ]]
+  export FRP_PILOT_BUNDLED_ARCHIVE="$archive"
+  cargo test --locked --all-targets --features bundled-frp
+  cargo build --locked --release --features bundled-frp
+  python3 packaging/check_runtime.py target/release/frp-pilot
   python3 tests/loopback_e2e.py --archive "$archive" --pilot target/release/frp-pilot
   python3 tests/protocol_e2e.py --archive "$archive" --pilot target/release/frp-pilot
   python3 packaging/prepare.py -
@@ -36,6 +38,9 @@ deb=$(find desktop/target/release/bundle/deb -type f -name '*.deb')
 [[ "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)" ]]
 apt-get install -y "$PWD/$deb"
 cmp target/release/frp-pilot /usr/bin/frp-pilot
+license_path=$(dpkg -L "$(dpkg-deb -f "$deb" Package)" | grep '/FRP-LICENSE.txt$')
+[[ -f "$license_path" ]]
+cmp licenses/FRP-LICENSE.txt "$license_path"
 # Reject new GLIBC ABI needs, including weak references, in all shipped ELF files.
 for binary in /usr/bin/frp-pilot /usr/bin/frp-pilot-desktop; do
   readelf --version-info "$binary" > /tmp/elf-version.txt
@@ -58,6 +63,6 @@ apt-get remove -y "$(dpkg-deb -f "$deb" Package)"
 if command -v frp-pilot-desktop; then exit 1; fi
 cp "$deb" "/out/FRP-Pilot-linux-$ARCH.deb"
 mkdir /tmp/web-package
-cp target/release/frp-pilot packaging/linux/{install-web.sh,uninstall-web.sh,frp-pilot.service,README.md} /tmp/web-package/
+cp target/release/frp-pilot packaging/linux/{install-web.sh,uninstall-web.sh,frp-pilot.service,README.md} licenses/FRP-LICENSE.txt /tmp/web-package/
 tar -C /tmp/web-package -czf "/out/FRP-Pilot-web-linux-$ARCH.tar.gz" .
 (cd /out && sha256sum FRP-Pilot-* > SHA256SUMS)

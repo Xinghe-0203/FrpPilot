@@ -44,6 +44,9 @@
           "libgtk-3-0"
         ]
       }
+    },
+    "resources": {
+      "../licenses/FRP-LICENSE.txt": "FRP-LICENSE.txt"
     }
   },
   "mainBinaryName": "frp-pilot-desktop"

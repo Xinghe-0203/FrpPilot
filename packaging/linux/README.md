@@ -4,7 +4,7 @@ Use the native archive for your architecture. Verify the published SHA256SUMS, e
 
 Use `systemctl --user status frp-pilot.service`, `systemctl --user stop frp-pilot.service` and `journalctl --user -u frp-pilot.service`. The service is per-user, starts at user login, and normally stops on the last logout; a system administrator may deliberately enable lingering for boot startup. Uninstallation intentionally preserves the state directory. Before reinstalling, stop the service. The installer stages both executable and service unit and restores the previous pair if replacement or systemd reload fails. Uninstall also stages rollback copies, waits for service shutdown and preserves prior files/registration on failure (it will not silently restart the service). Do not substitute custom service files at these managed paths; use systemd drop-ins for customization. This installation is separate from the native desktop installation.
 
-The FRP binary is not included in the archive. The manager downloads upstream FRP on first run, subject to its verification requirements and network availability.
+The qualified candidate daemon embeds the pinned verified official FRP v0.72.1 archive. First launch installs the native frpc locally after verification, without GitHub API access. Online update and version selection remain available. FRP-LICENSE.txt accompanies the distribution; the upstream archive license is also retained in the installed version directory.
 
 Reference: [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html), [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html).
 

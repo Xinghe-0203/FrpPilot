@@ -1,7 +1,8 @@
 {
   "bundle": {
     "resources": {
-      "boot-enrollment.ps1": "boot-enrollment.ps1"
+      "boot-enrollment.ps1": "boot-enrollment.ps1",
+      "../licenses/FRP-LICENSE.txt": "FRP-LICENSE.txt"
     },
     "windows": {
       "nsis": {

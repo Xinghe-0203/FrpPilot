@@ -19,6 +19,7 @@ held_profiles=threading.Event()
 release_profiles=threading.Event()
 authenticated=True
 manifest_missing=False
+bundle_mismatch=False
 problem_rows=[{"version":"0.41.0","reason":"fixture invalid bytes","can_quarantine":True,"blocked_by_profiles":False},{"version":"0.40.0","reason":"fixture referenced","can_quarantine":False,"blocked_by_profiles":True}]
 def bump(p):p["revision"]=hashlib.sha256((p.get("revision","")+str(time.time_ns())).encode()).hexdigest()
 class Handler(SimpleHTTPRequestHandler):
@@ -57,7 +58,7 @@ class Handler(SimpleHTTPRequestHandler):
         elif path=='/session': result={'authenticated':authenticated,'csrf_token':'fixture-token' if authenticated else None,'setup_required':False}
         elif path=='/login':authenticated=True;result={'ok':True}
         elif path=='/logout':authenticated=False;result={'ok':True}
-        elif path=='/health': result={'version':'fixture-test','platform':'linux','arch':'x86_64','setup_required':False,'mode':'desktop' if desktop_mode else 'web'}
+        elif path=='/health': result={'version':'fixture-test','platform':'linux','arch':'x86_64','setup_required':False,'mode':'desktop' if desktop_mode else 'web','bundled_core':{'version':'0.72.1','sha256':'fixture-other' if bundle_mismatch else 'fixture','is_latest':False,'verification_source':'bundled_official_archive'}}
         elif path=='/runtime':result=list(runtime.values())
         elif path=='/metrics':result={'source':'fixture','sampled_at':int(time.time()*1000),'proxies':[{'name':f'stress-{i:03d}','status':'online','traffic_in_bytes':i,'traffic_out_bytes':i*2,'current_connections':0} for i in range(250)] if stress_tables else [],'warning':'测试：未设置服务器统计'}
         elif path=='/metrics/settings':result={'server_url':'','username':''}
@@ -92,6 +93,12 @@ class Handler(SimpleHTTPRequestHandler):
         elif path.endswith('/quarantine') and path.startswith('/versions/'):
             version=path.split('/')[2];row=next(p for p in problem_rows if p['version']==version);assert row['can_quarantine'] and not row['blocked_by_profiles'];problem_rows.remove(row);result={'version':version,'status':'quarantined'}
         elif path=='/versions/releases':result=[{'version':'0.72.1','sha256':'fixture','is_latest':True},{'version':'0.50.0','verification_source':'official_manifest_pending','is_latest':False}]+([{'version':f'0.40.{i}','verification_source':'official_manifest_pending'} for i in range(50)] if stress_tables else [])
+        elif path=='/versions/installed':
+            # Simulate the stale empty catalog racing the first fast bundled ready
+            # poll. Returning ready must trigger exactly one fresh local read.
+            if sum(p=='/versions/installed' for _,p in calls)==1:
+                time.sleep(.5);result=[]
+            else:result=[{'version':'0.72.1','sha256':'fixture','installed_at':int(time.time()),'asset_size':500,'is_latest':True}]
         elif path.startswith('/versions/'):result=[{'version':'0.72.1','sha256':'fixture','installed_at':int(time.time()),'asset_size':500,'is_latest':True}]
         elif path=='/profiles/batch':
             items=[]
@@ -145,7 +152,7 @@ class Handler(SimpleHTTPRequestHandler):
         data=json.dumps(result).encode()
         self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
 def main():
-    global desktop_mode,stress_tables,hold_next_profiles,hold_next_patch,authenticated,manifest_missing
+    global desktop_mode,stress_tables,hold_next_profiles,hold_next_patch,authenticated,manifest_missing,bundle_mismatch
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     try:
@@ -158,7 +165,7 @@ def main():
         expect(page.get_by_text('服务已连接',exact=True)).to_be_visible()
         page.wait_for_timeout(5000)
         assert sum(path=='/runtime' for method,path in calls)>=2
-        assert sum(path=='/versions/installed' for method,path in calls)==1, calls
+        assert sum(path=='/versions/installed' for method,path in calls)==2, calls
         page.get_by_role('button',name='新建连接').first.click()
         page.get_by_label('配置名称').fill('测试隧道')
         page.get_by_label('FRP 用户 (user)').fill('fixture-user')
@@ -450,6 +457,7 @@ def main():
         assert panel.get_by_role('row').count()==2
         page.get_by_role('button',name='FRP 版本').click()
         release_panel=page.locator('.card').filter(has=page.get_by_role('heading',name='官方发布版本'))
+        expect(page.get_by_role('button',name='内置 0.72.1 已安装')).to_be_disabled()
         expect(release_panel.get_by_label('搜索核心版本')).to_be_visible()
         assert release_panel.get_by_role('row').count()==17
         release_panel.get_by_label('搜索核心版本').fill('0.50.0')
@@ -463,6 +471,12 @@ def main():
         page.once('dialog',lambda d:d.accept());safe_problem.get_by_role('button',name='隔离损坏核心').click()
         expect(page.get_by_text('损坏核心已隔离，可重新下载')).to_be_visible()
         assert len(problem_rows)==1
+        page.get_by_role('button',name='总览',exact=True).click()
+        bundle_mismatch=True
+        page.get_by_role('button',name='FRP 版本').click()
+        expect(page.get_by_role('button',name='内置 0.72.1 同版本摘要不同')).to_be_disabled()
+        expect(page.get_by_text('已有相同版本，但归档校验值',exact=False)).to_be_visible()
+        bundle_mismatch=False
         page.get_by_role('button',name='总览',exact=True).click()
         # Authentication expiration must discard the plaintext modal draft.
         page.get_by_role('button',name='新建连接').first.click()

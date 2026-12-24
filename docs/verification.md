@@ -4,7 +4,7 @@
 
 | 功能 | 可复现测试 | 已验证范围及剩余边界 |
 |---|---|---|
-| 首次启动、自动下载安装内核、配置自启 | `tests/first_launch_e2e.py` | 官方 GitHub 最新正式版、回执和二进制哈希、重启自动实际转发；不等于系统冷启动 |
+| 首次启动、内置核心离线安装、配置自启 | `tests/first_launch_e2e.py` | 核对内置固定官方归档、回执和二进制哈希、重启自动实际转发；不等于系统冷启动或已知线上最新版本 |
 | 配置、认证、真实 TCP 转发、管理和内核生命周期 | `tests/loopback_e2e.py`；`web/tests/browser_forwarding.py` | Linux x64 实际官方内核及回环数据，CSRF、备份、进程退出、管理注册及真实字节；没有公网实测 |
 | UDP、HTTP vhost、STCP 访问者 | `tests/protocol_e2e.py` | Linux x64 实际字节、正确/错误 Host、停止后不转发；未验证实际公网 NAT、XTCP、HTTPS、TCPMUX、SUDP |
 | 高级 TOML 及压缩、加密、传输配置 | `web/tests/browser_advanced_editor.py`；协议 E2E | 官方 frpc 验证配置，真实回环 TLS 和压缩/加密设置；未独立测量密码强度、压缩比或所有传输协议 |
