@@ -11,29 +11,26 @@
 
 管理多台 FRP 服务器、批量启停连接、编辑代理、更新内核，以及查看实际连接与流量。使用官方 [frpc](https://github.com/fatedier/frp) 执行业务转发；Rust 管理后台、TypeScript 界面和 Tauri 桌面壳独立设计，不另造 FRP 协议。
 
-> **源码候选版本 v1.0.0（未正式发布）。** 正式安装包、校验值和测试记录以 [GitHub Releases](https://github.com/Xinghe-0203/FrpPilot/releases) 公布为准。[v0.1.0 已发布基线](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v0.1.0) 的四架构原生测试及独立安全审计均通过。每次发行均要求对应提交重新验收；开发构建不等同于正式发行。
+> **[v1.0.0 正式版](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.0)** 来自 `main`，为 Rust + Tauri 桌面版及 Linux Web 版，不含独立 .NET 客户端或飞牛 FPK。**Windows x64 / ARM64 均未实机验证断电再开机、无人登录时的自动转发**；请勿把登录前自启作为无人值守生产保障。
 
 ![FRP Pilot 实际运行总览](docs/screenshots/overview.png)
 
 ## 下载与安装
 
-定位自己的系统及 CPU 架构，从 Releases 下载对应文件和同版本 `SHA256SUMS`。安装已发布的版本无需安装 Rust、Node.js 或 Go。
+从下表选择系统和 CPU 架构。下载后用同版本 [SHA256SUMS](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/SHA256SUMS) 校验；Windows 安装程序未作 Authenticode 签名。安装不需要 Rust、Node.js 或 Go。
 
-| 平台 | 发行资产名称 | 使用方式 |
+| 平台 | x64（Intel / AMD） | ARM64 |
 |---|---|---|
-| Windows x64 | `FRP-Pilot-windows-x64.exe` | 安装后打开 FRP Pilot |
-| Windows ARM64 | `FRP-Pilot-windows-arm64.exe` | 原生 ARM64 安装包 |
-| Linux x64 | `FRP-Pilot-linux-x64.deb` | Ubuntu 24.04 原生桌面验收 |
-| Linux ARM64 | `FRP-Pilot-linux-arm64.deb` | Ubuntu 24.04 原生桌面验收 |
-| Linux Web x64/ARM64 | `FRP-Pilot-web-linux-{x64,arm64}.tar.gz` | 普通用户 systemd 服务或命令行 |
-| 飞牛 fnOS | 独立 FPK | 真机网关、权限和签名另行验收 |
+| Windows 桌面 | [下载 exe](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-windows-x64.exe) | [下载 exe](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-windows-arm64.exe) |
+| Linux 桌面 | [下载 deb](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-linux-x64.deb) | [下载 deb](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-linux-arm64.deb) |
+| Linux Web | [下载 tar.gz](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-web-linux-x64.tar.gz) | [下载 tar.gz](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-web-linux-arm64.tar.gz) |
 
-Windows 桌面依赖系统 WebView2，Linux 桌面依赖 WebKitGTK 4.1；暂不支持 macOS。当前已发布 v0.1.0 的 Linux 原生发行验收基线是 Ubuntu 24.04，不等同于所有 Debian 系发行版。v0.1.0 的 ARM64 包在 Debian 12 的 glibc 2.36 加载器测试中无法启动；x64 Web 在 Debian 12 运行库下通过回环转发，但未在完整 Debian 12 系统验收。未发布的 1.0.0 候选版已在历史候选提交上通过 Debian 12 x64/ARM64 原生 CPU 容器构建及桌面、转发测试，同一份安装包另在 Ubuntu 24.04 原生系统通过完整服务验收；不代表已完成 Debian 12 整机冷启动或已正式发行。详见[Linux 兼容性边界](docs/verification.md#linux-发行包运行库兼容性)。未实际发布的资产不会提供虚假直链。[完整安装、更新和卸载说明](docs/install.md)。
+Windows 桌面需要 WebView2；Linux 桌面需要 WebKitGTK 4.1，原生系统验证使用 Ubuntu 24.04。Debian 12 容器验证不等于 Debian 12 整机服务或冷启动验收；本版无 macOS 安装包。见[安装、更新与卸载](docs/install.md)和[测试范围及历史版本差异](docs/verification.md)。
 
 ## 快速开始
 
 1. **准备服务器：** 在自己控制的服务器运行[官方 frps](https://github.com/fatedier/frp/releases)，准备地址、端口、认证 Token，开放实际需要映射的端口。
-2. **准备内核：** 新候选安装包内置构建验收时的官方稳定版 frpc v0.72.1，初次启动在本地校验并安装，无需访问 GitHub API；「内核版本」仍可联网检查最新版及切换指定版本。旧版 v0.1.0 仍依赖联网安装。
+2. **准备内核：** v1.0.0 安装包内置构建验收时的官方稳定版 frpc v0.72.1，初次启动在本地校验并安装，无需访问 GitHub API；「内核版本」仍可联网检查最新版及切换指定版本。旧版 v0.1.0 仍依赖联网安装。
 3. **添加连接：** 在「连接管理」新建配置，填写服务器信息和认证，选择传输、TLS 参数。
 4. **配置代理：** 在「代理管理」添加需要转发的本地服务，选择协议、远端端口、压缩与加密；保存并启动。
 5. **验证业务：** 查看 frpc 登录、代理注册和运行日志；从授权访问端实际访问映射服务。进程启动和 TCP 握手成功不等于业务转发成功。
@@ -76,7 +73,7 @@ transport.useEncryption = false
 | 运行日志 | 最近 300 条搜索、暂停、刷新、清空和脱敏导出 |
 | 监控源 | 多台 frps 监控、显式连接归属、实际区间流量增量及覆盖率 |
 | 设置 | 明暗主题、备份与安全恢复预览、密码、自身发行版检查及校验下载 |
-| 桌面后台 | 当前用户登录自启、托盘运行；Windows 登录前独立后台为候选功能，历史双架构安装包实际任务按需转发通过，冷启动未验收，不属于已发行功能 |
+| 桌面后台 | 当前用户登录自启、托盘运行；Windows 登录前独立后台已实现，双架构原生计划任务按需转发通过；真正断电后无人登录的冷启动未实机验收，不建议作为唯一生产保障 |
 
 **真实流量而非估算：** 需要配置 frps 监控接口；TCP 统计可能在连接关闭后才入账，XTCP 直连流量通常不经过 frps。连接级数据仅统计归属验证后的连续采样增量，不等同于服务器历史累计流量。未知或失败显示不可用。[监控说明](docs/monitoring.md)。
 
@@ -116,7 +113,7 @@ transport.useEncryption = false
 - **更新会覆盖配置吗？** FRP 内核支持指定版本切换。管理器自身只校验并保存兼容安装包，不自动执行或提权；更新前应备份并退出。下载提交不等于已保存。
 - **桌面界面不流畅怎么办？** 在「设置 / 关于 → 通用 → 界面性能」选择「减少效果」降低阴影与渐变（自动模式在桌面默认减少效果）；喜欢玻璃质感可手动选择完整静态玻璃效果。两种模式都不再使用实时背景模糊。启动设置和配置编辑不影响后台 FRP 转发。若操作提示结果未知，请先刷新核对状态，不要重复提交。
 - **桌面版为什么出现登录界面？** 桌面启动时自动建立本机管理会话。若会话已过期或主动锁定，点击「重新连接本机服务」即可重新验证；不会重启现有 FRP 连接。独立 Linux Web 管理端仍使用管理员密码。
-- **电脑没登录也能自启吗？** 已发布的 v0.1.0 桌面版仅支持登录后自启。Windows 登录前候选方案已确定为独立本地标准用户的计划任务，管理员完成机器安装和专用账户登记后由同一标准用户启用。双架构实际已安装产品的独立账户 Session 0 任务按需转发与桌面接管已通过，但冷启动尚未验收，不建议用于生产环境。进展及待验证的冷启动证据请见[验收矩阵](docs/verification.md#windows-登录前计划任务验收v100)。Linux Web 可由管理员配置 systemd 用户服务及 lingering。
+- **电脑没登录也能自启吗？** v0.1.0 桌面版仅支持登录后自启。v1.0.0 的 Windows 登录前启动方式采用独立本地标准用户的计划任务，管理员完成机器安装和专用账户登记后由同一标准用户启用。双架构实际已安装产品的独立账户 Session 0 任务按需转发与桌面接管已通过，但冷启动尚未验收，不建议用于生产环境。进展及待验证的冷启动证据请见[验收矩阵](docs/verification.md#windows-登录前计划任务验收v100)。Linux Web 可由管理员配置 systemd 用户服务及 lingering。
 - **能备份迁移吗？** 支持脱敏模板和完整配置备份；恢复新配置默认禁用、不自动运行。完整备份可能含明文密钥，请私密保存。
 - **目前哪些功能经过验证？** 真实回环 TCP、UDP、HTTP、STCP、监控、恢复和首次自动下载已有 Linux 测试记录；HTTPS、SUDP、XTCP/NAT、TCPMUX 等虽支持配置，不能等同于已完成实际协议测试。以同一提交的[验收矩阵](docs/verification.md)及 [GitHub Actions](https://github.com/Xinghe-0203/FrpPilot/actions) 判断目标平台是否合格。
 

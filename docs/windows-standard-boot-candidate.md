@@ -1,8 +1,8 @@
 # Dedicated standard account Windows boot enrollment (candidate)
 
-**Not qualified or released.** Existing v0.1.0 does not implement this feature.
-This branch deliberately removes the per-user encoded-command elevation flow.
-The Windows package candidate is a per-machine install in `C:\Program Files\FRP Pilot`.
+**Shipped in [v1.0.0](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.0); independent no-login cold boot remains unverified on both x64 and ARM64.** Native Session 0 demand-start is not a power-cycle test. v0.1.0 did not include this feature.
+This design removes the per-user encoded-command elevation flow.
+The Windows package is a per-machine install in `C:\Program Files\FRP Pilot`.
 The owner of a boot task is a dedicated standard local user; it is also the
 desktop operator. Different-user dashboard management is not supported.
 
