@@ -178,7 +178,6 @@ svg {
   );
   border-right: 1px solid var(--border);
   box-shadow: inset -1px 0 rgba(255, 255, 255, 0.28);
-  backdrop-filter: blur(20px);
   z-index: 10;
 }
 .brand {
@@ -1084,7 +1083,6 @@ svg {
   justify-content: center;
   align-items: center;
   padding: 18px;
-  backdrop-filter: blur(5px);
 }
 .modal {
   width: min(770px, 100%);
@@ -1166,7 +1164,6 @@ svg {
     position: fixed;
     inset: 0 auto 0 0;
     width: 230px;
-    box-shadow: 10px 0 1000px 1000px #0007;
   }
   .sidebar.open {
     display: flex;
@@ -1281,15 +1278,7 @@ svg {
     gap: 13px;
   }
 }
-@media (prefers-reduced-motion: no-preference) {
-  button,
-  a.btn {
-    transition:
-      background-color 0.14s,
-      color 0.14s,
-      border-color 0.14s;
-  }
-}
+
 .settings-tabs {
   display: flex;
   align-items: center;
@@ -1405,8 +1394,6 @@ body {
     inset 0 -1px 1px rgba(166, 197, 232, 0.2),
     0 2px 5px rgba(55, 98, 146, 0.05),
     0 10px 28px rgba(55, 98, 146, 0.075);
-  -webkit-backdrop-filter: blur(20px) saturate(142%);
-  backdrop-filter: blur(20px) saturate(142%);
 }
 :root[data-theme="dark"] .sidebar {
   background: linear-gradient(
@@ -1677,7 +1664,6 @@ body {
 .settings-tabs {
   border-radius: 13px;
   background: color-mix(in srgb, var(--raised) 56%, transparent);
-  backdrop-filter: blur(12px);
 }
 .settings-tabs button {
   border-radius: 10px;
@@ -1905,8 +1891,6 @@ body {
   border-radius: 999px;
   background: var(--glass-control);
   box-shadow: var(--glass-shadow);
-  -webkit-backdrop-filter: blur(16px) saturate(145%);
-  backdrop-filter: blur(16px) saturate(145%);
 }
 .top-actions {
   gap: 10px;
@@ -2022,8 +2006,6 @@ body {
   border-color: var(--glass-outline);
   padding: 4px;
   box-shadow: var(--glass-shadow);
-  -webkit-backdrop-filter: blur(14px) saturate(130%);
-  backdrop-filter: blur(14px) saturate(130%);
 }
 .settings-tabs button {
   border-radius: 999px;
@@ -2581,25 +2563,7 @@ a:focus-visible {
 .batch-help {
   font-size: var(--font-label);
 }
-@media (hover: hover) and (prefers-reduced-motion: no-preference) {
-  .btn,
-  .control-dock .icon-btn,
-  .row-control {
-    transition:
-      background-color 170ms ease,
-      color 170ms ease,
-      opacity 170ms ease,
-      transform 170ms ease;
-  }
-  .btn:not(:disabled):hover,
-  .control-dock .icon-btn:hover {
-    transform: translateY(-1px);
-  }
-  .btn:not(:disabled):active,
-  .control-dock .icon-btn:active {
-    transform: scale(0.98);
-  }
-}
+
 @media (max-width: 760px) {
   .page-head h1 {
     font-size: 24px;
@@ -2793,18 +2757,95 @@ a:focus-visible {
 .log-line.log-debug,.log-line.log-trace {color:#a5b4fc}
 .log-line.log-info {color:#dbeafe}
 
-/* Desktop-safe compositing: retain glass outlines and rounded geometry without
-   stacking several live blurs over constantly changing dashboard content. */
-:root[data-effects="reduced"] .sidebar,
-:root[data-effects="reduced"] .control-dock,
-:root[data-effects="reduced"] .settings-tabs,
-:root[data-effects="reduced"] .modal-backdrop,
-:root[data-effects="reduced"] .sidebar-foot,
-:root[data-effects="reduced"] .topbar {
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
+/* Glass appearance via static gradients, borders and highlights. Live backdrop
+   filters and animated button geometry aren't needed on a data-heavy desktop;
+   they require expensive offscreen compositing, especially with software GPU. */
+.sidebar {
+  box-shadow: inset 0 1px 1px var(--glass-rim), 0 2px 10px rgba(55, 98, 146, 0.07);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+:root[data-theme="dark"] .sidebar {
+  box-shadow: inset 0 1px 1px var(--glass-rim), 0 2px 10px #0003;
+}
+/* Constrain backdrop gradients to the top of the page; their image size no
+   longer grows with the number of connection rows. */
+body,
+:root[data-theme="dark"] body {
+  background-size: 100% 340px;
+  background-repeat: no-repeat;
+  background-color: var(--canvas);
+}
+.modal {
+  box-shadow: 0 12px 32px #0004;
+  overscroll-behavior-y: contain;
+}
+.modal-backdrop {
+  background: #191e2a99;
+}
+/* Already-clipped scrollports isolate their painting from surrounding cards. */
+.log-box,
+.toml-preview,
+.profile-table-wrap {
+  contain: paint;
+  overscroll-behavior: contain;
+}
+@media (max-width: 760px) {
+  /* The menu's sibling is inert while open. Dim it using a single rectangular
+     overlay instead of a 1000px spread/blur shadow. */
+  .sidebar.open {
+    background: var(--raised);
+    box-shadow: 3px 0 14px #0003;
+  }
+  :root[data-theme="dark"] .sidebar.open {
+    background: var(--raised);
+    box-shadow: 3px 0 14px #0004;
+  }
+  .sidebar.open + .main::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 9;
+    background: #191e2a88;
+    pointer-events: none;
+  }
+}
+:root[data-effects="reduced"] body {
+  background: var(--canvas);
 }
 :root[data-effects="reduced"] .sidebar,
 :root[data-effects="reduced"] .control-dock,
-:root[data-effects="reduced"] .settings-tabs {background:var(--raised);}
-:root[data-effects="reduced"] .modal-backdrop {background:#191e2a99;}
+:root[data-effects="reduced"] .settings-tabs,
+:root[data-effects="reduced"] .card,
+:root[data-effects="reduced"] .sidebar-foot,
+:root[data-effects="reduced"] .icon-btn,
+:root[data-effects="reduced"] .btn:not(.primary):not(.ghost) {
+  background: var(--raised);
+  box-shadow: none;
+}
+:root[data-effects="reduced"] .btn.primary {
+  box-shadow: none;
+}
+/* Restate these after mode-specific rules so system accessibility wins. */
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  .sidebar,
+  :root[data-theme="dark"] .sidebar,
+  .sidebar.open,
+  :root[data-theme="dark"] .sidebar.open,
+  .modal {
+    box-shadow: none;
+  }
+}
+@media (forced-colors: active) {
+  :root[data-effects="reduced"] .sidebar,
+  :root[data-effects="reduced"] .control-dock,
+  :root[data-effects="reduced"] .settings-tabs,
+  :root[data-effects="reduced"] .card,
+  :root[data-effects="reduced"] .sidebar-foot,
+  :root[data-effects="reduced"] .icon-btn,
+  :root[data-effects="reduced"] .btn:not(.primary):not(.ghost) {
+    background: Canvas;
+    color: CanvasText;
+    border: 1px solid ButtonText;
+  }
+}

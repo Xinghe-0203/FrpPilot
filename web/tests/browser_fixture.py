@@ -39,7 +39,7 @@ class Handler(SimpleHTTPRequestHandler):
         body=json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))) or b'{}')
         calls.append((self.command,path))
         if self.command != 'GET' and path!='/login': assert self.headers.get('X-CSRF-Token')=='fixture-token'
-        if not authenticated and path not in ('/session','/login'):
+        if not authenticated and path not in ('/session','/login','/health'):
             data=json.dumps({'error':'Authentication required'}).encode();self.send_response(401);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
         result={}
         if path.startswith('/exports/download/'):

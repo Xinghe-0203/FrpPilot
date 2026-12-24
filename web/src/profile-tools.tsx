@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import { Activity, Network, Info, Check, AlertCircle } from "lucide-react";
 import { api, enc, ApiError } from "./api";
 import { Button, Badge, Field, Pagination } from "./components";
@@ -178,13 +178,16 @@ export function ProfileProxyManager({
   useEffect(()=>()=>allProbeController.current?.abort(),[id]);
   const [registry,setRegistry]=useState<Record<string,string>>({});
   useEffect(()=>{
-    setRegistry({});
+    setRegistry(old=>Object.keys(old).length?{}:old);
     if(!foreground||!onEdit||!(runtime?.admin_ready??runtime?.process_ready))return;
     const ctrl=new AbortController();let timer:ReturnType<typeof setTimeout>;
     const poll=async()=>{
       try{const v=await api<{proxies:{name:string,status:string}[]}>("/profiles/"+enc(id)+"/client-status","GET",undefined,ctrl.signal);
-        if(!ctrl.signal.aborted)setRegistry(Object.fromEntries(v.proxies.map(x=>[x.name,x.status])));
-      }catch{if(!ctrl.signal.aborted)setRegistry({})}
+        if(!ctrl.signal.aborted){
+          const next=Object.fromEntries(v.proxies.map(x=>[x.name,x.status]));
+          setRegistry(old=>Object.keys(old).length===Object.keys(next).length&&Object.keys(next).every(key=>Object.hasOwn(old,key)&&old[key]===next[key])?old:next);
+        }
+      }catch{if(!ctrl.signal.aborted)setRegistry(old=>Object.keys(old).length?{}:old)}
       if(!ctrl.signal.aborted)timer=setTimeout(poll,7000)
     };void poll();return()=>{ctrl.abort();clearTimeout(timer)}
   },[id,!!onEdit,runtime?.admin_ready,runtime?.process_ready,foreground]);
@@ -209,17 +212,17 @@ export function ProfileProxyManager({
       });
     return () => ctrl.abort();
   }, [id,reload]);
-  const all=proxies??[],needle=proxyQuery.trim().toLowerCase();
-  const filtered=all.filter(p=>!needle||[p.name,p.type,p.local_ip??"",String(p.local_port??""),String(p.remote_port??""),...(p.remote_domains??[]),p.subdomain??""].some(v=>v.toLowerCase().includes(needle)));
+  const all=useMemo(()=>proxies??[],[proxies]),needle=proxyQuery.trim().toLowerCase();
+  const filtered=useMemo(()=>all.filter(p=>!needle||[p.name,p.type,p.local_ip??"",String(p.local_port??""),String(p.remote_port??""),...(p.remote_domains??[]),p.subdomain??""].some(v=>v.toLowerCase().includes(needle))),[all,needle]);
   const safePage=Math.min(proxyPage,Math.max(0,Math.ceil(filtered.length/24)-1));
-  const shown=filtered.slice(safePage*24,(safePage+1)*24);
-  const selection=new Set(selected),
-    every=filtered.length>0&&filtered.every(p=>selection.has(p.name)),
+  const shown=useMemo(()=>filtered.slice(safePage*24,(safePage+1)*24),[filtered,safePage]);
+  const selection=useMemo(()=>new Set(selected),[selected]),
+    every=useMemo(()=>filtered.length>0&&filtered.every(p=>selection.has(p.name)),[filtered,selection]),
     checkbox = React.useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (checkbox.current)
       checkbox.current.indeterminate = filtered.some(p=>selection.has(p.name)) && !every;
-  }, [selected, every,proxyQuery]);
+  }, [selection, every, filtered]);
   const max = 512; // Same bound as the backend proxy-batch contract.
   const transition = ["starting", "stopping", "restarting"].includes(
     runtime?.state ?? "",

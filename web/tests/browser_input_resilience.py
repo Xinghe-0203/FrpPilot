@@ -44,14 +44,21 @@ def main():
         effects=page.get_by_label("视觉效果")
         effects.select_option("full")
         expect(page.locator("html")).to_have_attribute("data-effects","full")
+        # Check computed styles of the compiled CSS, not source prefix strings.
+        # The old minifier retained a live filter even in reduced mode.
+        def no_live_blur():
+            assert page.evaluate("""()=>Array.from(document.querySelectorAll('.sidebar,.control-dock,.settings-tabs,.modal-backdrop')).every(el=>getComputedStyle(el).backdropFilter==='none')""")
+        no_live_blur()
         effects.select_option("reduced")
         expect(page.locator("html")).to_have_attribute("data-effects","reduced")
+        no_live_blur()
         page.reload()
         expect(page.locator("html")).to_have_attribute("data-effects","reduced")
         expect(page.get_by_role("heading",name="连接总览")).to_be_visible()
         # Continuous typing, native webview page mode and normal polls while editor open.
         page.get_by_role("button",name="新建连接").first.click()
         dialog=page.get_by_role("dialog",name="连接配置")
+        no_live_blur()
         name=page.get_by_label("配置名称")
         name.fill("开始")
         name.focus()
@@ -129,6 +136,26 @@ def main():
         assert raw.evaluate("(el,len)=>el.value.length===len+8&&el.value.endsWith('# 字符编辑测试')",len(config))
         dialog.get_by_role("button",name="取消",exact=True).click()
         print(f"PASS: {len(config)} byte TOML, 512 proxies, Unicode edits over polling; fill={fill_ms:.0f}ms input max={max(edit_ms):.0f}ms")
+        # A slow accepted file import cannot overwrite a newer editor draft.
+        page.evaluate("""()=>{
+          const original=File.prototype.text;window.__restoreFileText=()=>{File.prototype.text=original};
+          File.prototype.text=function(){return new Promise(resolve=>{window.__finishImport=()=>resolve('serverAddr="stale-import.example"')})}
+        }""")
+        page.get_by_role("button",name="新建连接").first.click()
+        page.once("dialog",lambda d:d.accept())
+        dialog.locator('input[type="file"]').set_input_files({"name":"slow.toml","mimeType":"text/plain","buffer":b"serverAddr='unused'"})
+        expect(dialog.get_by_text("正在读取配置文件…")).to_be_visible()
+        expect(dialog.get_by_label("配置名称")).to_be_disabled()
+        expect(dialog.get_by_role("button",name="保存配置")).to_be_disabled()
+        dialog.get_by_role("button",name="取消",exact=True).click()
+        expect(dialog).to_be_hidden()
+        page.get_by_role("button",name="新建连接").first.click()
+        name.fill("new-draft")
+        page.evaluate("()=>{window.__finishImport();window.__restoreFileText()}")
+        expect(name).to_have_value("new-draft")
+        expect(dialog.get_by_label("服务器地址")).to_be_visible()
+        dialog.get_by_role("button",name="取消",exact=True).click()
+        print("PASS delayed import cannot overwrite reopened editor")
         # Simulate a network loss on a mutation with no response. Product must
         # bound the waiting time and never silently submit the same action twice.
         page.clock.install()

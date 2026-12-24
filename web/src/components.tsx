@@ -375,7 +375,7 @@ export function Modal({
     </div>, document.body
   );
 }
-export function ClientRegistry({ id }: { id: string }) {
+export const ClientRegistry=React.memo(function ClientRegistry({ id }: { id: string }) {
   const foreground=usePageVisible();
   const [registryPage,setRegistryPage]=useState(0);
   const [open, setOpen] = useState(false),
@@ -503,7 +503,7 @@ export function ClientRegistry({ id }: { id: string }) {
       )}
     </div>
   );
-}
+});
 export function monitorNote(text?: string | null) {
   if (!text) return "";
   if (text.startsWith("Counters are FRPS-reported"))
@@ -518,7 +518,7 @@ export function monitorNote(text?: string | null) {
     return "导入配置已分配新 ID 且处于禁用状态；启用前请检查配置并安装匹配核心。";
   return text;
 }
-export function TrafficChart({ samples }: { samples: Sample[] }) {
+export const TrafficChart=React.memo(function TrafficChart({ samples }: { samples: Sample[] }) {
   if (samples.length < 2)
     return (
       <Empty
@@ -631,7 +631,7 @@ export function TrafficChart({ samples }: { samples: Sample[] }) {
       </div>
     </>
   );
-}
+});
 export function sum(
   m: Metrics | null,
   k: "traffic_in_bytes" | "traffic_out_bytes" | "current_connections",

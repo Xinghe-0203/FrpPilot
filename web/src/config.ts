@@ -16,6 +16,18 @@ export function readConfig(t: string): Obj {
 export function writeConfig(v: Obj): string {
   return stringify(v);
 }
+/** Copy TOML containers without losing parser-specific immutable date/time
+ * objects. Structured handlers mutate only the copied tables/arrays; deferred
+ * serialization therefore retains unknown imported fields and exact types. */
+export function cloneConfig<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(cloneConfig) as T;
+  if (value && typeof value === "object") {
+    const proto=Object.getPrototypeOf(value);
+    if (proto===Object.prototype || proto===null)
+      return Object.fromEntries(Object.entries(value).map(([key,v])=>[key,cloneConfig(v)])) as T;
+  }
+  return value;
+}
 export function proxies(c: Obj): Proxy[] {
   return Array.isArray(c.proxies) ? c.proxies : [];
 }

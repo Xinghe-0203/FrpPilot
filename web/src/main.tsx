@@ -28,6 +28,7 @@ import {
   X,
   Edit3,
   LogOut,
+  LockKeyhole,
   Check,
   Info,
   ChevronRight,
@@ -116,11 +117,22 @@ const nav = [
   ["settings", "设置 / 关于", Settings],
 ] as const;
 type Page = (typeof nav)[number][0];
+type EditorSelection={id?:string;input:Input;focusProxy?:string;revision?:string};
+const StableProfileEditor=React.memo(ProfileEditor);
+const LogLine=React.memo(function LogLine({timestamp,level,message}:Log){
+  return (
+    <div className={"log-line log-"+level.toLowerCase().replace(/[^a-z]/g,"")}>
+      <span className="muted">{date(timestamp)}</span> [{level}] {redactDiagnostic(message)}
+    </div>
+  );
+});
 function App() {
   const foreground=usePageVisible();
   const [effects,setEffects]=useState(()=>localStorage.getItem("visualEffects")??"auto");
   const refreshSequence=useRef(0),authEpoch=useRef(0),actionLock=useRef(false);
   const metricDraftVersion=useRef(0);
+  const refreshFlight=useRef<{controller:AbortController;run:Promise<void>}|null>(null);
+  const statusFlight=useRef<AbortController|null>(null);
   const [selectedProfileId, setSelectedProfileId] = useState("");
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
   const [batchSelected, setBatchSelected] = useState<string[]>([]),
@@ -134,6 +146,8 @@ function App() {
   const [settingsTab, setSettingsTab] = useState<
     "general" | "monitor" | "security" | "backup" | "about"
   >("general");
+  const [serviceMode,setServiceMode]=useState<string|null>(null);
+  const [modeError,setModeError]=useState("");
   const [session, setSession] = useState<Session | null>(null),
     [authError, setAuthError] = useState(""),
     [password, setPassword] = useState(""),
@@ -155,7 +169,7 @@ function App() {
     [loadError, setLoadError] = useState(""),
     [loading, setLoading] = useState(true),
     [working, setWorking] = useState(""),
-    [editor, setEditor] = useState<{ id?: string; input: Input; focusProxy?: string; revision?:string } | null>(null),
+    [editor, setEditor] = useState<EditorSelection | null>(null),
     [confirm, setConfirm] = useState<{
       title: string;
       detail: string;
@@ -216,6 +230,13 @@ function App() {
     document.documentElement.dataset.effects=(effects==="reduced"||(effects==="auto"&&health?.mode==="desktop"))?"reduced":"full";
   },[effects,health?.mode]);
   const getSession = useCallback(async () => {
+    // /health is read-only and public, even when the session has expired.
+    // Discover mode independently so an invalid desktop session never looks
+    // like an ordinary remote Web login. Mode is presentation only.
+    setModeError("");
+    void api<Health>("/health").then(h=>{
+      if(mounted.current){setServiceMode(h.mode??"web");setModeError("");}
+    }).catch(()=>{if(mounted.current)setModeError("无法识别管理服务，请重试连接。");});
     try {
       const s = await api<Session>("/session");
       if (!mounted.current) return;
@@ -256,7 +277,7 @@ function App() {
     return () => clearTimeout(timer);
   }, [notice]);
   const resetSession = () => {
-    authEpoch.current++;refreshSequence.current++;actionLock.current=false;batchLock.current=false;setWorking("");setBatchPending(null);
+    authEpoch.current++;refreshSequence.current++;refreshFlight.current?.controller.abort();statusFlight.current?.abort();actionLock.current=false;batchLock.current=false;setWorking("");setBatchPending(null);
     setToken();setSession({authenticated:false,setup_required:false});
     setProfiles([]);setRuntime([]);setInstalled([]);setCatalogLoaded(false);
     setCatalogError("");setHealth(null);lastVersionStatus.current="";setVersionProblems(null);setProblemError("");setProblemBusy(false);
@@ -328,7 +349,7 @@ function App() {
           ]);
           if (signal?.aborted||epoch!==authEpoch.current) return;
           setInstalled(x=>sameSnapshot(x,v));
-          setHealth(h);
+          setHealth(h);setServiceMode(h.mode??"web");
           setCatalogLoaded(true);
           setCatalogError("");
         } catch (e) {
@@ -347,41 +368,62 @@ function App() {
   );
   const refresh = useCallback(
     async (signal?: AbortSignal) => {
+      if(signal?.aborted)return;
+      // Polls share an already active read, but an explicit user action always
+      // starts a fresh observation (e.g. after committing a profile mutation).
+      // Abort superseded reads instead of accumulating obsolete API work.
+      const pending=refreshFlight.current;
+      if(signal&&pending&&!pending.controller.signal.aborted)return pending.run;
+      pending?.controller.abort();
+      if(!signal)statusFlight.current?.abort();
+      const controller=new AbortController();
+      const abort=()=>controller.abort(signal?.reason);
+      signal?.addEventListener("abort",abort,{once:true});
       const seq=++refreshSequence.current,epoch=authEpoch.current;
-      const current=()=>!signal?.aborted&&seq===refreshSequence.current&&epoch===authEpoch.current;
-      try {
-        const [p, r] = await Promise.all([
-          api<Profile[]>("/profiles", "GET", undefined, signal),
-          api<Runtime[]>("/runtime", "GET", undefined, signal),
-        ]);
-        if (!current()) return;
-        setProfiles(old=>sameSnapshot(old,p));
-        setRuntime(old=>sameSnapshot(old,r));
-        setLoadError("");
-        void api<{ state: string; message?: string }>(
-          "/versions/status",
-          "GET",
-          undefined,
-          signal,
-        )
-          .then((x) => {
-            if (!current()) return;
-            const key = x.state + ":" + (x.message ?? "");
-            // The bundled install may finish before the very first status
-            // poll while an in-flight installed catalog is still empty.
-            const changed = lastVersionStatus.current !== key;
-            lastVersionStatus.current = key;
-            if (changed && x.state === "ready")
-              void refreshCatalog(signal, true);
-            setVersionStatus(old=>sameSnapshot(old,x));
-          })
-          .catch(() => {});
-      } catch (e) {
-        if (!current()) return;
-        if (!unauthorized(e)) setLoadError(String(e));
-      } finally {
-        if (current()) setLoading(false);
-      }
+      const current=()=>!controller.signal.aborted&&seq===refreshSequence.current&&epoch===authEpoch.current;
+      const run=(async()=>{
+        try {
+          const [p,r]=await Promise.all([
+            api<Profile[]>("/profiles","GET",undefined,controller.signal),
+            api<Runtime[]>("/runtime","GET",undefined,controller.signal),
+          ]);
+          if(!current())return;
+          setProfiles(old=>sameSnapshot(old,p));
+          setRuntime(old=>sameSnapshot(old,r));
+          setLoadError("");
+          // Status refresh is independently single-flight: a slow optional
+          // install observation must not hold process-state polling hostage.
+          if(!signal||!statusFlight.current||statusFlight.current.signal.aborted){
+            statusFlight.current?.abort();
+            const statusController=new AbortController();
+            statusFlight.current=statusController;
+            const abortStatus=()=>statusController.abort(signal?.reason);
+            signal?.addEventListener("abort",abortStatus,{once:true});
+            void api<{state:string;message?:string}>("/versions/status","GET",undefined,statusController.signal)
+              .then(x=>{
+                if(statusController.signal.aborted||statusFlight.current!==statusController||epoch!==authEpoch.current)return;
+                const key=x.state+":"+(x.message??"");
+                const changed=lastVersionStatus.current!==key;
+                lastVersionStatus.current=key;
+                if(changed&&x.state==="ready")void refreshCatalog(signal,true);
+                setVersionStatus(old=>sameSnapshot(old,x));
+              }).catch(()=>{}).finally(()=>{
+                signal?.removeEventListener("abort",abortStatus);
+                if(statusFlight.current===statusController)statusFlight.current=null;
+              });
+          }
+        } catch(e) {
+          if(current()&&!unauthorized(e))setLoadError(String(e));
+        } finally {
+          if(current())setLoading(false);
+          controller.abort(); // cancel any remaining member of a rejected Promise.all
+          signal?.removeEventListener("abort",abort);
+        }
+      })();
+      const entry={controller,run};
+      refreshFlight.current=entry;
+      await run;
+      if(refreshFlight.current===entry)refreshFlight.current=null;
     },
     [refreshCatalog],
   );
@@ -723,7 +765,8 @@ function App() {
         restart: "已提交重启请求",
       }[cmd] ?? "操作成功",
     );
-  const rt = (p: Profile) => runtime.find((r) => r.profile_id === p.id);
+  const runtimeIndex=useMemo(()=>new Map(runtime.map(r=>[r.profile_id,r])),[runtime]);
+  const rt=(p:Profile)=>runtimeIndex.get(p.id);
   const metricAvailable = metrics?.source === "frps_prometheus";
   const running = runtime.filter((r) => r.process_ready).length;
   const activeProcesses = runtime.filter((r) =>
@@ -744,10 +787,7 @@ function App() {
     connectionPage,
     Math.max(0, Math.ceil(filteredProfiles.length / pageSize) - 1),
   );
-  const visibleProfiles = filteredProfiles.slice(
-    safePage * pageSize,
-    (safePage + 1) * pageSize,
-  );
+  const visibleProfiles=useMemo(()=>filteredProfiles.slice(safePage*pageSize,(safePage+1)*pageSize),[filteredProfiles,safePage]);
   const workspaceProfile=profiles.find(p=>p.id===selectedProfileId)??profiles[0];
   const [profileRevision,setProfileRevision]=useState(0);
   const selectedProfile=workspaceProfile;
@@ -759,9 +799,39 @@ function App() {
         .toLowerCase()
         .includes(logSearch.trim().toLowerCase()),
   ),[logs,logLevel,logSearch]);
-  const availableLevels = [
-    ...new Set(logs.map((l) => l.level.toLowerCase())),
-  ].sort();
+  const availableLevels=useMemo(()=>[...new Set(logs.map(l=>l.level.toLowerCase()))].sort(),[logs]);
+  // Preserve React element identity across independent process polls and
+  // input edits. Only redraw/redact logs when their visible snapshot changes.
+  const logRows=useMemo(()=>{
+    const counts=new Map<string,number>();
+    return visibleLogs.map(l=>{
+      // Timestamp+ordinal (not message text) avoids putting secrets in
+      // React keys. A sliding ring buffer keeps surviving rows mounted.
+      const k=String(l.timestamp);
+      const occurrence=(counts.get(k)??0)+1;
+      counts.set(k,occurrence);
+      return <LogLine key={k+"-"+occurrence} timestamp={l.timestamp} level={l.level} message={l.message}/>;
+    });
+  },[visibleLogs]);
+  const profileOptions=useMemo(()=>profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>),[profiles]);
+  // Stable editor props prevent dashboard status changes from re-rendering a
+  // large controlled editor. Save still uses the latest lifecycle functions
+  // and the editor's own revision/selection; do not capture stale runtime.
+  const saveEditorRef=useRef(async(_selection:EditorSelection,_v:Input)=>{});
+  saveEditorRef.current=async(selection,v)=>{
+    const epoch=authEpoch.current;
+    let outcome:string;
+    if(selection.id)outcome=await applyProfile(selection.id,v,selection.revision);
+    else{const row=await api<Profile>("/profiles","POST",v);publishSavedProfile(row,epoch);outcome="连接配置已保存";}
+    if(epoch!==authEpoch.current)return;
+    void refresh();
+    setProfileRevision(x=>x+1);
+    setNotice({kind:outcome.includes("失败")?"error":"success",text:outcome});
+  };
+  const closeEditor=useCallback(()=>setEditor(current=>current===editor?null:current),[editor]);
+  const saveEditor=useCallback(async(v:Input)=>{
+    if(editor)await saveEditorRef.current(editor,v);
+  },[editor]);
   const copyOrSaveLogs = async (save: boolean) => {
     try {
       const text = safeLogText(visibleLogs);
@@ -800,6 +870,7 @@ function App() {
     setMenu(false);
     setNotice(null);
   }
+  const desktopMode=serviceMode==="desktop"||health?.mode==="desktop";
   if (!session?.authenticated)
     return (
       <div
@@ -824,19 +895,23 @@ function App() {
             </div>
           </div>
           <h1 style={{ fontSize: 25 }}>
-            {session ? "登录管理中心" : "正在连接服务"}
+            {session&&serviceMode ? (desktopMode?"重新连接本机服务":"登录管理中心") : "正在连接服务"}
           </h1>
           <p className="muted" style={{ margin: "7px 0 20px" }}>
-            {session
-              ? "使用管理服务的私有凭据登录。首次使用请查阅部署文档。"
-              : "请稍候，正在验证会话状态。"}
+            {session&&serviceMode
+              ? desktopMode
+                ? "桌面管理会话已锁定或失效。点击重新连接，由本机程序安全建立会话，无需输入 Web 管理密码。不会停止已有 FRP 连接。"
+                : "使用管理服务的私有凭据登录。首次使用请查阅部署文档。"
+              : "请稍候，正在验证会话状态和服务类型。"}
           </p>
-          {authError && (
+          {(authError||(!serviceMode&&modeError)) && (
             <div className="banner error" role="alert">
-              {authError}
+              {authError||modeError}
             </div>
           )}
-          {session ? (
+          {session&&serviceMode==="desktop" ? (
+            <a className="btn primary" href="./__native/reconnect">重新连接本机服务 <ChevronRight size={16}/></a>
+          ) : session&&serviceMode ? (
             <form onSubmit={login}>
               <Field label="管理员密码">
                 <input
@@ -899,11 +974,7 @@ function App() {
               }}
             >
               <option value="">选择配置</option>
-              {profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
+              {profileOptions}
             </select>
           </div>
         )}
@@ -992,7 +1063,8 @@ function App() {
               </button>
               <button
                 className="icon-btn"
-                aria-label="退出登录"
+                aria-label={desktopMode?"锁定界面":"退出登录"}
+                title={desktopMode?"锁定界面（保留后台连接）":"退出登录"}
                 disabled={!!working}
                 onClick={() =>
                   void action(
@@ -1001,11 +1073,11 @@ function App() {
                       await api("/logout", "POST");
                       resetSession();
                     },
-                    "已退出登录",
+                    desktopMode?"界面已锁定":"已退出登录",
                   )
                 }
               >
-                <LogOut size={16} />
+                {desktopMode?<LockKeyhole size={16}/>:<LogOut size={16}/>}
               </button>
             </div>
           </div>
@@ -1672,7 +1744,7 @@ function App() {
           <Head title={page==="proxies"?"代理管理":"配置文件"} detail={page==="proxies"?"按连接管理代理、检测 TCP 握手、编辑与启停。":"查看脱敏配置、导入、编辑和导出完整 TOML。"}/>
           <Card title="选择客户端" action={<div className="actions">{workspaceProfile&&<>
             <Button disabled={!!working||!workspaceProfile.enabled||["running","starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"start")}><Play size={15}/>启动客户端</Button>
-            <Button disabled={!!working||!["running","starting","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"stop")}><Square size={15}/>停止客户端</Button></>}<Button onClick={create}><Plus size={15}/>新建配置</Button></div>}><Field label="当前配置"><select value={workspaceProfile?.id??""} onChange={e=>setSelectedProfileId(e.target.value)}>{profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></Field></Card>
+            <Button disabled={!!working||!["running","starting","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"stop")}><Square size={15}/>停止客户端</Button></>}<Button onClick={create}><Plus size={15}/>新建配置</Button></div>}><Field label="当前配置"><select value={workspaceProfile?.id??""} onChange={e=>setSelectedProfileId(e.target.value)}>{profileOptions}</select></Field></Card>
           {workspaceProfile&&page==="config"&&<ConfigPage desktop={health?.mode==="desktop"} key={workspaceProfile.id} profile={workspaceProfile} runtime={rt(workspaceProfile)} onSaved={async()=>{void refresh();setProfileRevision(x=>x+1)}}/>}
           {workspaceProfile&&page==="proxies"&&<Card title="代理工作区" subtitle="运行中修改代理需确认重启；转换状态期间禁止修改。">
             <div className="proxy-quick-add">{["tcp","udp","http","https","stcp","xtcp","sudp","tcpmux"].map(t=><Button key={t} disabled={!!working||["starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void edit(workspaceProfile,undefined,t)}><Plus size={15}/>{t.toUpperCase()}</Button>)}</div>
@@ -1940,11 +2012,7 @@ function App() {
                     }}
                   >
                     <option value="">选择连接</option>
-                    {profiles.map((p) => (
-                      <option value={p.id} key={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
+                    {profileOptions}
                   </select>
                 </Field>
                 <Field label="搜索日志">
@@ -1996,12 +2064,7 @@ function App() {
                 aria-label="运行日志"
               >
                 {visibleLogs.length ? (
-                  visibleLogs.map((l, i) => (
-                    <div className={"log-line log-"+l.level.toLowerCase().replace(/[^a-z]/g,"")} key={l.timestamp + "-" + i}>
-                      <span className="muted">{date(l.timestamp)}</span> [
-                      {l.level}] {redactDiagnostic(l.message)}
-                    </div>
-                  ))
+                  logRows
                 ) : (
                   <span className="muted">
                     {logs.length ? "没有匹配的日志记录。" : "没有日志记录。"}
@@ -2113,7 +2176,7 @@ function App() {
                   ))}
                 </div>
               </Card>
-              <div style={{marginTop:16}}><Card title="界面性能" subtitle="减少动态模糊与透明合成，适合虚拟机、远程桌面及低性能显卡；不影响后台连接。"><Field label="视觉效果"><select value={effects} onChange={e=>setEffects(e.target.value)}><option value="auto">自动（桌面减少效果）</option><option value="reduced">减少效果</option><option value="full">完整玻璃效果</option></select></Field></Card></div>
+              <div style={{marginTop:16}}><Card title="界面性能" subtitle="减少额外阴影与渐变，适合虚拟机、远程桌面及低性能显卡；不影响后台连接。"><Field label="视觉效果"><select value={effects} onChange={e=>setEffects(e.target.value)}><option value="auto">自动（桌面减少效果）</option><option value="reduced">减少效果</option><option value="full">完整玻璃效果</option></select></Field></Card></div>
               {health?.mode === "desktop" && (
                 <div style={{ marginTop: 16 }}>
                   <Card
@@ -2488,23 +2551,13 @@ function App() {
           </>
         )}
         {editor && (
-          <ProfileEditor
+          <StableProfileEditor
             initial={editor.input}
             desktop={health?.mode==="desktop"}
             focusProxy={editor.focusProxy}
             versions={installed}
-            onClose={() => setEditor(current=>current===editor?null:current)}
-            onSave={async (v) => {
-              const epoch=authEpoch.current;
-              let outcome:string;
-              if(editor.id) outcome=await applyProfile(editor.id,v,editor.revision);
-              else{const row=await api<Profile>("/profiles","POST",v);publishSavedProfile(row,epoch);outcome="连接配置已保存";}
-              if(epoch!==authEpoch.current)return;
-              void refresh();
-              if(epoch!==authEpoch.current)return;
-              setProfileRevision(x=>x+1);
-              setNotice({ kind: outcome.includes("失败")?"error":"success", text: outcome });
-            }}
+            onClose={closeEditor}
+            onSave={saveEditor}
           />
         )}
         {confirm && (
