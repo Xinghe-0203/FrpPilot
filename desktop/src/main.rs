@@ -48,6 +48,7 @@ struct ShutdownState {
     daemon_failed: AtomicBool,
     recovering: AtomicBool,
     boot_transition: AtomicBool,
+    preferences_opening: AtomicBool,
 }
 
 impl Backend {
@@ -924,18 +925,44 @@ fn handle_boot_action<R: tauri::Runtime>(app: &tauri::AppHandle<R>, action: &'st
     });
 }
 
+// Single-flight window creation: multiple rapid tray/navigation clicks must not
+// race to construct the same native WebView2 controller. Always release the
+// flag on every worker exit (including panic).
+struct OpeningGuard<'a>(&'a AtomicBool);
+impl<'a> OpeningGuard<'a> {
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+impl Drop for OpeningGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 fn open_startup_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     open_startup_window_internal(app, false);
 }
 
 fn open_startup_window_internal<R: tauri::Runtime>(app: &tauri::AppHandle<R>, test: bool) {
+    if app.state::<ShutdownState>().preferences_opening
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
     let app = app.clone();
     thread::spawn(move || {
+        let state = app.state::<ShutdownState>();
+        let _opening = OpeningGuard(&state.preferences_opening);
+        if state.phase.load(Ordering::Acquire) != 0 {
+            return;
+        }
         if let Some(existing) = app.get_webview_window("preferences") {
-            update_startup_window(&existing, None);
-            refresh_boot_ui(&existing);
             let _ = existing.show();
             let _ = existing.set_focus();
+            update_startup_window(&existing, None);
+            refresh_boot_ui(&existing);
             return;
         }
         let navigation_app = app.clone();
@@ -1005,18 +1032,26 @@ fn open_startup_window_internal<R: tauri::Runtime>(app: &tauri::AppHandle<R>, te
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .on_page_load(move |w, event| {
             if event.event() == tauri::webview::PageLoadEvent::Finished {
-                update_startup_window(&w, None);
-                refresh_boot_ui(&w);
-                if test {
-                    let script = r#"setTimeout(() => {
+                // Registry access and the platform autostart implementation
+                // can perform blocking I/O. Page-load callbacks belong to the
+                // native UI thread. Read and update from a worker instead.
+                let w = w.clone();
+                thread::spawn(move || {
+                    update_startup_window(&w, None);
+                    refresh_boot_ui(&w);
+                    if test {
+                        let script = r#"setTimeout(() => {
                         const s = document.getElementById('startup-state');
                         const ok = s && !s.textContent.includes('正在读取')
                             && document.querySelector('a[href="./preferences-enable"]')
                             && document.querySelector('a[href="./preferences-disable"]');
                         location.replace(ok ? './preferences-smoke-ok' : './preferences-smoke-fail');
                     }, 250);"#;
-                    if w.eval(script).is_err() { request_shutdown_with_code(w.app_handle(), 7); }
-                }
+                        if w.eval(script).is_err() {
+                            request_shutdown_with_code(w.app_handle(), 7);
+                        }
+                    }
+                });
             }
         })
         .build();
@@ -1336,6 +1371,7 @@ fn main() {
             daemon_failed: AtomicBool::new(false),
             recovering: AtomicBool::new(false),
             boot_transition: AtomicBool::new(false),
+            preferences_opening: AtomicBool::new(false),
         })
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if args.iter().any(|v| v == "--quit") {
@@ -1344,11 +1380,20 @@ fn main() {
             }
             if args.iter().any(|v| v == "--tray-only") { return; }
             if args.iter().any(|v| v == "--autostart-disable") {
-                if app.state::<ShutdownState>().boot_transition.load(Ordering::Acquire) { return; }
-                let result = set_autostart(app, false);
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.set_title(if result { "FRP Pilot" } else { "FRP Pilot - 自动启动设置失败" });
-                }
+                let app = app.clone();
+                thread::spawn(move || {
+                    let lifecycle = app.state::<ShutdownState>();
+                    if lifecycle.phase.load(Ordering::Acquire) != 0 {
+                        return;
+                    }
+                    let Some(_transition) = OpeningGuard::try_acquire(&lifecycle.boot_transition) else {
+                        return;
+                    };
+                    let result = set_autostart(&app, false);
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.set_title(if result { "FRP Pilot" } else { "FRP Pilot - 自动启动设置失败" });
+                    }
+                });
                 return;
             }
             if args.iter().any(|v| v == "--startup-settings") {
@@ -1590,7 +1635,8 @@ fn main() {
                                 return false;
                             }
                             if next.path() == "/__native/data-dir" && next.query().is_none() && next.fragment().is_none() {
-                                open_data_dir(&navigation_app);
+                                let app = navigation_app.clone();
+                                thread::spawn(move || open_data_dir(&app));
                                 return false;
                             }
                             if boot_attach_test && next.path() == "/__desktop_boot_attach_ok" && next.query().is_none() && next.fragment().is_none() {
@@ -1624,7 +1670,12 @@ fn main() {
                         })
                         .on_new_window(move |url, _| {
                             if official_external_url(&url) {
-                                let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+                                // Opening a shell URL can wait on a system
+                                // broker; never do this in WebView2's callback.
+                                let url = url.clone();
+                                thread::spawn(move || {
+                                    let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+                                });
                             }
                             tauri::webview::NewWindowResponse::Deny
                         })
@@ -1673,6 +1724,59 @@ fn main() {
                                       location.replace('/__desktop_recovery_test');
                                       return;
                                     }
+                                    // Real embedded React editor regression. Use DOM events
+                                    // (not privileged OS input injection) and never save the
+                                    // synthetic profile. The editor must be interactive even
+                                    // across background polling and React rerenders.
+                                    const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+                                    const until = async (check, timeout = 6000) => {
+                                      const end = Date.now() + timeout;
+                                      do {
+                                        if (check()) return true;
+                                        await delay(50);
+                                      } while (Date.now() < end);
+                                      return false;
+                                    };
+                                    const create = document.querySelector('.sidebar-shortcuts button');
+                                    if (!create || create.disabled || !create.getClientRects().length) return fail();
+                                    create.focus();
+                                    create.click();
+                                    if (!await until(() => document.querySelector('[role="dialog"] form input[maxlength="128"]'))) return fail();
+                                    const modal = document.querySelector('[role="dialog"]');
+                                    const name = modal.querySelector('form input[maxlength="128"]');
+                                    const option = modal.querySelector('form input[type="checkbox"]');
+                                    const setInput = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+                                    if (!name || !option || name.disabled || name.readOnly || option.disabled || !setInput) return fail();
+                                    name.focus();
+                                    if (document.activeElement !== name) return fail();
+                                    const draft = 'Native WebView QA draft';
+                                    setInput.call(name, draft);
+                                    name.dispatchEvent(new Event('input', {bubbles:true}));
+                                    // Change another controlled field (React should
+                                    // rerender and preserve the draft, not just a
+                                    // temporarily modified raw DOM value).
+                                    const originallyChecked = option.checked;
+                                    option.click();
+                                    name.focus();
+                                    if (!await until(() => name.value === draft && option.checked !== originallyChecked, 2000)) return fail();
+                                    // More than two normal 3.5-second refresh intervals.
+                                    await delay(8000);
+                                    if (!name.isConnected || document.activeElement !== name || name.value !== draft || option.checked === originallyChecked) return fail();
+                                    const secondDraft = draft + ' after refresh';
+                                    setInput.call(name, secondDraft);
+                                    name.dispatchEvent(new Event('input', {bubbles:true}));
+                                    option.click();
+                                    name.focus();
+                                    if (!await until(() => name.value === secondDraft && option.checked === originallyChecked, 2000)) return fail();
+                                    const close = modal.querySelector('.modal-header button');
+                                    if (!close || close.disabled) return fail();
+                                    close.click();
+                                    if (!await until(() => !document.querySelector('[role="dialog"]'))) return fail();
+                                    // The real React input test must not create
+                                    // persistent configuration, then continue
+                                    // the original native attachment exercise.
+                                    const after = await fetch('/api/v1/profiles', {credentials:'same-origin'});
+                                    if (!after.ok || JSON.stringify(await after.json()) !== JSON.stringify(await profiles.json())) return fail();
                                     const prepared = await fetch('/api/v1/exports/prepare', {
                                       method:'POST', credentials:'same-origin',
                                       headers:{'Content-Type':'application/json','X-CSRF-Token':data.csrf_token},
@@ -1706,6 +1810,12 @@ fn main() {
                                 }
                             });
                             let _ = startup.close();
+                            // The dashboard replaced an already-focused
+                            // startup window; explicitly restore keyboard
+                            // focus after that window is closed.
+                            if !tray_only {
+                                let _ = w.set_focus();
+                            }
                             if open_settings { open_startup_window(&h); }
                             monitor_daemon(h.clone(), test || boot_attach_test, recovery_fixture, attached_background);
                         }
@@ -1761,6 +1871,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_operation_guard_prevents_duplicate_workers_and_releases_after_panic() {
+        let flag = AtomicBool::new(false);
+        {
+            let _first = OpeningGuard::try_acquire(&flag).unwrap();
+            assert!(OpeningGuard::try_acquire(&flag).is_none());
+        }
+        assert!(!flag.load(Ordering::Acquire));
+        let result = std::panic::catch_unwind(|| {
+            let _worker = OpeningGuard::try_acquire(&flag).unwrap();
+            panic!("simulated native worker failure");
+        });
+        assert!(result.is_err());
+        assert!(OpeningGuard::try_acquire(&flag).is_some());
+    }
+
     #[test]
     fn official_external_links_are_strictly_scoped() {
         for good in [

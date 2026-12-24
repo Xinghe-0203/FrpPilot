@@ -181,6 +181,7 @@ jobs:
           export SCREENSHOT_DIR="$RUNNER_TEMP/frp-pilot-browser"
           printf 'CHROMIUM=%s\nPILOT_BINARY=%s\nSCREENSHOT_DIR=%s\n' "$CHROMIUM" "$PILOT_BINARY" "$SCREENSHOT_DIR" >> "$GITHUB_ENV"
           python web/tests/browser_fixture.py
+          python web/tests/browser_input_resilience.py
           python web/tests/browser_startup_preferences.py
           test -x "$FRPC_VERIFY"
           python web/tests/browser_advanced_editor.py

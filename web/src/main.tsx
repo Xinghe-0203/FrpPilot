@@ -118,7 +118,9 @@ const nav = [
 type Page = (typeof nav)[number][0];
 function App() {
   const foreground=usePageVisible();
+  const [effects,setEffects]=useState(()=>localStorage.getItem("visualEffects")??"auto");
   const refreshSequence=useRef(0),authEpoch=useRef(0),actionLock=useRef(false);
+  const metricDraftVersion=useRef(0);
   const [selectedProfileId, setSelectedProfileId] = useState("");
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
   const [batchSelected, setBatchSelected] = useState<string[]>([]),
@@ -209,6 +211,10 @@ function App() {
   const navToggle = useRef<HTMLButtonElement>(null),
     navClose = useRef<HTMLButtonElement>(null),
     logBox = useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    localStorage.setItem("visualEffects",effects);
+    document.documentElement.dataset.effects=(effects==="reduced"||(effects==="auto"&&health?.mode==="desktop"))?"reduced":"full";
+  },[effects,health?.mode]);
   const getSession = useCallback(async () => {
     try {
       const s = await api<Session>("/session");
@@ -466,13 +472,14 @@ function App() {
   useEffect(() => {
     if (page === "settings" && session?.authenticated) {
       const ctrl = new AbortController();
+      const draftVersion=metricDraftVersion.current;
       api<MetricSettings | null>(
         "/metrics/settings",
         "GET",
         undefined,
         ctrl.signal,
       )
-        .then((v) => {if(ctrl.signal.aborted)return;
+        .then((v) => {if(ctrl.signal.aborted||draftVersion!==metricDraftVersion.current)return;
           setMetricConfig({
             server_url: v?.server_url ?? "",
             username: v?.username ?? "",
@@ -537,7 +544,7 @@ function App() {
       requestAnimationFrame(() => navToggle.current?.focus());
     };
     const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.isComposing && e.keyCode!==229) {
         e.preventDefault();
         close();
       }
@@ -600,7 +607,7 @@ function App() {
       });
       if(epoch!==authEpoch.current)return;
       setBatchReport({ response, requested: ids, finishedAt: Date.now() });
-      await refresh();
+      void refresh();
     } catch (e) {
       if(epoch!==authEpoch.current)return;
       if (!unauthorized(e))
@@ -610,7 +617,7 @@ function App() {
             "未完成：" +
             redactDiagnostic(String(e)),
         );
-      if(epoch===authEpoch.current)await refresh().catch(() => {});
+      if(epoch===authEpoch.current)void refresh();
     } finally {
       if(epoch===authEpoch.current){batchLock.current = false;setBatchPending(null);setWorking("");}
     }
@@ -626,10 +633,10 @@ function App() {
     setNotice(null);
     try {
       await fn();
-      if (key !== "logout") {if(epoch!==authEpoch.current)return;await refresh();}
-      if (key === "delete") await refreshTelemetrySettings().catch(() => {});
+      if (key !== "logout") {if(epoch!==authEpoch.current)return;void refresh();}
+      if (key === "delete") void refreshTelemetrySettings().catch(() => {});
       if (["latest", "install", "remove","quarantine"].includes(key))
-        await refreshCatalog(undefined, true);
+        void refreshCatalog(undefined, true);
       if(epoch===authEpoch.current)setNotice({ kind: "success", text: message });
     } catch (e) {
       if (epoch===authEpoch.current&&!unauthorized(e)) setNotice({ kind: "error", text: String(e) });
@@ -652,6 +659,7 @@ function App() {
     }
   }
   function create() {
+    setMenu(false);
     setEditor({
       input: {
         name: "",
@@ -662,12 +670,21 @@ function App() {
       },
     });
   }
+  function publishSavedProfile(row:Profile,epoch:number) {
+    if(epoch!==authEpoch.current)return;
+    const {config_toml:_,...summary}=row;
+    // Ignore a pre-commit response that is already in flight.
+    refreshSequence.current++;
+    setProfiles(old=>old.some(p=>p.id===summary.id)?old.map(p=>p.id===summary.id?summary:p):[...old,summary]);
+  }
   async function applyProfile(id:string,input:Input,revision?:string){
     if(!revision)throw Error("配置版本未知，请关闭编辑器，刷新后重新编辑。");
     const active=runtime.some(r=>r.profile_id===id&&r.state==="running");
-    if(!active){await api("/profiles/"+enc(id),"PATCH",input,undefined,revision);return "连接配置已保存"}
+    if(!active){const epoch=authEpoch.current;const row=await api<Profile>("/profiles/"+enc(id),"PATCH",input,undefined,revision);publishSavedProfile(row,epoch);return "连接配置已保存"}
     if(!window.confirm("客户端正在运行。应用配置需先验证，然后停止并重启客户端，现有连接将短暂中断。继续？"))throw Error("已取消应用配置");
+    const epoch=authEpoch.current;
     const result=await api<{ok:boolean;saved:boolean;restarted:boolean;error?:string}>("/profiles/"+enc(id)+"/config-apply","POST",{profile:input,restart:true},undefined,revision);
+    if(result.saved&&epoch===authEpoch.current)refreshSequence.current++;
     if(!result.saved)throw Error(result.error??"配置未保存");
     return result.ok? "连接配置已保存"+(result.restarted?"；客户端已重新启动":""):"配置已保存，但客户端后续操作失败："+redactDiagnostic(result.error??"请检查状态");
   }
@@ -697,7 +714,9 @@ function App() {
   const command = (p: Profile, cmd: string) =>
     action(
       cmd + p.id,
-      () => api("/profiles/" + enc(p.id) + "/" + cmd, "POST"),
+      async () => {const epoch=authEpoch.current;const result=await api<Runtime>("/profiles/" + enc(p.id) + "/" + cmd, "POST");
+        if(epoch===authEpoch.current && result?.profile_id===p.id){refreshSequence.current++;setRuntime(old=>old.some(r=>r.profile_id===p.id)?old.map(r=>r.profile_id===p.id?result:r):[...old,result]);}
+      },
       {
         start: "已提交启动请求；以进程状态为准",
         stop: "已停止请求",
@@ -1654,7 +1673,7 @@ function App() {
           <Card title="选择客户端" action={<div className="actions">{workspaceProfile&&<>
             <Button disabled={!!working||!workspaceProfile.enabled||["running","starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"start")}><Play size={15}/>启动客户端</Button>
             <Button disabled={!!working||!["running","starting","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"stop")}><Square size={15}/>停止客户端</Button></>}<Button onClick={create}><Plus size={15}/>新建配置</Button></div>}><Field label="当前配置"><select value={workspaceProfile?.id??""} onChange={e=>setSelectedProfileId(e.target.value)}>{profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></Field></Card>
-          {workspaceProfile&&page==="config"&&<ConfigPage desktop={health?.mode==="desktop"} key={workspaceProfile.id} profile={workspaceProfile} runtime={rt(workspaceProfile)} onSaved={async()=>{await refresh();setProfileRevision(x=>x+1)}}/>}
+          {workspaceProfile&&page==="config"&&<ConfigPage desktop={health?.mode==="desktop"} key={workspaceProfile.id} profile={workspaceProfile} runtime={rt(workspaceProfile)} onSaved={async()=>{void refresh();setProfileRevision(x=>x+1)}}/>}
           {workspaceProfile&&page==="proxies"&&<Card title="代理工作区" subtitle="运行中修改代理需确认重启；转换状态期间禁止修改。">
             <div className="proxy-quick-add">{["tcp","udp","http","https","stcp","xtcp","sudp","tcpmux"].map(t=><Button key={t} disabled={!!working||["starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void edit(workspaceProfile,undefined,t)}><Plus size={15}/>{t.toUpperCase()}</Button>)}</div>
             <ProfileProxyManager key={workspaceProfile.id+"-"+profileRevision} id={workspaceProfile.id} runtime={rt(workspaceProfile)} globalBusy={!!working} onBusy={v=>setWorking(v?"proxy":"")} onRefresh={()=>refresh()} onEdit={name=>void edit(workspaceProfile,name)} onDelete={(name,revision)=>{if(!window.confirm("删除代理 "+name+"？"))return;void action("delete-proxy",async()=>{const p=await api<Profile>("/profiles/"+enc(workspaceProfile.id));if(p.revision!==revision)throw Error("配置已在其他窗口修改，请刷新并重新检查后操作。");const c=readConfig(p.config_toml??"");c.proxies=c.proxies.filter((q:any)=>q.name!==name);if(Array.isArray(c.start)){const prior=c.start;c.start=prior.filter((q:any)=>q!==name);if(prior.length&&!c.start.length)c.start=["__frp_pilot_no_proxy__"];}const outcome=await applyProfile(p.id,{name:p.name,version:p.version,enabled:p.enabled,auto_start:p.auto_start,config_toml:writeConfig(c)},revision);setProfileRevision(x=>x+1);if(outcome.includes("失败"))throw Error(outcome)},"代理已删除")}}/>
@@ -2094,6 +2113,7 @@ function App() {
                   ))}
                 </div>
               </Card>
+              <div style={{marginTop:16}}><Card title="界面性能" subtitle="减少动态模糊与透明合成，适合虚拟机、远程桌面及低性能显卡；不影响后台连接。"><Field label="视觉效果"><select value={effects} onChange={e=>setEffects(e.target.value)}><option value="auto">自动（桌面减少效果）</option><option value="reduced">减少效果</option><option value="full">完整玻璃效果</option></select></Field></Card></div>
               {health?.mode === "desktop" && (
                 <div style={{ marginTop: 16 }}>
                   <Card
@@ -2159,22 +2179,22 @@ function App() {
                         type="url"
                         placeholder="https://frps.example.com:7500"
                         value={metricConfig.server_url}
-                        onChange={(e) =>
+                        onChange={(e) => {metricDraftVersion.current++;
                           setMetricConfig({
                             ...metricConfig,
                             server_url: e.target.value,
-                          })
+                          });}
                         }
                       />
                     </Field>
                     <Field label="用户名">
                       <input
                         value={metricConfig.username}
-                        onChange={(e) =>
+                        onChange={(e) => {metricDraftVersion.current++;
                           setMetricConfig({
                             ...metricConfig,
                             username: e.target.value,
-                          })
+                          });}
                         }
                       />
                     </Field>
@@ -2190,11 +2210,11 @@ function App() {
                         type="password"
                         autoComplete="new-password"
                         value={metricConfig.password ?? ""}
-                        onChange={(e) =>
+                        onChange={(e) => {metricDraftVersion.current++;
                           setMetricConfig({
                             ...metricConfig,
                             password: e.target.value,
-                          })
+                          });}
                         }
                       />
                     </Field>
@@ -2476,9 +2496,11 @@ function App() {
             onClose={() => setEditor(current=>current===editor?null:current)}
             onSave={async (v) => {
               const epoch=authEpoch.current;
-              const outcome=editor.id?await applyProfile(editor.id,v,editor.revision):(await api("/profiles","POST",v),"连接配置已保存");
+              let outcome:string;
+              if(editor.id) outcome=await applyProfile(editor.id,v,editor.revision);
+              else{const row=await api<Profile>("/profiles","POST",v);publishSavedProfile(row,epoch);outcome="连接配置已保存";}
               if(epoch!==authEpoch.current)return;
-              await refresh();
+              void refresh();
               if(epoch!==authEpoch.current)return;
               setProfileRevision(x=>x+1);
               setNotice({ kind: outcome.includes("失败")?"error":"success", text: outcome });

@@ -83,6 +83,9 @@ export type MetricSettings = {
   has_password?: boolean;
 };
 let token = "";
+// A timed-out write may already have committed. Do not submit it twice from
+// the same UI session; the user must reconcile observed state first.
+const uncertainWrites = new Set<string>();
 export function setToken(t?: string) {
   token = t ?? "";
 }
@@ -109,17 +112,55 @@ export async function api<T>(
   if(revision)headers["If-Match"]='"'+revision+'"';
   if (method !== "GET" && method !== "HEAD" && token)
     headers["X-CSRF-Token"] = token;
-  const r = await fetch(apiUrl(path), {
-    method,
-    credentials: "same-origin",
-    cache:"no-store",
-    headers,
-    signal,
-    ...(data === undefined ? {} : { body: JSON.stringify(data) }),
-  });
-  const body = r.status === 204 ? null : await r.json().catch(() => null);
-  if (!r.ok) throw new ApiError(r.status, body?.error ?? "HTTP " + r.status);
-  return body as T;
+  // Bound both headers and response-body reads. A cancelled mutation may still
+  // finish in the service: never retry automatically or report it as failed.
+  const readOnly = method === "GET" || method === "HEAD";
+  const writeKey=method+" "+path;
+  if(!readOnly&&uncertainWrites.has(writeKey))throw new ApiError(408,"上一次操作结果未知。请核对实际状态，重新打开管理界面后再决定是否提交。");
+  const deadline = readOnly ? (
+    path === "/versions/releases" ? 165_000 :
+    path === "/app-update" ? 90_000 : 30_000
+  ) : path === "/profiles/batch" ? 600_000
+    : path === "/versions/install" || path === "/app-update/prepare" ? 240_000
+    : /\/(config-apply|proxies\/batch|restart|start|stop)$/.test(path) ? 90_000
+    : 45_000;
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, {once:true});
+  let expired = false;
+  const timer = setTimeout(() => {expired=true;controller.abort();},deadline);
+  let receivedStatus:number|undefined;
+  try {
+    const r = await fetch(apiUrl(path), {
+      method,
+      credentials: "same-origin",
+      cache:"no-store",
+      headers,
+      signal:controller.signal,
+      ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+    });
+    receivedStatus=r.status;
+    const body = r.status === 204 ? null : await r.json().catch(error => {
+      if(controller.signal.aborted || r.ok)throw error;
+      return null;
+    });
+    if (!r.ok) throw new ApiError(r.status, body?.error ?? "HTTP " + r.status);
+    return body as T;
+  } catch(error) {
+    // A response with a definite 4xx status rejects the operation; transport
+    // loss, malformed success and server-side 5xx are potentially post-commit.
+    if(!readOnly && (receivedStatus===undefined || receivedStatus<400 || receivedStatus>=500)){
+      uncertainWrites.add(writeKey);
+      throw new ApiError(expired?408:502,"操作响应异常，结果未知；请先刷新并核对实际状态，不要重复提交。");
+    }
+    if(expired)throw new ApiError(408,"服务响应超时，请稍后刷新。");
+    if(receivedStatus!==undefined&&receivedStatus<400&&!(error instanceof ApiError))throw new ApiError(502,"服务响应格式异常，请刷新后核对状态。");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort",abort);
+  }
 }
 export const enc = encodeURIComponent;
 export function date(v: number | string | null | undefined) {
