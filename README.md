@@ -4,7 +4,7 @@
 
 **日常使用：[下载 v1.0.0 正式版](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.0)。** 想比较 Windows 上的输入和滚动手感？本分支另提供 [Windows x64 Electron 试用包与校验方法](docs/electron-experiment.md)。它不会替换正式版，也没有登录前计划任务。
 
-![Electron 总览：测试连接已登录 FRPS；未配置监控，所以流量显示为空](docs/screenshots/electron-experiment-connected.png)
+![Electron 总览：测试连接已登录 FRPS；未配置监控，所以流量显示为空](docs/screenshots/electron-experiment-connected-2026-12-25.png)
 
 *Linux 无头 Electron 中的真实回环连接。进程已运行、客户端已登录、流量仍未知，是三种不同的状态。此图不是 Windows 桌面截图。*
 
@@ -30,7 +30,7 @@
 
 多组配置可以同时运行：「连接与隧道」中勾选配置后批量启动、停止或重启，逐项看结果；某一组失败不代表其他组失败。修改运行中的代理时，先核对将重启的是哪一组。[配置与恢复手册](docs/configuration.md)
 
-![代理管理：一条已注册的 TCP 代理，配置状态、注册状态和 TCP 检测分别显示](docs/screenshots/v1-experience-proxies.png)
+![代理管理：两条已注册的 TCP 代理，配置状态、注册状态和 TCP 检测分别显示](docs/screenshots/electron-experiment-proxies-2026-12-25.png)
 
 *共享前端在 Linux Chromium 下的真实回环测试。TCP 握手成功不等于网页、认证或其他业务已经成功。*
 

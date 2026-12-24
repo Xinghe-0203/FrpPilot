@@ -32,7 +32,7 @@ Get-Content .\BUILD-INFO.json
 4. **试手感。** 在配置编辑器用平时的中文输入法输入、移动光标；在长日志中上滚并等待刷新，确认阅读位置是否保持。切后台再回来，查看未保存的内容。比较 Tauri/Electron 时尽量用相同配置、分辨率和操作，不要让两个管理器同时占用同一转发端口。
 5. **停止与卸载。** 正常情况下点窗口右上角的关闭按钮会收至托盘、继续转发。要停全部实验版连接，从托盘选「退出并停止实验版连接」并确认。退出后再次访问独立测试端口，应已不可达。卸载仅移除程序；本地数据保留，不自动迁移或清空。
 
-![真实 Linux Electron 的实验连接：已登录 FRPS，但尚未绑定监控源](screenshots/electron-experiment-connected.png)
+![真实 Linux Electron 的实验连接：已登录 FRPS，但尚未绑定监控源](screenshots/electron-experiment-connected-2026-12-25.png)
 
 图来自 Linux 的实际 Electron、Rust 管理器和本机 frpc/frps，不是 Windows 截图；此时未配监控，所以能观察到登录，但没有流量曲线。如何绑定、为什么服务器累计不等于当前连接增量，见[监控手册](monitoring.md)。
 
@@ -53,6 +53,8 @@ Get-Content .\BUILD-INFO.json
 | [Linux Electron 真实回环记录](electron-verification-history.md) | Electron/Rust 交互与重启（21 + 2 组）、扩展协议和监控（17 组）：TCP、UDP、HTTP、HTTPS、TCPMUX、STCP、SUDP。测试用自己的服务与临时配置。 | 不验证真实 XTCP 跨 NAT 穿透；Linux 合成输入、文件选择替代与无头渲染不等于 Windows 实机输入、对话框、剪贴板或性能。 |
 
 本轮再次检查发现在旧脱敏备份中 TCPMUX 缺少官方必需的 `multiplexer` 枚举，导致生成模板无法被官方 frpc 校验。已补充仅保留已知 `httpconnect` 的修复和原生 CI 回归，仍不复制认证信息；[上游 TCPMUX 文档](https://gofrp.org/en/docs/features/tcpmux/)。新提交验收应以对应运行结果为准。
+
+2026-12-25 在独立 Linux 环境用官方校验的 Rust 1.100.1、Electron 45.8.2、FRP 0.72.1 重新编译并运行本轮业务源码：真实窗口操作 21 组、整进程重启 2 组，以及实际协议/监控 17 组全部通过。通过实际 API 导出的 TCPMUX 脱敏模板也由官方 frpc 验证。页面截图来自该次真实回环测试；未将云端输入或启动时间作为 Windows 性能证明。另修正真实浏览器转发测试的临时端口批内重复分配问题（同时持有四个端口再释放），未改变产品行为。
 
 **怎样看 PR 的绿色检查：** 本仓库的实验分支向 `main` 发起 PR 时，PR 检查默认验证 GitHub 生成的预合并提交；它不会合并代码或上传下载包。需要取用候选安装包时，看实验分支 push 或手动运行成功的产物，并核对该次运行的 `BUILD-INFO.json`。不能用上一提交的通过状态替新 PR 背书。[GitHub 的 pull_request 事件语义](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
 
