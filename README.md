@@ -1,153 +1,73 @@
-<p align="center">
-  <img src="desktop/icons/128x128.png" width="88" height="88" alt="FRP Pilot" />
-</p>
-<h1 align="center">FRP Pilot</h1>
-<p align="center"><strong>轻量、可视化的 FRP 客户端管理器</strong><br>让复杂的内网穿透配置、版本维护和连接运维更简单。</p>
-<p align="center">
-  <a href="https://github.com/Xinghe-0203/FrpPilot/actions"><img alt="Native qualification" src="https://github.com/Xinghe-0203/FrpPilot/actions/workflows/build.yml/badge.svg" /></a>
-  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-blue" /></a>
-  <a href="https://github.com/Xinghe-0203/FrpPilot/releases">下载与发行</a> · <a href="docs/install.md">安装指南</a> · <a href="https://github.com/Xinghe-0203/FrpPilot/issues">反馈问题</a>
-</p>
+# FRP Pilot
 
-管理多台 FRP 服务器、批量启停连接、编辑代理、更新内核，以及查看实际连接与流量。使用官方 [frpc](https://github.com/fatedier/frp) 执行业务转发；Rust 管理后台、TypeScript 界面和 Tauri 桌面壳独立设计，不另造 FRP 协议。
+用一个界面管理多组 FRP 隧道：选择服务器和代理、启动或停止连接、检查注册状态，并查看能归属到该连接的流量。实际转发由官方 **frpc** 完成；FRP Pilot 负责配置和管理，不提供公共中转服务器。
 
-> **[v1.0.0 正式版](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.0)** 来自 `main`，为 Rust + Tauri 桌面版及 Linux Web 版，不含独立 .NET 客户端或飞牛 FPK。**Windows x64 / ARM64 均未实机验证断电再开机、无人登录时的自动转发**；请勿把登录前自启作为无人值守生产保障。
+**日常使用：[下载 v1.0.0 正式版](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.0)。** 想比较 Windows 上的输入和滚动手感？本分支另提供 [Windows x64 Electron 试用包与校验方法](docs/electron-experiment.md)。它不会替换正式版，也没有登录前计划任务。
 
-![FRP Pilot 实际运行总览](docs/screenshots/overview.png)
+![Electron 总览：测试连接已登录 FRPS；未配置监控，所以流量显示为空](docs/screenshots/electron-experiment-connected-2026-12-25.png)
 
-## 下载与安装
+*Linux 无头 Electron 中的真实回环连接。进程已运行、客户端已登录、流量仍未知，是三种不同的状态。此图不是 Windows 桌面截图。*
 
-从下表选择系统和 CPU 架构。下载后用同版本 [SHA256SUMS](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/SHA256SUMS) 校验；Windows 安装程序未作 Authenticode 签名。安装不需要 Rust、Node.js 或 Go。
+## 选哪个安装包？
 
-| 平台 | x64（Intel / AMD） | ARM64 |
+| 用途 | Intel / AMD x64 | ARM64 |
 |---|---|---|
-| Windows 桌面 | [下载 exe](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-windows-x64.exe) | [下载 exe](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-windows-arm64.exe) |
-| Linux 桌面 | [下载 deb](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-linux-x64.deb) | [下载 deb](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-linux-arm64.deb) |
-| Linux Web | [下载 tar.gz](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-web-linux-x64.tar.gz) | [下载 tar.gz](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-web-linux-arm64.tar.gz) |
+| Windows 桌面（正式版，Tauri / WebView2） | [安装程序 .exe](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-windows-x64.exe) | [安装程序 .exe](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-windows-arm64.exe) |
+| Linux 桌面（正式版，需要 WebKitGTK 4.1） | [安装包 .deb](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-linux-x64.deb) | [安装包 .deb](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-linux-arm64.deb) |
+| Linux 无桌面 / Web（正式版） | [服务包 .tar.gz](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-web-linux-x64.tar.gz) | [服务包 .tar.gz](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/FRP-Pilot-web-linux-arm64.tar.gz) |
+| Windows Electron（实验版，独立安装） | [候选包、校验值和限制](docs/electron-experiment.md) | 不提供 |
 
-Windows 桌面需要 WebView2；Linux 桌面需要 WebKitGTK 4.1，原生系统验证使用 Ubuntu 24.04。Debian 12 容器验证不等于 Debian 12 整机服务或冷启动验收；本版无 macOS 安装包。见[安装、更新与卸载](docs/install.md)和[测试范围及历史版本差异](docs/verification.md)。
+正式版附件用同版本的 [SHA256SUMS](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/SHA256SUMS) 校验。Windows 安装包未作 Authenticode 签名；不要为安装关闭系统防护。v1.0.0 没有 macOS 或 fnOS FPK 正式附件。Linux 支持范围、Web 登录和升级步骤见[安装手册](docs/install.md)。
 
-## 快速开始
+## 第一次连通：把本地网页映射到服务器
 
-1. **准备服务器：** 在自己控制的服务器运行[官方 frps](https://github.com/fatedier/frp/releases)，准备地址、端口、认证 Token，开放实际需要映射的端口。
-2. **准备内核：** v1.0.0 安装包内置构建验收时的官方稳定版 frpc v0.72.1，初次启动在本地校验并安装，无需访问 GitHub API；「内核版本」仍可联网检查最新版及切换指定版本。旧版 v0.1.0 仍依赖联网安装。
-3. **添加连接：** 在「连接管理」新建配置，填写服务器信息和认证，选择传输、TLS 参数。
-4. **配置代理：** 在「代理管理」添加需要转发的本地服务，选择协议、远端端口、压缩与加密；保存并启动。
-5. **验证业务：** 查看 frpc 登录、代理注册和运行日志；从授权访问端实际访问映射服务。进程启动和 TCP 握手成功不等于业务转发成功。
+以下用本机已运行的测试网页 `127.0.0.1:8080` 举例。你需要一台自己管理或获授权使用的 **frps** 服务器，以及可用的远端端口；无需在客户端另装 Go、Rust 或 Node.js。
 
-若有多组配置，可批量启动、停止或重启，每组显示独立结果。更多例子见[配置手册](docs/configuration.md)。
+1. **先确认两端。** 在客户端本机打开测试网页。向服务器管理员确认 frps 地址、控制端口（例如 `7000`）、认证方式和允许映射的端口（例如 `18080`）。不要把未设访问控制的 NAS 管理页直接映射到公网。
+2. **新建连接。** 打开「新建连接」，填写 frps 地址和认证信息。首次启动会从安装包校验并安装内置官方 frpc **0.72.1**，无需查询 GitHub；想改用其他版本，再进入「FRP 版本」。
+3. **添加转发。** 在「代理管理」选择该连接，添加 **TCP** 代理：本地地址 `127.0.0.1`、本地端口 `8080`、远端端口 `18080`。保存后启动连接。
+4. **验证结果。** 在总览看客户端是否登录 frps，在代理列表看是否已注册；最后，从获准访问服务器的设备打开 `http://你的服务器:18080`，应看到同一个网页。若代理已注册却打不开，先查映射端口、防火墙和本地应用，不要仅凭绿色状态反复重装。
+
+多组配置可以同时运行：「连接与隧道」中勾选配置后批量启动、停止或重启，逐项看结果；某一组失败不代表其他组失败。修改运行中的代理时，先核对将重启的是哪一组。[配置与恢复手册](docs/configuration.md)
+
+![代理管理：两条已注册的 TCP 代理，配置状态、注册状态和 TCP 检测分别显示](docs/screenshots/electron-experiment-proxies-2026-12-25.png)
+
+*共享前端在 Linux Chromium 下的真实回环测试。TCP 握手成功不等于网页、认证或其他业务已经成功。*
+
+## 常用操作
+
+| 我想做什么 | 去哪里、看什么 |
+|---|---|
+| 配置压缩与加密 | 在对应代理中设置。压缩可减少部分数据的传输量，但会消耗 CPU；已启用全局 TLS 时一般不需要重复开启逐代理加密。TLS 不等于业务端有访问控制。[上游说明](https://gofrp.org/zh-cn/docs/features/common/network/network/) |
+| 确认一条隧道用了多少流量 | 在「连接与隧道」选中连接，打开「流量」，将配置绑定至正确的 frps 监控源并设置唯一的 `clientID`。连续两次有效采样后才显示增量；未绑定、归属冲突、XTCP 直连均不会补算。不是宽带计费流量。[监控指南](docs/monitoring.md) |
+| 修改或还原配置 | 「配置文件」可预览脱敏 TOML，编辑、校验并应用；「设置 / 关于」可备份并预览恢复。恢复的配置默认禁用；完整备份可能含密钥，请私下保存；任何导出都应检查后再分享。[操作说明](docs/configuration.md) |
+| 换 frpc 版本 | 在「FRP 版本」安装官方版本，再为指定连接切换。GitHub 限流不影响已内置的版本。核心更新与管理器升级是两件事；实验版不会下载安装正式版来覆盖自己。[内置核心来源及校验](docs/bundled-frp.md) |
+| 查掉线、卡顿或输入丢失 | 「运行日志」可暂停跟随，复制前检查私有信息。界面特效可切为「减少效果」。反馈时写清平台、桌面壳、版本和复现步骤；不要上传 Token、完整配置或备份。[故障处理](docs/security.md) |
+| Windows 登录前后自启 | Electron 只支持**当前用户登录后启动**。Tauri v1.0.0 有独立标准账户的登录前计划任务；x64 / ARM64 已验证 Session 0 按需启动，均未实机验证断电后无人登录自动转发。[自启边界与验收](docs/windows-cold-boot.md) |
 
 <details>
-<summary>示例：TCP 映射本地 8080 到服务器 18080</summary>
+<summary>看一张有实际数据的流量表</summary>
 
-```toml
-serverAddr = "your-server.example.com"
-serverPort = 7000
-auth.token = "请替换为自己的令牌"
-transport.tls.enable = true
-transport.tls.useSystemCa = true # frpc >= 0.72.0，frps 须提供可信证书
+![两份独立配置；选中连接在已验证采样区间内双向各增加 128 KiB](docs/screenshots/telemetry-connection.png)
 
-[[proxies]]
-name = "my-web"
-type = "tcp"
-localIP = "127.0.0.1"
-localPort = 8080
-remotePort = 18080
-transport.useCompression = false
-transport.useEncryption = false
-```
-
-默认自签名的 frps 证书不一定受系统 CA 信任。TLS 加密 frpc 与 frps 的链路，不替代应用 HTTPS 或服务认证。保存前请核对版本和服务端证书配置。
+这是早期共享前端在 Linux 测试环境的实际记录，不是本分支新截的 Windows 画面。选中连接的区间增量为 128 KiB，服务器累计为 129 KiB；这两列本来就不应相同。
 
 </details>
 
-## 功能与使用场景
+## 验证与反馈
 
-| 工作区 | 可以做什么 |
-|---|---|
-| 运行总览 | 连接状态、登录时间、代理注册、监控覆盖和真实观测流量 |
-| 连接管理 | 多服务器配置、克隆、筛选、批量启停与重启（最多 32 组）、诊断、首连重试和有限的异常退出恢复 |
-| 代理管理 | TCP、UDP、HTTP、HTTPS、STCP、SUDP、XTCP、TCPMUX 快捷配置；增删改、启用/禁用、连通检测、批量操作；压缩、加密、限速 |
-| 配置文件 | 默认脱敏 TOML 预览、授权完整编辑、导入导出、严格校验和过期编辑冲突保护 |
-| 内核版本 | 从官方发行版安装和切换、校验 SHA-256、保留旧内核回退 |
-| 运行日志 | 最近 300 条搜索、暂停、刷新、清空和脱敏导出 |
-| 监控源 | 多台 frps 监控、显式连接归属、实际区间流量增量及覆盖率 |
-| 设置 | 明暗主题、备份与安全恢复预览、密码、自身发行版检查及校验下载 |
-| 桌面后台 | 当前用户登录自启、托盘运行；Windows 登录前独立后台已实现，双架构原生计划任务按需转发通过；真正断电后无人登录的冷启动未实机验收，不建议作为唯一生产保障 |
-
-**真实流量而非估算：** 需要配置 frps 监控接口；TCP 统计可能在连接关闭后才入账，XTCP 直连流量通常不经过 frps。连接级数据仅统计归属验证后的连续采样增量，不等同于服务器历史累计流量。未知或失败显示不可用。[监控说明](docs/monitoring.md)。
-
-> 桌面交互稳定性也是发布门槛。状态刷新、编辑输入、异常请求和托盘窗口需分别验收，而不仅是后台转发测试。详见[桌面交互稳定性验收](docs/verification.md#桌面交互稳定性验收)。
-
-**真实负载测试：** Linux 云环境的 v1.0.0 优化构建同时启动 32 个实际 frpc，120 秒重复测试内 10,976 次 64 KiB 的 TLS/压缩/加密回环数据校验通过，停止后无残留受管进程。管理后台 RSS 采样最大约 48 MiB（不含各 frpc、frps 与桌面 WebView）。[完整指标与测试边界](docs/verification.md#性能与稳定性)。
-
-## 实际运行界面
-
-以下来自真实 Linux Rust 后端、经校验的官方 frps/frpc 0.72.1 与回环 TCP 服务。监控数据为实际发送量；仅使用隔离测试配置和一次性凭据。不是 Windows/Linux 原生安装包、fnOS 实机或公开安装包升级验收截图。
-
-| 夜间主题 | 多连接管理 |
-|---|---|
-| ![夜间主题](docs/screenshots/overview-dark.png) | ![连接管理](docs/screenshots/connections.png) |
-| 代理管理 | 配置编辑 |
-| ![代理管理](docs/screenshots/proxy-management.png) | ![配置编辑](docs/screenshots/editor.png) |
-
-![实际多客户端并行运行及批量操作](docs/screenshots/multi-profiles.png)
+- [v1.0.0 正式包验证记录](docs/verification.md)：区分四架构原生安装、真实转发和未完成的物理冷启动验证。
+- [Electron 候选包的证据与待测项](docs/electron-experiment.md)：按提交核对 Windows 安装测试、Linux 真实协议测试和仍待 Windows 实机确认的输入法及托盘体验。
+- [报告问题](https://github.com/Xinghe-0203/FrpPilot/issues) · [更新日志](CHANGELOG.md) · [安装、升级与卸载](docs/install.md)
 
 <details>
-<summary>更多实际截图：配置、日志、内核、监控和设置</summary>
+<summary>开发、构建与项目引用</summary>
 
-| 脱敏配置预览 | 内核版本 |
-|---|---|
-| ![TOML 配置预览](docs/screenshots/config-preview.png) | ![官方内核版本](docs/screenshots/versions.png) |
-| 运行日志 | 设置与备份 |
-| ![运行日志](docs/screenshots/logs.png) | ![设置与备份](docs/screenshots/settings.png) |
-| 按连接观测流量 | 监控源 |
-| ![监控流量](docs/screenshots/telemetry-connection.png) | ![监控源](docs/screenshots/telemetry-sources.png) |
+**分工：** React / TypeScript 绘制界面，Rust 负责认证、按配置管理进程、日志与流量归属；Tauri 或 Electron 管理窗口和系统集成。转发路径是本地服务 ↔ frpc ↔ frps，不经过 React 或桌面壳。
 
-</details>
-
-## 常见问题
-
-- **无法连接？** 确认 frps 已运行、服务器监听端口可达、认证参数正确、TLS 证书可信；再检查代理注册及本地服务，不要只检查 PID。
-- **运行中能改配置吗？** 可以编辑，但应用前须明确确认严格校验与重启。该组连接可能中断；其他组不需要重启。
-- **更新会覆盖配置吗？** FRP 内核支持指定版本切换。管理器自身只校验并保存兼容安装包，不自动执行或提权；更新前应备份并退出。下载提交不等于已保存。
-- **桌面界面不流畅怎么办？** 在「设置 / 关于 → 通用 → 界面性能」选择「减少效果」降低阴影与渐变（自动模式在桌面默认减少效果）；喜欢玻璃质感可手动选择完整静态玻璃效果。两种模式都不再使用实时背景模糊。启动设置和配置编辑不影响后台 FRP 转发。若操作提示结果未知，请先刷新核对状态，不要重复提交。
-- **桌面版为什么出现登录界面？** 桌面启动时自动建立本机管理会话。若会话已过期或主动锁定，点击「重新连接本机服务」即可重新验证；不会重启现有 FRP 连接。独立 Linux Web 管理端仍使用管理员密码。
-- **电脑没登录也能自启吗？** v0.1.0 桌面版仅支持登录后自启。v1.0.0 的 Windows 登录前启动方式采用独立本地标准用户的计划任务，管理员完成机器安装和专用账户登记后由同一标准用户启用。双架构实际已安装产品的独立账户 Session 0 任务按需转发与桌面接管已通过，但冷启动尚未验收，不建议用于生产环境。进展及待验证的冷启动证据请见[验收矩阵](docs/verification.md#windows-登录前计划任务验收v100)。Linux Web 可由管理员配置 systemd 用户服务及 lingering。
-- **能备份迁移吗？** 支持脱敏模板和完整配置备份；恢复新配置默认禁用、不自动运行。完整备份可能含明文密钥，请私密保存。
-- **目前哪些功能经过验证？** 真实回环 TCP、UDP、HTTP、STCP、监控、恢复和首次自动下载已有 Linux 测试记录；HTTPS、SUDP、XTCP/NAT、TCPMUX 等虽支持配置，不能等同于已完成实际协议测试。以同一提交的[验收矩阵](docs/verification.md)及 [GitHub Actions](https://github.com/Xinghe-0203/FrpPilot/actions) 判断目标平台是否合格。
-
-## 用户手册
-
-- [安装、启动、升级、卸载与数据目录](docs/install.md)
-- [配置、代理管理、版本切换与备份](docs/configuration.md)
-- [连接状态、监控与流量统计](docs/monitoring.md)
-- [安全与故障处理](docs/security.md)
-- [功能验证与测试边界](docs/verification.md)
-- [更新日志](CHANGELOG.md)
-
-<details>
-<summary>开发者与贡献者</summary>
-
-Rust + Tokio + Axum；React + TypeScript + Vite；Tauri 桌面壳。管理后台不处于业务数据转发路径。
-
-- [架构、开发构建和真实测试](docs/development.md)
-- [依赖安全审计与发布规则](docs/dependency-audit.md)
-- [正式发行维护流程](packaging/RELEASING.md)
+- [本地开发与构建](docs/development.md) · [CI 与依赖审计](docs/dependency-audit.md) · [正式发行流程](packaging/RELEASING.md)
+- 转发与配置：[fatedier/frp](https://github.com/fatedier/frp)、[FRP 官方手册](https://gofrp.org/zh-cn/docs/)。内置 frpc 使用其 [Apache-2.0 许可证](licenses/FRP-LICENSE.txt)；管理器源码采用 [MIT](LICENSE)。
+- 后台：[Rust](https://www.rust-lang.org/)、[Tokio](https://tokio.rs/)、[Axum](https://github.com/tokio-rs/axum)。界面：[React](https://react.dev/)、[TypeScript](https://www.typescriptlang.org/)、[Vite](https://vite.dev/)、[Lucide 图标](https://lucide.dev/)。
+- 桌面与分发：[Tauri](https://tauri.app/)、[Electron](https://www.electronjs.org/)、[Inno Setup](https://jrsoftware.org/isinfo.php)、[GitHub Actions](https://docs.github.com/actions)、[GitHub Releases](https://docs.github.com/repositories/releasing-projects-on-github/about-releases)。
 
 </details>
-
-## 许可证与致谢
-
-FRP Pilot 自身源码使用 [MIT 许可证](LICENSE)。官方 frpc 是独立程序，仍遵守其 [Apache-2.0 许可证](licenses/FRP-LICENSE.txt)，不因管理器的许可而改变。内置归档的来源、版本、四架构 SHA-256 和更新方式见[内置核心说明](docs/bundled-frp.md)。
-
-### 项目引用
-
-- [fatedier/frp](https://github.com/fatedier/frp)（Apache-2.0）：实际穿透内核，官方二进制及配置协议。
-- [FRP 官方手册](https://gofrp.org/zh-cn/docs/)：配置与使用规范。
-- [Rust](https://www.rust-lang.org/) · [Tokio](https://tokio.rs/) · [Axum](https://github.com/tokio-rs/axum)：服务管理与 Web API。
-- [React](https://react.dev/) · [TypeScript](https://www.typescriptlang.org/) · [Vite](https://vite.dev/) · [Lucide](https://lucide.dev/)：界面、图标。
-- [Tauri](https://tauri.app/)：桌面壳。
-- [GitHub Actions](https://docs.github.com/actions) · [GitHub Releases](https://docs.github.com/repositories/releasing-projects-on-github/about-releases)：CI 与发行。
-
-所有第三方依赖的许可及归属以其官方项目和发行包内的许可证为准。

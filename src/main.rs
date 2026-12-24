@@ -5,6 +5,7 @@ mod backup;
 mod bundled_pin;
 mod config;
 mod desktop_boot;
+mod desktop_preferences;
 mod exports;
 mod metrics;
 mod store;
@@ -50,6 +51,9 @@ struct Args {
     allow_remote: bool,
     #[arg(long, conflicts_with = "desktop_background")]
     desktop: bool,
+    /// Enable the explicit non-secret UI preference store for the Electron launcher.
+    #[arg(long, requires = "desktop")]
+    desktop_ui_preferences: bool,
     /// Same-user managed background mode; no stdin dependency. Windows boot
     /// integration is registered separately by the desktop launcher.
     #[arg(long, conflicts_with = "desktop")]
@@ -71,6 +75,7 @@ struct DownloadState {
 struct App {
     auth: Auth,
     desktop_boot: Option<desktop_boot::DesktopBoot>,
+    desktop_ui_preferences: bool,
     store: Store,
     supervisor: Supervisor,
     telemetry: telemetry::TelemetryManager,
@@ -1331,6 +1336,7 @@ fn router(a: App) -> Router {
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/password", post(password))
+        .route("/desktop-preferences", get(desktop_preferences::get).put(desktop_preferences::put).layer(axum::extract::DefaultBodyLimit::max(512)))
         .route("/profiles", get(list_profiles).post(create_profile))
         .route("/profiles/batch", post(batch_profiles))
         .route(
@@ -1782,6 +1788,7 @@ async fn main() -> Result<()> {
     let updates = app_updates::UpdateDownloads::new(root.join("updates"))?;
     let a = App {
         auth,
+        desktop_ui_preferences: args.desktop_ui_preferences,
         desktop_boot,
         shutdown,
         store: profile_store,
@@ -2200,6 +2207,7 @@ mod app_update_route_tests {
         let root = temp.path().join("private");
         private_dir(&root).unwrap();
         let app = App {
+            desktop_ui_preferences: false,
             desktop_boot: None,
             auth: Auth::open(&root, Some(PASSWORD.into()), None, "/".into(), false).unwrap(),
             store: Store::open(root.join("profiles")).unwrap(),
@@ -2495,6 +2503,7 @@ mod version_recovery_route_tests {
         private_dir(&root).unwrap();
         let password = "fixture-only-password";
         let app = App {
+            desktop_ui_preferences: false,
             desktop_boot: None,
             auth: Auth::open(&root, Some(password.into()), None, "/".into(), false).unwrap(),
             store: Store::open(root.join("profiles")).unwrap(),

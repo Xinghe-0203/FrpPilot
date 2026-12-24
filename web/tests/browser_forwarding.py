@@ -1,5 +1,6 @@
 """Real UI forwarding and screenshot check; isolated official loopback FRPS, no user data."""
 import sys, os, time, socket, socketserver, threading, tempfile, secrets, subprocess, pathlib, json
+from contextlib import ExitStack
 base_repo=pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(base_repo/'tests'))
 from loopback_e2e import get_fixture, unused_port, Echo, eventually, terminate, daemon_env
@@ -8,7 +9,13 @@ dest=pathlib.Path(os.environ.get('SCREENSHOT_DIR',str(base_repo/'docs/screenshot
 with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
  base=pathlib.Path(tmp);frps=get_fixture(base,pathlib.Path(os.environ['FRP_ARCHIVE']) if os.environ.get('FRP_ARCHIVE') else None)
  echo=socketserver.ThreadingTCPServer(('127.0.0.1',0),Echo);echo.daemon_threads=True;threading.Thread(target=echo.serve_forever,daemon=True).start()
- sp,rp,ap,mp=[unused_port() for _ in range(4)]; assert len({sp,rp,ap,mp,echo.server_address[1]})==5
+ # Hold all four reservations at once: repeatedly opening and closing a socket
+ # allows the kernel to reissue a just-returned port to this very fixture.
+ with ExitStack() as reservations:
+  slots=[reservations.enter_context(socket.socket()) for _ in range(4)]
+  for slot in slots:slot.bind(('127.0.0.1',0))
+  sp,rp,ap,mp=(slot.getsockname()[1] for slot in slots)
+ assert len({sp,rp,ap,mp,echo.server_address[1]})==5
  pw=secrets.token_urlsafe(24);tok=secrets.token_urlsafe(24)
  config=base/'frps.toml';config.write_text(f'bindAddr = "127.0.0.1"\nproxyBindAddr = "127.0.0.1"\nbindPort = {sp}\nauth.token = "{tok}"\ntransport.tls.force = true\nwebServer.addr = "127.0.0.1"\nwebServer.port = {mp}\nwebServer.user = "monitor"\nwebServer.password = "{pw}"\nenablePrometheus = true\n')
  proc=pilot=None;page=None;pid=None
@@ -111,7 +118,7 @@ with tempfile.TemporaryDirectory(prefix='frp-pilot-real-ui-') as tmp:
     page.get_by_role('button',name='暂停轮询').click()
     page.get_by_role('button',name='立即刷新').click()
     page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='清空日志').click()
-    expect(page.get_by_text('当前客户端日志已清空',exact=True)).to_be_visible()
+    expect(page.get_by_text('已清空发起操作时所选客户端的日志',exact=True)).to_be_visible()
     expect(page.get_by_text('没有日志记录。',exact=True)).to_be_visible(timeout=10000)
     page.get_by_role('button',name='设置 / 关于').click()
     page.get_by_role('tab',name='备份与更新').click();expect(page.get_by_role('heading',name='备份与恢复')).to_be_visible()

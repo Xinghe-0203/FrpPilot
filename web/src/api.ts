@@ -24,6 +24,23 @@ export type Input = Pick<
 > & {
   config_toml: string;
 };
+// The manager returns a full Profile + current revision from create/PATCH.
+// Check the successful receipt before dismissing a private draft.
+export function profileReceipt(body:unknown,expectedId?:string):boolean{
+  if(!body||typeof body!=="object")return false;
+  const p=body as Profile;
+  return typeof p.id==="string"&&p.id.length>0&&(!expectedId||p.id===expectedId)&&
+    typeof p.name==="string"&&typeof p.version==="string"&&typeof p.enabled==="boolean"&&
+    typeof p.auto_start==="boolean"&&typeof p.config_toml==="string"&&typeof p.revision==="string"&&
+    /^[0-9a-f]{64}$/.test(p.revision);
+}
+export function configApplyReceipt(body:unknown):boolean{
+  if(!body||typeof body!=="object")return false;
+  const value=body as {ok?:unknown;saved?:unknown;restarted?:unknown;error?:unknown};
+  return typeof value.ok==="boolean"&&typeof value.saved==="boolean"&&typeof value.restarted==="boolean"&&
+    (!value.ok||value.saved)&&(!value.restarted||(value.ok&&value.saved))&&
+    (value.error===undefined||value.error===null||typeof value.error==="string");
+}
 export type Runtime = {
   profile_id: string;
   state: string;
@@ -106,6 +123,7 @@ export async function api<T>(
   data?: unknown,
   signal?: AbortSignal,
   revision?: string,
+  validate?: (body:unknown)=>boolean,
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (data !== undefined) headers["Content-Type"] = "application/json";
@@ -114,7 +132,14 @@ export async function api<T>(
     headers["X-CSRF-Token"] = token;
   // Bound both headers and response-body reads. A cancelled mutation may still
   // finish in the service: never retry automatically or report it as failed.
-  const readOnly = method === "GET" || method === "HEAD";
+  // This one POST validates a plan without committing any profiles. It still
+  // needs CSRF authentication; a failed preview cannot have written data.
+  // A reachability probe is also observational; aborting it cannot commit
+  // configuration or leave an ambiguous write. Keep POST/CSRF authorization.
+  const readOnly = method === "GET" || method === "HEAD" ||
+    (method === "POST" && /^\/profiles\/[^/]+\/probe$/.test(path)) ||
+    (method === "POST" && path === "/backup/import" && data!==null &&
+      typeof data==="object" && (data as {dry_run?:unknown}).dry_run===true);
   const writeKey=method+" "+path;
   if(!readOnly&&uncertainWrites.has(writeKey))throw new ApiError(408,"上一次操作结果未知。请核对实际状态，重新打开管理界面后再决定是否提交。");
   const deadline = readOnly ? (
@@ -146,6 +171,7 @@ export async function api<T>(
       return null;
     });
     if (!r.ok) throw new ApiError(r.status, body?.error ?? "HTTP " + r.status);
+    if(validate&&!validate(body))throw Error("响应结构异常");
     return body as T;
   } catch(error) {
     // A response with a definite 4xx status rejects the operation; transport
@@ -163,12 +189,15 @@ export async function api<T>(
   }
 }
 export const enc = encodeURIComponent;
+// Constructing an Intl formatter for every line causes long tasks when a log
+// view opens. Use the same locale/options for every timestamp in this session.
+const logDate=new Intl.DateTimeFormat("zh-CN",{year:"numeric",month:"numeric",day:"numeric",hour:"numeric",minute:"numeric",second:"numeric",hour12:false});
 export function date(v: number | string | null | undefined) {
   if (v === null || v === undefined) return "—";
   const d = new Date(typeof v === "number" && v < 100000000000 ? v * 1000 : v);
   return Number.isNaN(d.valueOf())
     ? "—"
-    : d.toLocaleString("zh-CN", { hour12: false });
+    : logDate.format(d);
 }
 export function size(v: number | null | undefined) {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";

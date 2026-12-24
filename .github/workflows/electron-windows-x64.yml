@@ -1,0 +1,160 @@
+name: Electron experiment · Windows x64
+on:
+  push:
+    branches: [main, experiment/electron-windows-x64]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: electron-windows-x64-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  browser-regression:
+    # PR runs test GitHub's proposed merge commit, never pull_request_target.
+    if: >-
+      (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
+      github.ref == 'refs/heads/experiment/electron-windows-x64' ||
+      (github.event_name == 'pull_request' && github.head_ref == 'experiment/electron-windows-x64' &&
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build shared React and run browser regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd web && npm ci && npm test && npm run build)
+          python -m pip install playwright==1.62.0
+          python -m playwright install --with-deps chromium
+          export CHROMIUM="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
+          python web/tests/browser_fixture.py
+          python web/tests/browser_electron_experiment.py
+          python web/tests/browser_backup_safety.py
+          python web/tests/browser_native_handoff_race.py
+          python web/tests/browser_core_catalog_safety.py
+          python web/tests/browser_config_receipt_safety.py
+          python web/tests/browser_probe_safety.py
+          python web/tests/browser_proxy_revision_safety.py
+          python web/tests/browser_input_resilience.py
+          python web/tests/browser_reading_position.py
+          python web/tests/browser_toml_draft_safety.py
+          python web/tests/browser_active_profile.py
+          python web/tests/browser_desktop_session.py
+          python web/tests/browser_startup_preferences.py
+          python web/tests/browser_editor_performance.py
+          echo "CHROMIUM=$CHROMIUM" >> "$GITHUB_ENV"
+      - name: Exact Linux backend UI preference persistence
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu --profile minimal
+          rustup default 1.100.1-x86_64-unknown-linux-gnu
+          python tests/prepare_ci_fixture.py "$RUNNER_TEMP/frp-electron-linux"
+          # prepare_ci_fixture exports pins through GITHUB_ENV for the next step.
+      - name: Build verified Linux service and exercise persistence on restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --all-targets --features bundled-frp
+          cargo build --release --locked --features bundled-frp
+          python tests/desktop_preferences_e2e.py --pilot "$PWD/target/release/frp-pilot" --chromium "$CHROMIUM"
+          python web/tests/browser_advanced_editor.py
+          python tests/protocol_e2e.py --pilot "$PWD/target/release/frp-pilot" --archive "$FRP_ARCHIVE"
+          PILOT_BINARY="$PWD/target/release/frp-pilot" SCREENSHOT_DIR="$RUNNER_TEMP/frp-telemetry-screens" python web/tests/browser_telemetry.py
+  build-install-verify:
+    # PR runs test GitHub's proposed merge commit, never pull_request_target.
+    if: >-
+      (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
+      github.ref == 'refs/heads/experiment/electron-windows-x64' ||
+      (github.event_name == 'pull_request' && github.head_ref == 'experiment/electron-windows-x64' &&
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: windows-2022
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            packaging/electron/package-lock.json
+      - name: Build shared React with interaction regressions
+        working-directory: web
+        shell: bash
+        run: npm ci && npm audit --package-lock-only --ignore-scripts --audit-level=low && npm audit --package-lock-only --ignore-scripts --audit-level=low --omit=dev && npm test && npm run build
+      - name: Test Electron-only contracts and pin packaging tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --prefix packaging/electron --ignore-scripts --no-audit
+          npm audit --prefix packaging/electron --package-lock-only --ignore-scripts --audit-level=low
+          python -m unittest discover -s packaging/electron -p 'test_*.py'
+      - name: Verify official FRP and build native x64 Rust manager with embedded UI/core
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          rustup default 1.100.1-x86_64-pc-windows-msvc
+          test "$(rustc --print host-tuple)" = x86_64-pc-windows-msvc
+          python tests/prepare_ci_fixture.py "$RUNNER_TEMP/frp-electron-frp"
+      - name: Test native Rust manager and build exact embedded candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --all-targets --features bundled-frp
+          cargo build --release --locked --features bundled-frp
+      - name: Exercise Electron policy and authenticated export against actual built daemon
+        shell: bash
+        run: |
+          set -euo pipefail
+          export FRP_PILOT_TEST_BINARY="$(cygpath -w "$PWD/target/release/frp-pilot.exe")"
+          node --test electron/test/*.test.cjs electron/tests/*.test.cjs
+          node electron/test/owned-service.cjs "$FRP_PILOT_TEST_BINARY"
+      - name: Assemble Electron runtime, verify binary fuses, compile per-user installer
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $stage=Join-Path $env:RUNNER_TEMP 'electron-stage'
+          $out=Join-Path $env:GITHUB_WORKSPACE 'artifacts\electron'
+          python packaging/electron/stage.py --stage "$stage" --sidecar target/release/frp-pilot.exe
+          if($LASTEXITCODE -ne 0){throw 'Runtime staging failed'}
+          # Do not depend on the mutable ISCC version preinstalled in the hosted image.
+          $toolSetup=Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          $toolsDir=Join-Path $env:RUNNER_TEMP 'pinned-inno-6.7.4'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $toolSetup
+          if((Get-FileHash $toolSetup -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'){throw 'Pinned Inno Setup compiler digest mismatch'}
+          $tool=Start-Process $toolSetup -ArgumentList @('/CURRENTUSER','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/DIR="' + $toolsDir + '"')) -PassThru -Wait
+          if($tool.ExitCode -ne 0){throw 'Compiler setup failed'}
+          $iscc=Join-Path $toolsDir 'ISCC.exe'
+          if(-not(Test-Path -LiteralPath $iscc)){throw 'Pinned compiler missing'}
+          & $iscc "/DStage=$stage" "/DOutDir=$out" packaging/electron/windows-x64.iss
+          if($LASTEXITCODE -ne 0){throw 'Installer compilation failed'}
+          $setup=Get-Item (Join-Path $out 'FRP-Pilot-Electron-Experiment-windows-x64-setup.exe')
+          $manager=(Get-Item target/release/frp-pilot.exe).FullName
+          & ./packaging/electron/qualify.ps1 -Installer $setup.FullName -ExpectedSidecar $manager -Stage $stage
+          [ordered]@{commit=$env:GITHUB_SHA;arch='windows-x64';runtime='Electron 45.8.2';node=(node --version);rust=(rustc --version);inno='6.7.4';inno_file_version=(Get-Item $iscc).VersionInfo.FileVersion;inno_installer_sha256=(Get-FileHash $toolSetup -Algorithm SHA256).Hash.ToLowerInvariant();sidecar_sha256=(Get-FileHash $manager -Algorithm SHA256).Hash.ToLowerInvariant();scope='unsigned isolated experiment; no pre-login or hardware cold-boot acceptance'} | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $out 'BUILD-INFO.json')
+          $sum=(Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sum  $($setup.Name)" | Set-Content -Encoding ascii (Join-Path $out 'SHA256SUMS')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        # Only exact branch builds are downloadable candidates; PR tests validate the merge.
+        # Main builds this isolated Windows x64 artifact even after the experiment branch is removed.
+        if: github.event_name != 'pull_request'
+        with:
+          name: frp-pilot-electron-windows-x64-${{ github.sha }}
+          path: artifacts/electron/*
+          if-no-files-found: error
+          retention-days: 30

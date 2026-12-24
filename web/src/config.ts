@@ -11,7 +11,17 @@ export type Proxy = Obj & {
   secretKey?: string;
 };
 export function readConfig(t: string): Obj {
-  return parse(t) as Obj;
+  try{return parse(t) as Obj;}
+  catch(error){
+    // smol-toml embeds a source code block in parser errors. Unknown TOML
+    // keys can carry credentials, so do not display any raw parser excerpt.
+    const pos=error as {line?:unknown;column?:unknown}|null;
+    const line=pos?.line,col=pos?.column;
+    const location=typeof line==="number"&&Number.isSafeInteger(line)&&line>0
+      ? "（第 "+line+" 行"+(typeof col==="number"&&Number.isSafeInteger(col)&&col>0?"，第 "+col+" 列":"")+"）"
+      : "";
+    throw Error("TOML 配置语法无效"+location+"，请检查后重试。");
+  }
 }
 export function writeConfig(v: Obj): string {
   return stringify(v);
