@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real official FRP relay in independently owned background mode.
 Linux exercises the private boot-daemon protocol. Windows CI additionally
-registers a disposable, least-privilege same-user S4U BootTrigger task and
+registers a disposable, least-privilege same-user dedicated-standard-account PASSWORD BootTrigger task and
 starts it on demand in Session 0. This is NOT a cold-boot/reboot test.
 """
 import argparse
@@ -19,6 +19,8 @@ import socket
 import socketserver
 import subprocess
 import tempfile
+import sys
+import tomllib
 import threading
 import time
 import urllib.error
@@ -36,13 +38,15 @@ def connection():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
 
-def request(opener, origin, method, route, payload=None, csrf=None, expected=None):
+def request(opener, origin, method, route, payload=None, csrf=None, expected=None, if_match=None):
     req = urllib.request.Request(origin+route, method=method,
         data=json.dumps(payload).encode() if payload is not None else None)
     req.add_header("Content-Type", "application/json")
     req.add_header("Origin", origin)
     if csrf:
         req.add_header("X-CSRF-Token", csrf)
+    if if_match:
+        req.add_header("If-Match", chr(34)+if_match+chr(34))
     try:
         response=opener.open(req, timeout=180)
     except urllib.error.HTTPError as error:
@@ -122,20 +126,6 @@ def powershell(script, env=None, phase="command"):
 
 def ps_quote(value):
     return "'" + str(value).replace("'","''") + "'"
-
-def elevated_scheduler(script, op, pilot, service, sid, test_id):
-    # Same-user UAC registration uses the unmodified production script.
-    # No account password, token or key is passed to the elevated process.
-    args = ("& "+ps_quote(script)+" -Operation "+ps_quote(op)+" -ExecutablePath "+ps_quote(pilot)+
-            " -DataDir "+ps_quote(service)+" -ExpectedSid "+ps_quote(sid)+" -TestId "+ps_quote(test_id))
-    encoded=base64.b64encode(("try { "+args+"; exit 0 } catch { exit 1 }").encode("utf-16-le")).decode("ascii")
-    wrapper=(r"$p=Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') "
-             "-ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','"+encoded+
-             "') -Verb RunAs -WindowStyle Hidden -PassThru; "
-             "if(-not $p.WaitForExit(90000)){throw 'Same-user UAC task operation timed out'}; "
-             "if($p.ExitCode -ne 0){throw 'Same-user UAC task operation failed'}")
-    powershell(wrapper,phase="scheduler-elevated")
-
 
 def print_task_snapshot(phase, snapshot):
     assert phase in ("register", "start", "waiting", "failed")
@@ -250,13 +240,14 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--pilot",type=Path,required=True);p.add_argument("--archive",type=Path)
     p.add_argument("--scheduler-script",type=Path);p.add_argument("--desktop",type=Path)
+    p.add_argument("--migration-backup",type=Path)
     args=p.parse_args();pilot=args.pilot.resolve(strict=True);windows=os.name=="nt"
     if windows:
-        if os.environ.get("GITHUB_ACTIONS")!="true" or not args.scheduler_script or not args.desktop:
+        if os.environ.get("GITHUB_ACTIONS")!="true" or not args.scheduler_script or not args.desktop or not args.migration_backup:
             p.error("Windows task fixture is restricted to disposable GitHub Actions runners")
         script=args.scheduler_script.resolve(strict=True);desktop=args.desktop.resolve(strict=True)
         if os.environ.get("FRP_BOOT_FIXTURE_WORKER")!="1":
-            p.error("Windows S4U qualification requires the ordinary-user CI wrapper")
+            p.error("Windows qualification requires the dedicated standard-user CI wrapper")
         test_id=os.environ.get("FRP_BOOT_TEST_ID","")
         assert re.fullmatch(r"[a-f0-9]{32}",test_id),"Invalid isolated task ID"
         identity=json.loads(powershell("""$id=[Security.Principal.WindowsIdentity]::GetCurrent(); $p=[Security.Principal.WindowsPrincipal]::new($id); @{sid=$id.User.Value;admin=$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator);local=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)}|ConvertTo-Json -Compress""",phase="identity"))
@@ -264,28 +255,53 @@ def main():
         assert re.fullmatch(r"S-1-5-21-(?:[0-9]+-){3}[0-9]+",sid) and not sid.endswith("-500"),"Expected non-built-in local user"
         assert sid==os.environ.get("FRP_BOOT_EXPECTED_SID") and not identity["admin"],"Expected same-user medium worker"
         assert os.path.normcase(identity["local"])==os.path.normcase(os.environ["LOCALAPPDATA"]),"Worker known-folder mismatch"
-        fixture=Path(identity["local"])/"io.frppilot.desktop"/("boot-test-"+test_id)
+        fixture=Path(identity["local"])/"io.frppilot.desktop"
         service=fixture/"service";assert not fixture.exists()
         # The ordinary medium account creates the private root via the actual
         # manager. Do not synthesize an elevated ACL or change system ACLs.
-        task=f"FRP-Pilot-Boot-{sid}-test-{test_id}"
-        def scheduler(op, elevated=False):
-            if elevated:
-                elevated_scheduler(script,op,pilot,service,sid,test_id)
-                return scheduler("Status")
-            result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",str(script),"-Operation",op,"-ExecutablePath",str(pilot),"-DataDir",str(service),"-ExpectedSid",sid,"-TestId",test_id],capture_output=True,text=True,timeout=90)
+        task=f"FRP-Pilot-Boot-{sid}"
+        migration_source=json.loads(args.migration_backup.resolve(strict=True).read_text(encoding="utf-8"))
+        migration_original=migration_source["backup"]["profiles"][0]
+        original_toml=tomllib.loads(migration_original["config_toml"])
+        def scheduler(op):
+            result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",str(script),"-Operation",op,"-ExecutablePath",str(pilot),"-DataDir",str(service),"-ExpectedSid",sid ],capture_output=True,text=True,timeout=90)
             if result.returncode:
                 for line in result.stdout.splitlines():
                     if re.fullmatch(r"FRP_TASK_ERROR (preflight|identity|paths|scheduler|lookup|ownership|mutation|snapshot) -?[0-9]+",line) or re.fullmatch(r"FRP_TASK_IDENTITY match=(true|false) ordinary=(true|false) rid500=(true|false)",line):
                         print(line,flush=True)
                 raise RuntimeError(f"Production scheduler {op} failed (exit={result.returncode})")
             return json.loads(result.stdout.strip().splitlines()[-1])
+        def gui_pids():
+            probe=dict(os.environ,BOOT_UI_EXE=str(desktop))
+            out=powershell("""$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $ids=@(); foreach($p in @(Get-CimInstance Win32_Process -Filter "Name='frp-pilot-desktop.exe'")){ if($p.ExecutablePath -ine $env:BOOT_UI_EXE){continue}; try{if((Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid).Sid -ceq $sid){$ids+=@([int]$p.ProcessId)}}catch{} }; ConvertTo-Json -InputObject @($ids) -Compress""",probe,phase="gui-identity")
+            return json.loads(out)
+        def current_gui():
+            ids=gui_pids()
+            return ids[0] if len(ids)==1 else 0
+        def open_settings_native():
+            subprocess.Popen([str(desktop),"--startup-settings"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            return eventually(current_gui,timeout=60)
+        def quit_native():
+            if gui_pids():
+                result=subprocess.run([str(desktop),"--quit"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=40)
+                if result.returncode!=0:raise RuntimeError("Actual GUI quit command failed")
+                eventually(lambda:not gui_pids(),timeout=60)
+        def click_native(pid,operation):
+            script=Path(__file__).with_name("windows_gui_activation.ps1")
+            result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",str(script),"-ProcessId",str(pid),"-Action",operation],capture_output=True,text=True,timeout=110)
+            for line in result.stdout.splitlines():
+                if re.fullmatch(r"PASS actual native (startup preferences accessible|accessible control invoked: (Enable|Start|Stop|Remove) \(independent task/relay check follows\))",line) or re.fullmatch(r"HOSTED_UIA_UNAVAILABLE (window-not-accessible|no-accessibility-descendants)",line):
+                    print(line,flush=True)
+            if operation=="Inspect" and result.returncode==31:
+                return False
+            if result.returncode!=0:raise RuntimeError(f"Actual native GUI action failed: {operation} (exit={result.returncode})")
+            return True
     else:
-        if args.scheduler_script or args.desktop:p.error("Windows native flags not supported on Linux")
+        if args.scheduler_script or args.desktop or args.migration_backup:p.error("Windows native flags not supported on Linux")
         scheduler=None
     with tempfile.TemporaryDirectory(prefix="frp-boot-service-e2e-") as tmp:
         root=Path(tmp);service=service if windows else root/"service"
-        frps=get_fixture(root,args.archive);token=secrets.token_urlsafe(32);password=secrets.token_urlsafe(32)
+        frps=get_fixture(root,args.archive);token=original_toml["auth"]["token"] if windows else secrets.token_urlsafe(32);password=secrets.token_urlsafe(32)
         class BootEcho(Echo):
             def handle(self):
                 try: super().handle()
@@ -329,14 +345,48 @@ def main():
                 seed_api("POST","/versions/install",{"version":VERSION},csrf)
                 eventually(lambda:any(x["version"]==VERSION for x in seed_api("GET","/versions/installed")),timeout=180)
                 toml=f'''serverAddr="127.0.0.1"\nserverPort={server_port}\nclientID="boot-fixture"\nloginFailExit=false\nauth.token="{token}"\ntransport.tls.enable=true\n[[proxies]]\nname="boot-echo"\ntype="tcp"\nlocalIP="127.0.0.1"\nlocalPort={echo.server_address[1]}\nremotePort={remote_port}\ntransport.useEncryption=true\ntransport.useCompression=true\n'''
-                profile=seed_api("POST","/profiles",{"name":"Private boot fixture","enabled":True,"auto_start":True,"version":VERSION,"config_toml":toml},csrf)
+                if windows:
+                    source=migration_source
+                    backup=source["backup"]
+                    assert backup["schema_version"]==1 and not backup["redacted"] and len(backup["profiles"])==1
+                    original=backup["profiles"][0]
+                    assert original["enabled"] and original["auto_start"] and original["name"]=="Synthetic migration profile"
+                    before=seed_api("GET","/profiles")
+                    assert len(before)==0,"Dedicated profile must be clean before migration"
+                    plan={"backup":backup,"dry_run":True,"duplicates":"reject"}
+                    preview=seed_api("POST","/backup/import",plan,csrf)
+                    assert preview["dry_run"] and len(preview["imported"])==1 and "id" not in preview["imported"][0]
+                    plan["dry_run"]=False
+                    applied=seed_api("POST","/backup/import",plan,csrf)
+                    restored_id=applied["imported"][0]["id"]
+                    assert restored_id!=source["source_id"]
+                    restored=seed_api("GET",f"/profiles/{restored_id}")
+                    assert restored["name"]==original["name"] and restored["version"]==original["version"]
+                    assert restored["config_toml"]==original["config_toml"] and not restored["enabled"] and not restored["auto_start"]
+                    # Replace only the disposable fixture ports; preserve the
+                    # migrated authentication token, client ID and transport options.
+                    toml=toml.replace('clientID="boot-fixture"', 'clientID="migration-fixture"')
+                    profile=request(opener,origin,"PATCH",f"/api/v1/profiles/{restored_id}",{"name":restored["name"],"enabled":True,"auto_start":True,"version":restored["version"],"config_toml":toml},csrf,if_match=restored["revision"])
+                    assert profile["id"]==restored_id and profile["enabled"] and profile["auto_start"]
+                    # Review path is exercised on the real data plane before
+                    # moving the same profile to the boot manager.
+                    seed_api("POST",f"/profiles/{restored_id}/start",{},csrf)
+                    eventually(forward,timeout=60)
+                    seed_api("POST",f"/profiles/{restored_id}/stop",{},csrf)
+                    eventually(lambda:not forward(),timeout=40)
+                    print("PASS source account export imported disabled under dedicated account, reviewed and explicitly enabled",flush=True)
+                else:
+                    profile=seed_api("POST","/profiles",{"name":"Private boot fixture","enabled":True,"auto_start":True,"version":VERSION,"config_toml":toml},csrf)
                 profile_id=profile["id"];terminate(seed);seed=None
                 # Simulate a boot where the remote server/network is not ready yet.
                 # This profile explicitly enables official frpc initial retry.
                 terminate(server);server=None
                 if windows:
                     created=True
-                    print_task_snapshot("register",scheduler("Register",elevated=True))
+                    enrolled=scheduler("Status")
+                    assert not enrolled["enabled"] and enrolled["state"]=="disabled", "Expected protected disabled enrollment"
+                    print_task_snapshot("register",enrolled)
+                    scheduler("Enable")
                     attempt_started_ms=int(time.time()*1000)
                     print_task_snapshot("start",scheduler("Start"))
                 else:
@@ -376,11 +426,11 @@ def main():
                         else:raise AssertionError(f"Unexpected success for {invalid} on active owned task")
                         assert scheduler("Status")["state"]=="running"
                     # Actual native GUI attaches to this existing task-owned daemon.
-                    attached=subprocess.run([str(desktop),"--boot-attach-test",test_id],timeout=180)
+                    attached=subprocess.run([str(desktop),"--boot-attach-test","normal"],timeout=180)
                     assert attached.returncode==0,"Native GUI boot attach qualification failed"
                     # Closing the desktop must not stop the independently scheduled service.
                     assert forward()
-                    scheduler("Disable",elevated=True)
+                    scheduler("Disable")
                 else:
                     duplicate=subprocess.Popen([str(pilot),"--desktop-background","--bind","127.0.0.1:0","--data-dir",str(service)],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                     try:assert duplicate.wait(timeout=15)!=0,"Duplicate daemon acquired singleton"
@@ -398,40 +448,106 @@ def main():
                         probe=dict(os.environ,BOOT_DAEMON_PID=str(task_pid))
                         assert powershell('''if (Get-Process -Id ([int]$env:BOOT_DAEMON_PID) -ErrorAction SilentlyContinue) { 'alive' } else { 'gone' }''',probe)=="gone", "Original task daemon still running"
                     assert not scheduler("Status")["enabled"]
-                    scheduler("Enable",elevated=True)
+                    scheduler("Enable")
                     attempt_started_ms=int(time.time()*1000)
                     print_task_snapshot("start",scheduler("Start"))
                     next_d=wait_scheduled_descriptor(service,scheduler,attempt_started_ms)
                     assert next_d["key"]!=d["key"],"Stale descriptor key reused"
                     d=next_d;eventually(forward,timeout=60)
-                    scheduler("Disable",elevated=True);action(d,"stop");eventually(task_stopped,timeout=40)
+                    scheduler("Disable");action(d,"stop");eventually(task_stopped,timeout=40)
                     eventually(lambda:not (service/"desktop-endpoint.json").exists(),timeout=40)
                     eventually(lambda:not forward(),timeout=30)
-                    scheduler("Remove",elevated=True);created=False
-                    assert scheduler("Status")["state"]=="missing"
+                    # The direct scheduler/relay lifecycle is already verified.
+                    # Attempt real native GUI activation through its ordinary
+                    # user-facing settings route, never inject a WebView event.
+                    gui_pid=open_settings_native()
+                    eventually(forward,timeout=60)
+                    assert scheduler("Status")["state"]=="disabled","Manual manager unexpectedly activated task"
+                    access=click_native(gui_pid,"Inspect")
+                    if access:
+                        before_gui_enable=int(time.time()*1000)
+                        click_native(gui_pid,"Enable")
+                        d=wait_scheduled_descriptor(service,scheduler,before_gui_enable)
+                        eventually(forward,timeout=60)
+                        assert scheduler("Status")["state"]=="running"
+                        # The real application can restart after switching
+                        # ownership. Re-open via the ordinary user-facing route.
+                        prior_gui=gui_pid
+                        eventually(lambda: (pid if (pid:=current_gui()) and pid!=prior_gui else 0),timeout=60)
+                        gui_pid=open_settings_native()
+                        click_native(gui_pid,"Stop")
+                        eventually(task_stopped,timeout=60)
+                        eventually(lambda:not forward(),timeout=40)
+                        eventually(lambda:not (service/"desktop-endpoint.json").exists(),timeout=40)
+                        assert scheduler("Status")["enabled"],"GUI stop removed next-boot intent"
+                        gui_pid=open_settings_native()
+                        before_gui_start=int(time.time()*1000)
+                        click_native(gui_pid,"Start")
+                        d=wait_scheduled_descriptor(service,scheduler,before_gui_start)
+                        eventually(forward,timeout=60)
+                        prior_gui=gui_pid
+                        eventually(lambda: (pid if (pid:=current_gui()) and pid!=prior_gui else 0),timeout=60)
+                        gui_pid=open_settings_native()
+                        click_native(gui_pid,"Remove")
+                        eventually(lambda:scheduler("Status")["state"]=="missing",timeout=60)
+                        eventually(lambda:not (service/"desktop-endpoint.json").exists(),timeout=60)
+                        created=False
+                        prior_gui=gui_pid
+                        eventually(lambda: (pid if (pid:=current_gui()) and pid!=prior_gui else 0),timeout=60)
+                        quit_native()
+                        eventually(lambda:not forward(),timeout=40)
+                        print("PASS native GUI consent/enable manual-to-task handoff, actual relay, stop/start/remove and manual shutdown",flush=True)
+                    else:
+                        # Accessibility provider unavailable on this hosted
+                        # desktop. No action was invoked; direct verified task
+                        # lifecycle continues, GUI click-through remains manual.
+                        quit_native()
+                        eventually(lambda:not forward(),timeout=40)
+                        assert not scheduler("Status")["enabled"]
+                        scheduler("Remove");created=False
+                        assert scheduler("Status")["state"]=="missing"
+                        print("HOSTED_UIA_UNAVAILABLE isolated manual GUI activation remains required",flush=True)
                 print("PASS authenticated desktop attach and independently owned graceful shutdown",flush=True)
-                if windows:print("PASS registered S4U BootTrigger on-demand in noninteractive Session 0, verified SID, actual native desktop attach, active-task overwrite/remove rejection, disable/stop/re-enable/start/remove (not cold reboot)",flush=True)
+                if windows:print("PASS registered PASSWORD BootTrigger on-demand in noninteractive Session 0, verified SID, actual native desktop attach, active-task overwrite/remove rejection, disable/stop/re-enable/start/remove (not cold reboot)",flush=True)
             except BaseException:
                 if windows and created:
                     task_failure_diagnostics(scheduler,task,pilot,service,attempt_started_ms)
                 raise
             finally:
+                pending_error=sys.exc_info()[0] is not None
+                gui_cleanup_failed=False
+                if windows:
+                    try:quit_native()
+                    except (OSError,RuntimeError,AssertionError,subprocess.TimeoutExpired):
+                        gui_cleanup_failed=True
+                        print('WARNING disposable native GUI cleanup requires runner teardown',flush=True)
+                    if (service/"desktop-endpoint.json").exists():
+                        try:d=descriptor(service/"desktop-endpoint.json")
+                        except (OSError,ValueError,AssertionError):pass
                 if d and (service/"desktop-endpoint.json").exists():
                     try:action(d,"stop")
                     except (OSError,ValueError,RuntimeError,AssertionError):pass
                 if windows and created:
                     try:
                         if scheduler("Status")["state"]!="missing":
-                            scheduler("Disable",elevated=True)
+                            scheduler("Disable")
                             eventually(lambda:scheduler("Status")["state"] in ("disabled","ready","missing"),timeout=20)
-                            if scheduler("Status")["state"]!="missing":scheduler("Remove",elevated=True)
+                            if scheduler("Status")["state"]!="missing":scheduler("Remove")
                         created=scheduler("Status")["state"]!="missing"
                     except Exception:print("WARNING disposable task cleanup requires runner teardown",flush=True)
                 terminate(seed);terminate(direct);terminate(server);echo.shutdown();echo.server_close()
                 if windows and not created and fixture.exists():
                     # Test ID created by this invocation; remove only after task is gone.
                     import shutil
-                    shutil.rmtree(fixture)
+                    for _ in range(20):
+                        try:
+                            shutil.rmtree(fixture)
+                            break
+                        except PermissionError:
+                            time.sleep(.25)
+                    if fixture.exists():
+                        print("WARNING disposable native GUI cleanup requires runner teardown",flush=True)
+                if gui_cleanup_failed and not pending_error:raise RuntimeError('Native GUI cleanup not confirmed')
 
 
 if __name__=="__main__":main()

@@ -14,7 +14,7 @@
 | 安全备份恢复、配置预览和日志 | `src/backup.rs`、`src/store.rs` 等单元测试；实际 API 与浏览器 E2E | 原子恢复、脱敏、防止盲目覆盖和启动、授权完整编辑；日志清空当前客户端；仍需使用实际备份做目标机器迁移验收 |
 | 管理器自身更新和附件下载 | `src/app_updates.rs`、桌面 `native_download.rs` 单元测试、桌面 `--smoke-test`；发布后 `tests/public_update_e2e.py` | 测试校验、会话票据、下载拒绝及本地真实写盘；公开 v0.1.0 已发布；v1.0.0 正式发布后再使用真实公共安装包验证版本检测与下载保存，不自动执行升级 |
 | 桌面安装、卸载、托盘及登录项 | Native qualification 四架构安装、运行、再安装、卸载和 `--autostart-test` | 需同一提交各原生 runner 实际通过；登录项注册不等于真实注销/再登录、冷启动 |
-| Windows 登录前独立后台 | `tests/boot_daemon_e2e.py`；Windows 计划任务验收 | Linux x64 已有独立后台真实转发及认证、退出回归；Windows S4U、实际非交互任务及冷启动证据分别核对 |
+| Windows 登录前独立后台 | `tests/boot_daemon_e2e.py`；Windows 计划任务验收 | Linux x64 已有独立后台真实转发及认证、退出回归；Windows 独立标准账户实际非交互转发及冷启动证据分别核对 |
 | Linux Web 服务、fnOS | Linux 安装后的 systemd-user 验收；`packaging/fnos/test-lifecycle.sh` | Linux 用户服务、安装回滚故障注入、NAS 包装层各有独立测试；必须分别确认当前提交；fnOS 真机网关、非 root 权限、签名包安装/卸载仍须实际 NAS 验收 |
 
 ## Linux 发行包运行库兼容性
@@ -28,7 +28,20 @@
 | ARM64 Web / DEB 内置后台 | ARM64 两个包的后台二进制 SHA-256 相同；GLIBC_2.39 的 ELF 版本需求非弱。使用已校验的 Debian 12 AArch64 加载器和 QEMU 用户态模拟实际执行 `--version`，报 `version GLIBC_2.39 not found` 并退出 1；现有 ARM64 发行包不能在该运行库上启动。 |
 | ARM64 DEB 桌面 | 启动器同样有非弱 GLIBC_2.39 版本需求，且内置后台已明确无法加载；没有 Debian 12 原生 GUI 运行证据。 |
 
-后续候选版应采用足够老且支持所需 WebKitGTK 4.1 的构建基线，分别验证 x64/ARM64 真实安装、Web 服务与 TCP 转发；若没有真实 Debian 12 原生验收则仅列出确实验证的发行版。不得用这次 ABI 测试替代 Windows 登录前验收或 fnOS 实机验收。
+### 1.0.0 未发布候选产物的 Debian 12 构建基线
+
+根据 [Tauri 官方 Debian 打包兼容性指南](https://v2.tauri.app/distribute/debian/#limitations)，改用支持 WebKitGTK 4.1 的最老目标构建基线 Debian 12。构建在 GitHub Ubuntu 24.04 的 x64/ARM64 原生 CPU runner 上，以固定摘要的官方 Debian 12 Node 容器执行；未使用 QEMU 或替换系统 glibc。
+
+历史候选提交 [9642802](https://github.com/Xinghe-0203/FrpPilot/commit/964280271ed7334b15321461a8229b1b1fd19f27) 的 [Debian 12 双架构试验](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51488507564) 两项通过；随后 [5378413](https://github.com/Xinghe-0203/FrpPilot/commit/537841347619de30c82d9bc854f361c1c23f4a7a) 的 [整合原生验收](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51490103520) 两项 Linux job 都通过（[x64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51490103520/job/159123612061)、[ARM64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51490103520/job/159123612025)）。整个工作流的 Windows 旧方案门槛仍未通过，不代表全平台合格或 1.0.0 已发布。
+
+| 范围 | 候选 x64 / ARM64 实测 |
+| --- | --- |
+| Debian 12 容器构建与运行 | glibc 2.36；主程序与桌面 ELF 全部 GLIBC 版本要求不高于 2.36（包括弱依赖），动态库无缺失；93 Rust 单测通过、10 项环境依赖测试未在该单测阶段运行、桌面 6 项回归通过；真实 TCP/UDP/HTTP/STCP、TLS/压缩/加密、状态与精确字节统计、管理认证及备份；实际 DEB 安装、WebKitGTK GUI/自启动登记/恢复、重装与卸载 |
+| 同一产物 Ubuntu 24.04 原生系统 | 从 Web tar.gz 提取的原始后台驱动协议、首次下载安装、批量操作、恢复及 fnOS 生命周期包装测试；DEB 实际安装的后台逐字节一致，GUI、登录项恢复、重装、卸载；Web 安装事务失败回滚、实际 systemd 用户服务启动/停止/重装/卸载及私有状态保留，已安装后台逐字节一致 |
+| x64 额外测试 | 实际 Chromium 管理和传输、两台 FRPS 同名代理明确归属（128 KiB / 48 KiB）、32 个真实 FRP 客户端 30.32 秒验证 2,944 × 64 KiB 回显；状态 API P95 5.509 ms，管理器采样 RSS 峰值 34,696 KiB（不含 frpc、frps、GUI 或容器），受控子进程残留 0；独立后台真实 TLS/加密/压缩转发及认证接管 |
+| 候选产物 | Linux DEB 和 Web tar.gz 在构建与原生系统验收后均再次通过同一 SHA-256 清单；不重建、不改变待交付字节，仅在合格 job 内形成候选附件 |
+
+此结果证明该历史候选提交的 Debian 12 原生 CPU 用户空间兼容性与 Ubuntu 24.04 系统服务验收；不等于 Debian 12 整机 systemd、冷启动、公网/长期负载或飞牛真机验收。已发布 v0.1.0 的 ABI 边界没有改变；仍必须在最终候选提交重复全部验收，不能用历史结果替代最新提交发布门槛。
 
 ## 性能与稳定性
 
@@ -75,11 +88,11 @@ Linux x86-64 云环境（9 个可用逻辑 CPU），v1.0.0 优化编译，本地
 
 ## Windows 登录前计划任务验收（v1.0.0）
 
-**候选状态：未验收、未正式发布。** Windows x64 和 ARM64 实际任务注册后获得提升权限令牌，管理器拒绝运行（退出码 42）。独立系统保护程序对 S4U 和 PASSWORD 的比较均复现管理员高权限；另一次标准用户探针虽证明中等权限，但计划任务未运行。以上是 GitHub 托管测试机结果，不代表所有 Windows 环境。参见[管理员令牌诊断](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51413467850)与[标准用户补充诊断](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51415806920)。不能以任务注册成功代替真实 FRP 转发、桌面接管及重启前未登录的业务验证。
+**候选状态：历史双架构实际产品任务按需转发通过；最终集成与冷启动未验收、未正式发布。** 历史 Windows x64/ARM64 管理员 S4U/PASSWORD 任务获得提升令牌并被管理器拒绝（42）；独立标准账户任务曾因无有效批处理登录权限被拒绝（Win32 1385 / 0xc000015b）。后续仅对临时独立账户授予精确批处理登录权后的双架构实际调度器实验中，两种任务均运行于 Session 0，正确 SID，未提升，完整性 8192，且测试后撤销该权利并清理账户。[调度器诊断](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51488862661)为此提供证据，但不是 FRP 转发与冷启动证明。
 
-新增 `tests/boot_daemon_e2e.py`。Linux x64 云端已通过独立后台先于桌面接入实际穿透、延迟启动 frps 后显式首连重试、一次性身份握手、重复进程锁与受控退出；这是实际 FRP 回环测试，不是 Windows 任务调度器实测。Windows S4U BootTrigger、原生桌面接管和安装清理仍以当前提交的 Windows runner 验收为准，实际重启前后由隔离 Windows 虚拟机另行验收。
+候选产品保留独立本地标准账户计划任务方案，采用 PASSWORD 非交互登录和受保护机器安装。Windows Task Scheduler 为该凭据提供系统级存储；FRP Pilot 不在参数、环境、文件和日志保存。生产登记工具核查实际批处理 token，不会自动授予或扩大权限。Linux x64 历史独立后台真实 FRP 回环转发已通过；Windows 当前提交的产品原生验收和实际重启冷启动必须分别核查。历史候选 e22670ad805472d1348877c6ba66d4b5e6f858a9 [原生验收 51501999395](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51501999395) 四架构全部成功；Windows [x64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51501999395/job/159162607964) 与 [ARM64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51501999395/job/159162608004) 均通过实际已安装受保护登记工具的 SHA-256 绑定、严格任务 ACL、跨账户机器安装/卸载拒绝且文件/任务不变、v0.1.0 实际源账户导出与专用账户禁用导入再显式启用、Session 0 非交互任务真实官方 FRP TLS/加密/压缩 TCP 回环、实际原生桌面认证接管、关闭/停用/重新启用/启动/移除、临时精确账户权利撤销和原生重装卸载。该次证据是调度器按需启动，不是重启或登录前冷启动，也不是启动设置按钮的实际可访问性点击。最终集成提交须重新验收。 最终集成增加原生 Windows UI Automation 验收：只有通过系统提供的真实设置窗口可访问性控件执行启用、停止、启动和移除且分别验证真实任务/FRP 状态，才计为按钮通过。若托管桌面不可访问或无任何可访问性后代，明确标记为不可用，仍需人工隔离验收。双架构惰性登记诊断 [51496342966](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51496342966) 已确认初次 COM 描述符省略 P 标记时实际任务文件 ACL 仍保护且三方权限精确，官方 SetSecurityDescriptor 恢复逻辑保护标记；该诊断未启动 FRP 应用，不替代产品验收。
 
-Microsoft 文档规定，注册 BootTrigger 需要管理员权限；不存储密码的 S4U 登录类型有网络和 EFS 权限限制。不能仅凭计划任务登记成功推断可进行 FRP 转发，也不能以 LocalSystem 运行可由普通用户修改的程序及配置，造成权限提升。参考 [任务注册](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/nf-taskschd-itaskfolder-registertaskdefinition)、[任务登录类型](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type)、[任务安全上下文](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks)。
+Microsoft 文档规定，注册 BootTrigger 需要管理员权限；S4U 有 Windows 网络身份和 EFS 权限限制，因此候选产品以 PASSWORD 模式验收。不能仅凭计划任务登记成功推断可以进行 FRP 转发；不能以 LocalSystem 运行普通用户可修改的程序及配置。参考 [任务注册](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/nf-taskschd-itaskfolder-registertaskdefinition)、[任务登录类型](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type)、[任务安全上下文](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks)。
 
 验收应仅在隔离、可恢复的 Windows 环境执行：
 
@@ -90,3 +103,15 @@ Microsoft 文档规定，注册 BootTrigger 需要管理员权限；不存储密
 5. 使用真实任务验证手动停止、启用/停用启动模式、重新启动后实际转发、无遗留 PID 和端口。注入任务更新、启动回执或私有目录写入失败，验证原任务及旧状态不会被误删；不可恢复时明确报告错误，而不是声称成功。
 6. 在运行中按程序定义的安全流程重装、卸载；核查任务、系统登录项、后台和 frpc 清理，以及用户备份/私有数据保留策略。非本应用的任务不可更改。
 7. **实际冷启动另行验收：** 重启隔离 Windows 虚拟机，在不登录桌面前从独立授权访问端进行真实转发测试；再登录并附着同一后台。普通 runner 的任务手动启动即使为非交互，也不能证明冷启动已验收。公网和依赖域凭据、EFS 的场景分别验证，不对所有网络环境作保证。
+
+### 历史证据链（不是最后集成提交的通过证明）
+
+| 提交 | 原生运行 | 证明和限制 |
+|---|---|---|
+| `a0a2e94290ac` | [51413467850](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51413467850) | 受限管理员任务仍取得高完整性／启用管理员组，拒绝该模式 |
+| `99583976b7a3` | [51488128051](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51488128051) | 标准用户无有效批处理登录权，S4U/PASSWORD 真实拒绝，0xc000015b/1385 |
+| `fe670d3ffab0` | [51488862661](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51488862661) | 精确临时账户批处理权、双架构 Session 0 非提升令牌、权利撤销；惰性探针 |
+| `880c236aa9c6` | [51496342966](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51496342966) | 双架构受保护登记及类型化 ACL；惰性任务，无 FRP 转发 |
+| `537841347619` | [51490103520](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51490103520) | Debian 12 原生双架构用户空间，同一精确产物在 Ubuntu 24.04 安装及用户系统服务通过 |
+| `e22670ad8054` | [51501999395](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51501999395) | Windows 原生实际安装产品的双架构 Session0 按需任务及 FRP 转发、Linux 双架构成功；非冷启动 |
+| `54a89bf8ec70` | [51504559158](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51504559158) | 最终集成历史轮次四架构及两架构 Windows 环境成功；Windows [x64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51504559158/job/159171059767)、[ARM64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51504559158/job/159171059805) 均确认实际安装、独立标准账户真实按需任务转发、迁移与守卫；真实 UI Automation 尝试均明确为 HOSTED_UIA_UNAVAILABLE（window-not-accessible），不算真实按钮验收，不是冷启动。 |

@@ -28,7 +28,7 @@
 | Linux Web x64/ARM64 | `FRP-Pilot-web-linux-{x64,arm64}.tar.gz` | 普通用户 systemd 服务或命令行 |
 | 飞牛 fnOS | 独立 FPK | 真机网关、权限和签名另行验收 |
 
-Windows 桌面依赖系统 WebView2，Linux 桌面依赖 WebKitGTK 4.1；暂不支持 macOS。当前 Linux 原生发行验收基线是 Ubuntu 24.04，不等同于所有 Debian 系发行版。v0.1.0 的 ARM64 包在 Debian 12 的 glibc 2.36 加载器测试中无法启动；x64 Web 在 Debian 12 运行库下通过回环转发，但未在完整 Debian 12 系统验收。详见[Linux 兼容性边界](docs/verification.md#linux-发行包运行库兼容性)。未实际发布的资产不会提供虚假直链。[完整安装、更新和卸载说明](docs/install.md)。
+Windows 桌面依赖系统 WebView2，Linux 桌面依赖 WebKitGTK 4.1；暂不支持 macOS。当前已发布 v0.1.0 的 Linux 原生发行验收基线是 Ubuntu 24.04，不等同于所有 Debian 系发行版。v0.1.0 的 ARM64 包在 Debian 12 的 glibc 2.36 加载器测试中无法启动；x64 Web 在 Debian 12 运行库下通过回环转发，但未在完整 Debian 12 系统验收。未发布的 1.0.0 候选版已在历史候选提交上通过 Debian 12 x64/ARM64 原生 CPU 容器构建及桌面、转发测试，同一份安装包另在 Ubuntu 24.04 原生系统通过完整服务验收；不代表已完成 Debian 12 整机冷启动或已正式发行。详见[Linux 兼容性边界](docs/verification.md#linux-发行包运行库兼容性)。未实际发布的资产不会提供虚假直链。[完整安装、更新和卸载说明](docs/install.md)。
 
 ## 快速开始
 
@@ -76,7 +76,7 @@ transport.useEncryption = false
 | 运行日志 | 最近 300 条搜索、暂停、刷新、清空和脱敏导出 |
 | 监控源 | 多台 frps 监控、显式连接归属、实际区间流量增量及覆盖率 |
 | 设置 | 明暗主题、备份与安全恢复预览、密码、自身发行版检查及校验下载 |
-| 桌面后台 | 当前用户登录自启、托盘运行；Windows 登录前独立后台为候选功能，尚未通过 Windows 原生验收，不属于已发行功能 |
+| 桌面后台 | 当前用户登录自启、托盘运行；Windows 登录前独立后台为候选功能，历史双架构安装包实际任务按需转发通过，冷启动未验收，不属于已发行功能 |
 
 **真实流量而非估算：** 需要配置 frps 监控接口；TCP 统计可能在连接关闭后才入账，XTCP 直连流量通常不经过 frps。连接级数据仅统计归属验证后的连续采样增量，不等同于服务器历史累计流量。未知或失败显示不可用。[监控说明](docs/monitoring.md)。
 
@@ -112,7 +112,7 @@ transport.useEncryption = false
 - **无法连接？** 确认 frps 已运行、服务器监听端口可达、认证参数正确、TLS 证书可信；再检查代理注册及本地服务，不要只检查 PID。
 - **运行中能改配置吗？** 可以编辑，但应用前须明确确认严格校验与重启。该组连接可能中断；其他组不需要重启。
 - **更新会覆盖配置吗？** FRP 内核支持指定版本切换。管理器自身只校验并保存兼容安装包，不自动执行或提权；更新前应备份并退出。下载提交不等于已保存。
-- **电脑没登录也能自启吗？** 已发布的 v0.1.0 桌面版仅支持登录后自启。Windows 登录前自动运行正在验证；候选计划任务尚未通过安全低权限与真实转发验收，不建议用于生产环境。进展及待验证的冷启动证据请见[验收矩阵](docs/verification.md#windows-登录前计划任务验收v100)。Linux Web 可由管理员配置 systemd 用户服务及 lingering。
+- **电脑没登录也能自启吗？** 已发布的 v0.1.0 桌面版仅支持登录后自启。Windows 登录前候选方案已确定为独立本地标准用户的计划任务，管理员完成机器安装和专用账户登记后由同一标准用户启用。双架构实际已安装产品的独立账户 Session 0 任务按需转发与桌面接管已通过，但冷启动尚未验收，不建议用于生产环境。进展及待验证的冷启动证据请见[验收矩阵](docs/verification.md#windows-登录前计划任务验收v100)。Linux Web 可由管理员配置 systemd 用户服务及 lingering。
 - **能备份迁移吗？** 支持脱敏模板和完整配置备份；恢复新配置默认禁用、不自动运行。完整备份可能含明文密钥，请私密保存。
 - **目前哪些功能经过验证？** 真实回环 TCP、UDP、HTTP、STCP、监控、恢复和首次自动下载已有 Linux 测试记录；HTTPS、SUDP、XTCP/NAT、TCPMUX 等虽支持配置，不能等同于已完成实际协议测试。以同一提交的[验收矩阵](docs/verification.md)及 [GitHub Actions](https://github.com/Xinghe-0203/FrpPilot/actions) 判断目标平台是否合格。
 
