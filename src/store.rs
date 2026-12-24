@@ -511,8 +511,9 @@ mod win_privacy {
     }
     pub(super) fn verify_background_token() -> Result<()> {
         use windows_sys::Win32::Security::{
-            GetSidSubAuthority, GetSidSubAuthorityCount, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL,
-            TokenElevation, TokenElevationType, TokenElevationTypeDefault, TokenIntegrityLevel, WinAccountAdministratorSid, WinLocalServiceSid,
+            GetSidSubAuthority, GetSidSubAuthorityCount, SID_AND_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_GROUPS,
+            TOKEN_MANDATORY_LABEL, TokenElevation, TokenElevationType, TokenElevationTypeDefault,
+            TokenGroups, TokenIntegrityLevel, WinAccountAdministratorSid, WinLocalServiceSid,
             WinNetworkServiceSid,
         };
         let current = CurrentSid::new()?;
@@ -528,7 +529,7 @@ mod win_privacy {
                 && components
                     .iter()
                     .all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-                && components[3] != "500"
+                && !matches!(components[3], "500" | "501" | "503" | "504")
         }) {
             bail!("background desktop requires the ordinary interactive user's account");
         }
@@ -565,6 +566,61 @@ mod win_privacy {
         if kind != TokenElevationTypeDefault {
             bail!("background desktop refuses an elevated Windows token");
         }
+        // Inspect every real group SID, including a deny-only Administrators
+        // group. CheckTokenMembership alone is insufficient for split tokens.
+        let mut groups_len = 0u32;
+        if unsafe { GetTokenInformation(token.0, TokenGroups, null_mut(), 0, &mut groups_len) }
+            != 0
+            || std::io::Error::last_os_error().raw_os_error()
+                != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+            || groups_len < std::mem::size_of::<TOKEN_GROUPS>() as u32
+            || groups_len > 1024 * 1024
+        {
+            bail!("unable to verify background desktop token elevation");
+        }
+        let mut groups = vec![0usize; (groups_len as usize).div_ceil(std::mem::size_of::<usize>())];
+        if unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenGroups,
+                groups.as_mut_ptr().cast(),
+                groups_len,
+                &mut groups_len,
+            )
+        } == 0
+        {
+            bail!("unable to verify background desktop token elevation");
+        }
+        let header = groups.as_ptr().cast::<TOKEN_GROUPS>();
+        let count = unsafe { (*header).GroupCount } as usize;
+        let first = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+        if count > 4096
+            || first.checked_add(count.saturating_mul(std::mem::size_of::<SID_AND_ATTRIBUTES>()))
+                .is_none_or(|end| end > groups_len as usize)
+        {
+            bail!("unable to verify background desktop token elevation");
+        }
+        let start = groups.as_ptr() as usize;
+        let end = start + groups_len as usize;
+        for i in 0..count {
+            let entry = unsafe {
+                &*groups.as_ptr().cast::<u8>().add(first + i * std::mem::size_of::<SID_AND_ATTRIBUTES>())
+                    .cast::<SID_AND_ATTRIBUTES>()
+            };
+            let address = entry.Sid as usize;
+            if address < start || address.checked_add(8).is_none_or(|n| n > end) {
+                bail!("unable to verify background desktop token elevation");
+            }
+            let sub_count = unsafe { *entry.Sid.cast::<u8>().add(1) } as usize;
+            if address.checked_add(8 + sub_count * 4).is_none_or(|n| n > end)
+                || unsafe { IsValidSid(entry.Sid) } == 0
+            {
+                bail!("unable to verify background desktop token elevation");
+            }
+            if unsafe { IsWellKnownSid(entry.Sid, WinBuiltinAdministratorsSid) } != 0 {
+                bail!("background desktop refuses an elevated Windows token");
+            }
+        }
         let mut needed = 0u32;
         if unsafe { GetTokenInformation(token.0, TokenIntegrityLevel, null_mut(), 0, &mut needed) }
             != 0
@@ -598,8 +654,8 @@ mod win_privacy {
             bail!("invalid background desktop token integrity SID");
         }
         let rid = unsafe { GetSidSubAuthority(sid, u32::from(*count) - 1) };
-        if rid.is_null() || unsafe { *rid } > 0x2000 {
-            bail!("background desktop refuses Windows integrity above medium");
+        if rid.is_null() || unsafe { *rid } != 0x2000 {
+            bail!("background desktop requires Windows medium integrity");
         }
         Ok(())
     }

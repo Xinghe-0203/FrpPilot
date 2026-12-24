@@ -43,6 +43,34 @@ public static class FrpEnrollment {
  public static extern bool LogonUser(string name,string domain,IntPtr password,int kind,int provider,out IntPtr token);
  [DllImport("advapi32.dll", SetLastError=true)]
  public static extern bool GetTokenInformation(IntPtr token,int infoClass,out int value,int size,out int returned);
+ [DllImport("advapi32.dll", EntryPoint="GetTokenInformation", SetLastError=true)]
+ static extern bool ReadTokenInformation(IntPtr token,int infoClass,IntPtr value,int size,out int returned);
+ [StructLayout(LayoutKind.Sequential)] struct SidAttr { public IntPtr Sid; public uint Attr; }
+ [StructLayout(LayoutKind.Sequential)] struct GroupHeader { public uint Count; public SidAttr First; }
+ static IntPtr Read(IntPtr token,int kind) {
+   int n; ReadTokenInformation(token,kind,IntPtr.Zero,0,out n);
+   if(n<=0 || n>1048576)throw new InvalidOperationException("Invalid token information");
+   IntPtr p=Marshal.AllocHGlobal(n);
+   if(!ReadTokenInformation(token,kind,p,n,out n)){Marshal.FreeHGlobal(p);throw new InvalidOperationException("Token query failed");}
+   return p;
+ }
+ public static bool HasStandardGroupsAndIntegrity(IntPtr token) {
+   IntPtr integrity=Read(token,25);
+   try {
+     string sid=new System.Security.Principal.SecurityIdentifier(Marshal.ReadIntPtr(integrity)).Value;
+     if(sid!="S-1-16-8192")return false;
+   } finally {Marshal.FreeHGlobal(integrity);}
+   IntPtr groups=Read(token,2);
+   try {
+     int count=Marshal.ReadInt32(groups); if(count<0 || count>4096)return false;
+     int offset=Marshal.OffsetOf(typeof(GroupHeader),"First").ToInt32(); int size=Marshal.SizeOf(typeof(SidAttr));
+     for(int j=0;j<count;j++){
+       var entry=(SidAttr)Marshal.PtrToStructure(IntPtr.Add(groups,offset+j*size),typeof(SidAttr));
+       if(new System.Security.Principal.SecurityIdentifier(entry.Sid).Value=="S-1-5-32-544")return false;
+     }
+     return true;
+   } finally {Marshal.FreeHGlobal(groups);}
+ }
  [DllImport("kernel32.dll",SetLastError=true)]
  public static extern bool CloseHandle(IntPtr handle);
 }
@@ -65,11 +93,13 @@ try {
     if (-not [FrpEnrollment]::LogonUser($account.Name,'.',$ptr,2,0,[ref]$token)) { throw 'Windows could not authenticate this local account.' }
     $kind=0;$returned=0
     if (-not [FrpEnrollment]::GetTokenInformation($token,18,[ref]$kind,4,[ref]$returned) -or $returned -ne 4 -or $kind -ne 1) { throw 'Account has a split/elevated token; dedicated standard account required.' }
+    if(-not [FrpEnrollment]::HasStandardGroupsAndIntegrity($token)){throw 'Account token includes an administrator group or is not medium integrity.'}
     $identity = [Security.Principal.WindowsIdentity]::new($token)
     try {
         $sid = $identity.User.Value
         if ($sid -cne $account.SID.Value -or $sid -notmatch '^S-1-5-21-(\d+-){3}\d+$' -or
-            $sid -match '-(500|501|503|504)
+            $sid -match '-(500|501|503|504)$' -or
+            [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
             @($identity.Groups | Where-Object { $_.Value -eq 'S-1-5-32-544' }).Count -ne 0) { throw 'Account is not an ordinary standard user.' }
     } finally { $identity.Dispose() }
     # Fail closed on policy denial. Never grant the right or edit policy.
@@ -85,6 +115,7 @@ try {
         finally {$batchIdentity.Dispose()}
         $batchKind=0;$batchReturned=0
         if(-not [FrpEnrollment]::GetTokenInformation($batchToken,18,[ref]$batchKind,4,[ref]$batchReturned) -or $batchReturned -ne 4 -or $batchKind -ne 1){throw 'Batch token not standard.'}
+        if(-not [FrpEnrollment]::HasStandardGroupsAndIntegrity($batchToken)){throw 'Batch token includes an administrator group or is not medium integrity.'}
     } finally {$null=[FrpEnrollment]::CloseHandle($batchToken)}
     $profileKey = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\'+$sid
     $profile = [Environment]::ExpandEnvironmentVariables((Get-ItemPropertyValue -LiteralPath $profileKey -Name ProfileImagePath))
@@ -121,102 +152,56 @@ try {
     $trigger=$d.Triggers.Create(8);$trigger.Enabled=$true;$trigger.Delay='PT15S'
     $action=$d.Actions.Create(0);$action.Path=$exe;$action.WorkingDirectory=$install
     $action.Arguments='--desktop-background --bind 127.0.0.1:0 --data-dir "'+$data+'"'
-    $sddl="D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;$sid)"
+    $sddl="O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;$sid)"
     # COM expects an immutable string; keep the unavoidable managed plaintext
     # lifetime as short as practical. The system owns credential storage.
     $plain=[Runtime.InteropServices.Marshal]::PtrToStringUni($ptr)
     try { $task=$folder.RegisterTaskDefinition($taskName,$d,2,$sid,$plain,1,$sddl) }
     finally { $plain=$null }
-    try {
-        if ($task.Enabled -or $task.State -in @(2,4) -or $task.Definition.Principal.LogonType -ne 1 -or
-            $task.Definition.Principal.RunLevel -ne 0 -or $task.Definition.Actions.Count -ne 1 -or
-            $task.Definition.Actions.Item(1).Path -ine $exe -or $task.Definition.Actions.Item(1).Arguments -cne $action.Arguments) {
-            throw 'Enrollment verification failed.'
-        }
-    } catch {
-        # Never delete a race/changed/active registration; only our returned
-        # disabled task with exact identity/action.
-        $actual=$folder.GetTask($taskName)
-        if (-not $actual.Enabled -and $actual.State -notin @(2,4) -and
-            $actual.Definition.Principal.UserId -ceq $task.Definition.Principal.UserId -and
-            $actual.Definition.Principal.LogonType -eq 1 -and $actual.Definition.Principal.RunLevel -eq 0 -and
-            $actual.Definition.RegistrationInfo.Source -ceq $d.RegistrationInfo.Source -and
-            $actual.Definition.Actions.Count -eq 1 -and $actual.Definition.Actions.Item(1).Path -ieq $exe -and
-            $actual.Definition.Actions.Item(1).Arguments -ceq $action.Arguments) {
-            $folder.DeleteTask($taskName,0)
-        }
-        throw
+    function Resolve-EnrollmentSid([string]$User) {
+        if($User -match '^S-1-'){return ([Security.Principal.SecurityIdentifier]::new($User)).Value}
+        return ([Security.Principal.NTAccount]::new($User)).Translate([Security.Principal.SecurityIdentifier]).Value
     }
-    Write-Output 'Enrollment created disabled. Sign into the dedicated standard user and verify/activate from FRP Pilot startup settings.'
-} finally {
-    if ($token -ne [IntPtr]::Zero) { $null=[FrpEnrollment]::CloseHandle($token) }
-    [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($ptr)
-    $credential.Password.Dispose()
-}
- -or
-            [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
-            @($identity.Groups | Where-Object { $_.Value -eq 'S-1-5-32-544' }).Count -ne 0) { throw 'Account is not an ordinary standard user.' }
-    } finally { $identity.Dispose() }
-    $profileKey = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\'+$sid
-    $profile = [Environment]::ExpandEnvironmentVariables((Get-ItemPropertyValue -LiteralPath $profileKey -Name ProfileImagePath))
-    $profile = [IO.Path]::GetFullPath($profile)
-    if ($profile -notmatch '^[A-Za-z]:\\' -or $profile -match '["\r\n]' -or -not (Test-Path -LiteralPath $profile -PathType Container)) { throw 'Initialize the dedicated account profile before enrollment.' }
-    # The standard user's desktop must independently resolve this same
-    # LocalAppData path. Redirected known folders are intentionally unsupported.
-    $data = Join-Path $profile 'AppData\Local\io.frppilot.desktop\service'
-    $taskName = 'FRP-Pilot-Boot-'+$sid
-    $scheduler = New-Object -ComObject Schedule.Service
-    $scheduler.Connect()
-    $folder = $scheduler.GetFolder('\')
-    $existing = @($folder.GetTasks(1) | Where-Object { $_.Name -ieq $taskName })
-    if ($existing.Count -ne 0) { throw 'Task already exists; do not overwrite. Remove it safely from its owning standard-user desktop.' }
-    $d = $scheduler.NewTask(0)
-    $d.RegistrationInfo.Source = 'io.frppilot.desktop.boot.standard.v2'
-    $d.RegistrationInfo.Description = "FRP Pilot same-user pre-login manager ($sid)"
-    $d.RegistrationInfo.Author = 'FRP Pilot'
-    $d.Principal.UserId = $sid
-    $d.Principal.LogonType = 1
-    $d.Principal.RunLevel = 0
-    # First create disabled; only the standard user's GUI may hand off from
-    # its interactive manager and activate/start the task.
-    $d.Settings.Enabled = $false
-    $d.Settings.AllowDemandStart = $true
-    $d.Settings.StartWhenAvailable = $true
-    $d.Settings.DisallowStartIfOnBatteries = $false
-    $d.Settings.StopIfGoingOnBatteries = $false
-    $d.Settings.MultipleInstances = 2
-    $d.Settings.ExecutionTimeLimit = 'PT0S'
-    $d.Settings.RestartInterval = 'PT1M'
-    $d.Settings.RestartCount = 3
-    $d.Settings.RunOnlyIfNetworkAvailable = $false
-    $trigger=$d.Triggers.Create(8);$trigger.Enabled=$true;$trigger.Delay='PT15S'
-    $action=$d.Actions.Create(0);$action.Path=$exe;$action.WorkingDirectory=$install
-    $action.Arguments='--desktop-background --bind 127.0.0.1:0 --data-dir "'+$data+'"'
-    $sddl="D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;$sid)"
-    # COM expects an immutable string; keep the unavoidable managed plaintext
-    # lifetime as short as practical. The system owns credential storage.
-    $plain=[Runtime.InteropServices.Marshal]::PtrToStringUni($ptr)
-    try { $task=$folder.RegisterTaskDefinition($taskName,$d,2,$sid,$plain,1,$sddl) }
-    finally { $plain=$null }
-    try {
-        if ($task.Enabled -or $task.State -in @(2,4) -or $task.Definition.Principal.LogonType -ne 1 -or
-            $task.Definition.Principal.RunLevel -ne 0 -or $task.Definition.Actions.Count -ne 1 -or
-            $task.Definition.Actions.Item(1).Path -ine $exe -or $task.Definition.Actions.Item(1).Arguments -cne $action.Arguments) {
-            throw 'Enrollment verification failed.'
+    function Assert-Enrolled($Task) {
+        $actualDef=$Task.Definition
+        $sd=[Security.AccessControl.RawSecurityDescriptor]::new($Task.GetSecurityDescriptor(5))
+        if($null -eq $sd.Owner -or $sd.Owner.Value -notin @('S-1-5-18','S-1-5-32-544',$sid) -or
+            $null -eq $sd.DiscretionaryAcl -or
+            ($sd.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0) {throw 'Task DACL owner or inheritance invalid.'}
+        $expected=@('S-1-5-18','S-1-5-32-544',$sid)
+        $actualSids=@()
+        foreach($ace in $sd.DiscretionaryAcl){
+            if($ace -isnot [Security.AccessControl.CommonAce] -or $ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed -or
+                $ace.SecurityIdentifier.Value -notin $expected){throw 'Unexpected task DACL entry.'}
+            $actualSids+=@($ace.SecurityIdentifier.Value)
         }
-    } catch {
-        # Never delete a race/changed/active registration; only our returned
-        # disabled task with exact identity/action.
-        $actual=$folder.GetTask($taskName)
-        if (-not $actual.Enabled -and $actual.State -notin @(2,4) -and
-            $actual.Definition.Principal.UserId -ceq $task.Definition.Principal.UserId -and
-            $actual.Definition.Principal.LogonType -eq 1 -and $actual.Definition.Principal.RunLevel -eq 0 -and
-            $actual.Definition.RegistrationInfo.Source -ceq $d.RegistrationInfo.Source -and
-            $actual.Definition.Actions.Count -eq 1 -and $actual.Definition.Actions.Item(1).Path -ieq $exe -and
-            $actual.Definition.Actions.Item(1).Arguments -ceq $action.Arguments) {
+        foreach($expectedSid in $expected){if($expectedSid -notin $actualSids){throw 'Required task DACL identity missing.'}}
+        if($Task.Path -ine "\$taskName" -or $actualDef.RegistrationInfo.Source -cne $d.RegistrationInfo.Source -or
+            $actualDef.RegistrationInfo.Description -cne $d.RegistrationInfo.Description -or
+            (Resolve-EnrollmentSid $actualDef.Principal.UserId) -cne $sid -or
+            $actualDef.Principal.LogonType -ne 1 -or $actualDef.Principal.RunLevel -ne 0 -or
+            $actualDef.Actions.Count -ne 1 -or $actualDef.Triggers.Count -ne 1){throw 'Task identity invalid.'}
+        $a=$actualDef.Actions.Item(1);$t=$actualDef.Triggers.Item(1);$s=$actualDef.Settings
+        if($a.Type -ne 0 -or $a.Path -ine $exe -or $a.WorkingDirectory -ine $install -or
+            $a.Arguments -cne $action.Arguments -or $t.Type -ne 8 -or -not $t.Enabled -or
+            [Xml.XmlConvert]::ToTimeSpan($t.Delay).TotalSeconds -ne 15 -or $s.MultipleInstances -ne 2 -or
+            [Xml.XmlConvert]::ToTimeSpan($s.ExecutionTimeLimit).TotalSeconds -ne 0 -or
+            [Xml.XmlConvert]::ToTimeSpan($s.RestartInterval).TotalSeconds -ne 60 -or $s.RestartCount -ne 3 -or
+            $s.DisallowStartIfOnBatteries -or $s.StopIfGoingOnBatteries -or -not $s.AllowDemandStart -or
+            -not $s.StartWhenAvailable -or $s.RunOnlyIfNetworkAvailable){throw 'Task configuration invalid.'}
+        if($Task.Enabled -or $Task.State -ne 1 -or $Task.GetInstances(0).Count -ne 0){throw 'New task is not disabled and inactive.'}
+    }
+    try { Assert-Enrolled $task }
+    catch {
+        # Never remove an unverified, enabled, or active registration.
+        # If the actual registration is still exactly our disabled task,
+        # rollback that registration only. Else require explicit admin review.
+        try {
+            $actual=$folder.GetTask($taskName)
+            Assert-Enrolled $actual
             $folder.DeleteTask($taskName,0)
-        }
-        throw
+        } catch { throw 'Enrollment verification failed; registration preserved for administrator review, never blindly removed.' }
+        throw 'Enrollment verification failed; exact disabled registration rolled back.'
     }
     Write-Output 'Enrollment created disabled. Sign into the dedicated standard user and verify/activate from FRP Pilot startup settings.'
 } finally {

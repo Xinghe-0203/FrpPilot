@@ -16,9 +16,13 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value
 $sidMatch = $sid -ceq $ExpectedSid
 $ordinarySid = $sid -match '^S-1-5-21-(\d+-){3}\d+$'
-$builtinAdmin = $sid.EndsWith('-500')
-$hasAdminGroup = @($identity.Groups | Where-Object { $_.Value -eq 'S-1-5-32-544' }).Count -ne 0
-if (-not $sidMatch -or -not $ordinarySid -or $builtinAdmin -or $hasAdminGroup) {
+$builtinAdmin = $sid -match '-(500|501|503|504)$'
+$whoami=Join-Path ([Environment]::SystemDirectory) 'whoami.exe'
+$groups=@(& $whoami /groups /fo csv /nh)
+if($LASTEXITCODE -ne 0){throw 'Cannot inspect actual user token groups.'}
+$hasAdminGroup = @($groups | Where-Object { $_ -match 'S-1-5-32-544(?:,|")' }).Count -ne 0
+$mediumIntegrity = @($groups | Where-Object { $_ -match 'S-1-16-8192(?:,|")' }).Count -eq 1
+if (-not $sidMatch -or -not $ordinarySid -or $builtinAdmin -or $hasAdminGroup -or -not $mediumIntegrity) {
     Write-Output ("FRP_TASK_IDENTITY match={0} ordinary={1} rid500={2}" -f $sidMatch.ToString().ToLowerInvariant(),$ordinarySid.ToString().ToLowerInvariant(),$builtinAdmin.ToString().ToLowerInvariant())
     throw 'Current non-built-in user identity does not match intended task owner.'
 }
@@ -31,6 +35,8 @@ $ExecutablePath = [IO.Path]::GetFullPath($ExecutablePath)
 if ($DataDir -ine $expectedData -or $DataDir -match '["\r\n]' -or $ExecutablePath -match '["\r\n]' -or [IO.Path]::GetFileName($ExecutablePath) -ine 'frp-pilot.exe') {
     throw 'Unexpected fixed service or executable path.'
 }
+$expectedExe=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'FRP Pilot\frp-pilot.exe'
+if($ExecutablePath -ine $expectedExe){throw 'Only the protected machine-installed manager can own a boot task.'}
 $exe = Get-Item -LiteralPath $ExecutablePath
 if ($exe.PSIsContainer -or ($exe.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Not a regular manager executable.' }
 # UAC-disabled or RID500 cannot guarantee LUA for an admin owner. Reject.
@@ -66,12 +72,18 @@ function Resolve-Sid([string]$User) {
 function Assert-Owned($Task) {
     $d = $Task.Definition
     $sd = [Security.AccessControl.RawSecurityDescriptor]::new($Task.GetSecurityDescriptor(5))
-    if ($null -eq $sd.Owner -or $sd.Owner.Value -notin @('S-1-5-18','S-1-5-32-544',$sid) -or $null -eq $sd.DiscretionaryAcl) { throw 'Task owner or DACL is untrusted.' }
+    if ($null -eq $sd.Owner -or $sd.Owner.Value -notin @('S-1-5-18','S-1-5-32-544',$sid) -or
+        $null -eq $sd.DiscretionaryAcl -or
+        ($sd.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0) { throw 'Task owner or DACL is untrusted.' }
+    $expected=@('S-1-5-18','S-1-5-32-544',$sid)
+    $actualSids=@()
     foreach ($ace in $sd.DiscretionaryAcl) {
         if ($ace -isnot [Security.AccessControl.CommonAce] -or
-            ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and
-             $ace.SecurityIdentifier.Value -notin @('S-1-5-18','S-1-5-32-544',$sid))) { throw 'Unexpected task DACL; no modification made.' }
+            $ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed -or
+            $ace.SecurityIdentifier.Value -notin $expected) { throw 'Unexpected task DACL; no modification made.' }
+        $actualSids+=@($ace.SecurityIdentifier.Value)
     }
+    foreach($expectedSid in $expected){if($expectedSid -notin $actualSids){throw 'Required task DACL identity missing.'}}
     if ($Task.Path -ine "\$taskName" -or $d.RegistrationInfo.Source -cne $source -or $d.RegistrationInfo.Description -cne $description -or
         (Resolve-Sid $d.Principal.UserId) -cne $sid -or $d.Principal.LogonType -ne 1 -or $d.Principal.RunLevel -ne 0 -or
         $d.Actions.Count -ne 1 -or $d.Triggers.Count -ne 1) { throw 'Conflicting scheduled task identity; no modification made.' }

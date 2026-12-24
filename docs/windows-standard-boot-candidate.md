@@ -54,3 +54,62 @@ Sources:
 - https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks
 - https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type
 - https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-logonuserw
+
+## Upgrade and recovery boundaries
+
+The machine installer does **not** automatically remove old per-user
+installations. Before using it, in every account that previously installed
+v0.1.0, export a backup, disable login-autostart, stop connections and quit,
+then uninstall that per-user application. Preserve its user profile. The new
+machine package uses the same per-user profile directory. The native migration
+fixture checks the immutable public v0.1.0 package, actual old/new GUI launch,
+uninstall/install, and profile sentinel preservation; it is not a substitute
+for backing up real configurations. Do not run old and new managers concurrently.
+
+The installer intentionally refuses any outstanding root-level
+`FRP-Pilot-Boot-<SID>` registration, including disabled ones, to avoid replacing
+a binary that a task might execute. Normally the owning standard user's desktop
+performs verified graceful shutdown and task removal.
+
+If that account has been removed, disabled, or promoted, the administrator
+must not delete tasks by wildcard or force-end active tasks. First use read-only
+Task Scheduler inspection, e.g. from a trusted administrative PowerShell:
+
+```powershell
+$s = New-Object -ComObject Schedule.Service
+$s.Connect()
+# Replace with the actual known account SID; never use a wildcard.
+$t = $s.GetFolder('\').GetTask('FRP-Pilot-Boot-S-1-5-21-...')
+$t.Xml
+$t.GetSecurityDescriptor(5)
+$t.State
+$t.GetInstances(0).Count
+```
+
+Only after independently verifying **all** of the following may the administrator
+disable and, when inactive with zero instances, remove that exact task in the
+Windows Task Scheduler GUI:
+- Exact root task name and intended account SID (not an arbitrary name or group).
+- Source `io.frppilot.desktop.boot.standard.v2`, exact same SID in its
+  `FRP Pilot same-user pre-login manager (<SID>)` description, password logon,
+  lowest run level; legacy candidate S4U source `io.frppilot.desktop.boot.v1`
+  is not automatically adopted.
+- Exactly one Exec action to the actual protected machine-installed
+  `frp-pilot.exe`, working directory its parent, fixed arguments
+  `--desktop-background --bind 127.0.0.1:0 --data-dir "<that user's known service path>"`.
+  If its original account/profile path can no longer be established, stop and
+  report the conflict instead of guessing.
+- One enabled Boot trigger with 15-second delay, IgnoreNew, unlimited execution,
+  bounded retry of three attempts one minute apart, demand-start allowed,
+  network availability not required, no battery stop policy.
+- Protected task DACL permits only SYSTEM, Administrators, the exact user SID;
+  trusted owner; no unrelated or unresolved access-control entry.
+- Disabled, inactive, zero instances, and no surviving manager/frpc process
+  or uncertain storage/session state. Do not force-stop an active manager.
+
+Unknown, mismatched, inaccessible, or active registrations require manual
+investigation instead of uninstall bypass. The administrator recovery does not
+modify another account's files, group membership or batch-logon policy.
+Domain accounts and ordinary administrator accounts remain usable for manual
+operation or login-after-startup only; pre-login enrollment is intentionally
+limited to the dedicated local standard account.
