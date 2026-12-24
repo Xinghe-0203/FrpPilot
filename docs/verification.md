@@ -17,6 +17,19 @@
 | Windows 登录前独立后台 | `tests/boot_daemon_e2e.py`；Windows 计划任务验收 | Linux x64 已有独立后台真实转发及认证、退出回归；Windows S4U、实际非交互任务及冷启动证据分别核对 |
 | Linux Web 服务、fnOS | Linux 安装后的 systemd-user 验收；`packaging/fnos/test-lifecycle.sh` | Linux 用户服务、安装回滚故障注入、NAS 包装层各有独立测试；必须分别确认当前提交；fnOS 真机网关、非 root 权限、签名包安装/卸载仍须实际 NAS 验收 |
 
+## Linux 发行包运行库兼容性
+
+针对已发布的 v0.1.0，重新下载四个 Linux 资产，与同行发布的 `SHA256SUMS` 一致。原生发布 CI 使用 Ubuntu 24.04（两架构）；软件包名称不能证明较老发行版兼容。测试使用隔离云电脑，Debian 12 bookworm `libc6 2.36-9+deb12u14` 和 `libgcc-s1 12.2.0-14+deb12u1` 通过官方签名仓库索引与 SHA-256 验证后仅解包到临时目录，未修改系统运行库。
+
+| 资产 | Debian 12 兼容性证据 |
+| --- | --- |
+| x64 Web / DEB 内置后台 | 两者后台二进制 SHA-256 相同；ELF 的 GLIBC_2.39 声明为弱依赖。使用 Debian 12 加载器及运行库能执行 `--version`（弱版本警告），进一步运行公开 v0.1.0 的真实官方 frpc/frps 回环测试通过：TLS、压缩、加密、认证、状态、重启、停止、监控及备份。宿主为 Debian 13 内核/用户空间，不是全新 Debian 12 主机，因此不代表完整系统服务或桌面支持。 |
+| x64 DEB 桌面 | 启动器 ELF 中 GLIBC_2.39 为弱依赖；没有在完整 Debian 12 运行 WebKitGTK、安装包或 GUI，仍未验收。 |
+| ARM64 Web / DEB 内置后台 | ARM64 两个包的后台二进制 SHA-256 相同；GLIBC_2.39 的 ELF 版本需求非弱。使用已校验的 Debian 12 AArch64 加载器和 QEMU 用户态模拟实际执行 `--version`，报 `version GLIBC_2.39 not found` 并退出 1；现有 ARM64 发行包不能在该运行库上启动。 |
+| ARM64 DEB 桌面 | 启动器同样有非弱 GLIBC_2.39 版本需求，且内置后台已明确无法加载；没有 Debian 12 原生 GUI 运行证据。 |
+
+后续候选版应采用足够老且支持所需 WebKitGTK 4.1 的构建基线，分别验证 x64/ARM64 真实安装、Web 服务与 TCP 转发；若没有真实 Debian 12 原生验收则仅列出确实验证的发行版。不得用这次 ABI 测试替代 Windows 登录前验收或 fnOS 实机验收。
+
 ## 性能与稳定性
 
 Rust 管理后台不参与 FRP 转发数据面；真实转发使用官方 frpc。早期 Linux x64 空闲后台的测量仅作为历史基线，不能代表当前版本、桌面 WebView 或多个业务进程。详见[开发手册](development.md)。现有代码回归覆盖日志及缓存上限、并发管理和网络请求取消/重试等行为，并非持续高负载基准。
