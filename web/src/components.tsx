@@ -1,5 +1,6 @@
 import {usePageVisible} from "./hooks";
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Activity, Network, Search, X } from "lucide-react";
 import { api, enc, date, size, type Runtime, type Metrics } from "./api";
 import { connectionFilterOptions, type ConnectionFilter } from "./operations";
@@ -301,6 +302,7 @@ export function ProcessStatus({ state }: { state?: string }) {
     </Badge>
   );
 }
+const modalStack: HTMLDivElement[] = [];
 export function Modal({
   title,
   onClose,
@@ -315,37 +317,39 @@ export function Modal({
   const closeRef=useRef({onClose,dismissible});closeRef.current={onClose,dismissible};
   const el = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const prior = document.activeElement as HTMLElement;
-    const first = el.current?.querySelector<HTMLElement>(
-      "button,input,select,textarea,[tabindex]",
-    );
-    first?.focus();
-    const listener = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && closeRef.current.dismissible) {e.preventDefault();closeRef.current.onClose();}
-      if (e.key === "Tab") {
-        const a = Array.from(
-          el.current?.querySelectorAll<HTMLElement>(
-            "button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href],summary,[tabindex]:not([tabindex='-1'])",
-          ) ?? [],
-        ).filter(node=>node.tabIndex>=0&&node.getClientRects().length>0);
-        if (!a.length) return;
-        const i = a.indexOf(document.activeElement as HTMLElement);
-        if (e.shiftKey && i <= 0) {
-          e.preventDefault();
-          a.at(-1)?.focus();
-        } else if (!e.shiftKey && i === a.length - 1) {
-          e.preventDefault();
-          a[0]?.focus();
+    const node=el.current;
+    if(!node)return;
+    const prior=document.activeElement as HTMLElement|null;
+    modalStack.push(node);
+    const top=()=>modalStack.at(-1)===node;
+    const focusables=()=>Array.from(node.querySelectorAll<HTMLElement>(
+      "button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href],summary,[tabindex]:not([tabindex='-1'])",
+    )).filter(n=>n.tabIndex>=0&&n.getClientRects().length>0);
+    const focusInside=()=>{(focusables()[0]??node).focus({preventScroll:true});};
+    focusInside();
+    const listener=(e:KeyboardEvent)=>{
+      if(!top()||e.defaultPrevented||e.isComposing||e.keyCode===229)return;
+      if(e.key==="Escape"&&closeRef.current.dismissible){e.preventDefault();closeRef.current.onClose();}
+      if(e.key==="Tab"){
+        const a=focusables(),i=a.indexOf(document.activeElement as HTMLElement);
+        if(!a.length){e.preventDefault();node.focus();}
+        else if(i<0||(e.shiftKey?i===0:i===a.length-1)){
+          e.preventDefault();(e.shiftKey?a.at(-1):a[0])?.focus();
         }
       }
     };
-    document.addEventListener("keydown", listener);
-    return () => {
-      document.removeEventListener("keydown", listener);
-      prior?.focus();
+    const restoreFocus=(e:FocusEvent)=>{if(top()&&!node.contains(e.target as Node))focusInside()};
+    document.addEventListener("keydown",listener);
+    document.addEventListener("focusin",restoreFocus);
+    return ()=>{
+      const wasTop=top(),i=modalStack.indexOf(node);
+      if(i>=0)modalStack.splice(i,1);
+      document.removeEventListener("keydown",listener);
+      document.removeEventListener("focusin",restoreFocus);
+      if(wasTop&&prior?.isConnected)prior.focus({preventScroll:true});
     };
   }, []);
-  return (
+  return createPortal(
     <div
       className="modal-backdrop"
       onMouseDown={(e) => {
@@ -357,6 +361,7 @@ export function Modal({
         className="modal"
         role="dialog"
         aria-modal="true"
+        tabIndex={-1}
         aria-label={title}
       >
         <div className="modal-header">
@@ -367,7 +372,7 @@ export function Modal({
         </div>
         {children}
       </div>
-    </div>
+    </div>, document.body
   );
 }
 export function ClientRegistry({ id }: { id: string }) {

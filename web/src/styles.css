@@ -2792,3 +2792,19 @@ a:focus-visible {
 .log-line.log-warn,.log-line.log-warning {color:#fde68a}
 .log-line.log-debug,.log-line.log-trace {color:#a5b4fc}
 .log-line.log-info {color:#dbeafe}
+
+/* Desktop-safe compositing: retain glass outlines and rounded geometry without
+   stacking several live blurs over constantly changing dashboard content. */
+:root[data-effects="reduced"] .sidebar,
+:root[data-effects="reduced"] .control-dock,
+:root[data-effects="reduced"] .settings-tabs,
+:root[data-effects="reduced"] .modal-backdrop,
+:root[data-effects="reduced"] .sidebar-foot,
+:root[data-effects="reduced"] .topbar {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+:root[data-effects="reduced"] .sidebar,
+:root[data-effects="reduced"] .control-dock,
+:root[data-effects="reduced"] .settings-tabs {background:var(--raised);}
+:root[data-effects="reduced"] .modal-backdrop {background:#191e2a99;}

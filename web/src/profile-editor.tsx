@@ -29,13 +29,13 @@ export function ProfileEditor({
   onClose: () => void;
 }) {
   const [v, setV] = useState(initial),
-    [raw, setRaw] = useState(false),
+    [raw, setRaw] = useState(()=>{try{readConfig(initial.config_toml);return false}catch{return true}}),
     [err, setErr] = useState(""),
     [busy, setBusy] = useState(false);
   const pageLimit=6;
   const [proxyPage,setProxyPage]=useState(()=>{try{return Math.max(0,Math.floor(proxies(readConfig(initial.config_toml)).findIndex(p=>p.name===focusProxy)/pageLimit))}catch{return 0}});
   const [visitorPage,setVisitorPage]=useState(0);
-  const {config,parseError}=React.useMemo(()=>{try{return {config:readConfig(v.config_toml),parseError:""}}catch(e){return {config:{} as Obj,parseError:String(e)}}},[v.config_toml]);
+  const {config,parseError}=React.useMemo(()=>{if(raw)return {config:{} as Obj,parseError:""};try{return {config:readConfig(v.config_toml),parseError:""}}catch(e){return {config:{} as Obj,parseError:String(e)}}},[v.config_toml,raw]);
   const proxyList=proxies(config),visitorList:Obj[]=Array.isArray(config.visitors)?config.visitors:[];
   const safeProxyPage=Math.min(proxyPage,Math.max(0,Math.ceil(proxyList.length/pageLimit)-1));
   const safeVisitorPage=Math.min(visitorPage,Math.max(0,Math.ceil(visitorList.length/pageLimit)-1));
@@ -133,7 +133,7 @@ export function ProfileEditor({
             />
             <strong>服务启动时自动运行</strong>
           </label>
-          <Button onClick={() => setRaw(!raw)} kind="ghost">
+          <Button onClick={() => {if(raw){try{readConfig(v.config_toml);setErr("")}catch(e){setErr(String(e));return}}setRaw(!raw)}} kind="ghost">
             {raw ? "结构化编辑" : "原始 TOML"}
           </Button>
           <label className="btn" style={{ cursor: "pointer" }}>
