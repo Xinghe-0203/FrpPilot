@@ -26,8 +26,15 @@ try {
     Set-Content -LiteralPath $marker -Value 'legacy-profile-preserved'
     & python tests/windows_cross_account_export.py --pilot (Join-Path $dest 'frp-pilot.exe') --out $ExportBackup
     if($LASTEXITCODE -ne 0){throw 'Legacy cross-account profile export failed.'}
-    $uninstallExit=Invoke-FrpTestUninstaller (Join-Path $dest 'uninstall.exe') $dest
-    if($uninstallExit -ne 0 -or (Test-Path -LiteralPath $exe)){throw 'Legacy uninstall failed.'}
+    # Legacy successful migration uses its ordinary installed uninstaller.
+    # The self-copy parent exit is NOT an actual child guard-exit proof.
+    $legacyUninstaller=Join-Path $dest 'uninstall.exe'
+    $parent=Start-Process $legacyUninstaller -ArgumentList '/S' -Wait -PassThru
+    Write-Output "LEGACY_UNINSTALL_PARENT_EXIT=$($parent.ExitCode)"
+    if($parent.ExitCode -ne 0){throw 'Legacy uninstaller parent reported failure.'}
+    $deadline=[DateTime]::UtcNow.AddSeconds(30)
+    while(((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $legacyUninstaller)) -and [DateTime]::UtcNow -lt $deadline){Start-Sleep -Milliseconds 250}
+    if((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $legacyUninstaller)){throw 'Legacy uninstall did not actually remove installed binaries.'}
     if(-not(Test-Path -LiteralPath $marker -PathType Leaf) -or (Get-Content -LiteralPath $marker -Raw).Trim() -cne 'legacy-profile-preserved'){throw 'Legacy uninstall removed user profile.'}
     Write-Output 'PASS immutable v0.1.0 actual install, GUI, login startup disable, uninstall, user profile preservation'
 } finally {

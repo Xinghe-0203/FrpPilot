@@ -174,7 +174,7 @@ $password=[SecureString]::new()
 foreach($char in ("Aa1!"+[Convert]::ToBase64String($random)).ToCharArray()){ $password.AppendChar($char) }
 $password.MakeReadOnly(); [Array]::Clear($random,0,$random.Length)
 $stage=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) ("frp-pilot-ci-"+$id)
-$user=$null; $userSid=''; $created=$false; $addedBatchRight=$false; $process=$null; $canCleanup=$true; $phase='account'
+$user=$null; $userSid=''; $created=$false; $addedBatchRight=$false; $guardGateFailed=$false; $process=$null; $canCleanup=$true; $phase='account'
 function Check-NativeExit([string]$phase) { if($LASTEXITCODE -ne 0){throw "$phase failed (exit=$LASTEXITCODE)"} }
 function Write-TaskAdminEvents([string]$taskName) {
     try {
@@ -325,24 +325,46 @@ try {
         if($guardTask.Enabled -or $guardTask.State -ne 1 -or $guardTask.GetInstances(0).Count -ne 0 -or
             $guardTask.Definition.RegistrationInfo.Source -cne 'io.frppilot.desktop.boot.standard.v2'){throw 'Dedicated guard requires exact disabled enrollment.'}
         $guardXml=$guardTask.Xml;$guardAcl=$guardTask.GetSecurityDescriptor(5)
+        function Assert-GuardInvariants {
+            foreach($path in $guarded){
+                if(-not(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne $before[$path]){throw 'Machine guard changed installed files.'}
+            }
+            $checked=$guardFolder.GetTask($guardName)
+            if($checked.Enabled -or $checked.State -ne 1 -or $checked.GetInstances(0).Count -ne 0 -or
+                $checked.Xml -cne $guardXml -or $checked.GetSecurityDescriptor(5) -cne $guardAcl){throw 'Machine guard changed dedicated account task.'}
+        }
         $phase='dedicated-guard-query'
-        $queryExit=Get-FrpTestGuardExit (Join-Path $PSScriptRoot '../desktop/installer-hooks.nsh')
-        Write-Output "DEDICATED_GUARD_QUERY_EXIT=$queryExit"
-        if($queryExit -ne 2){throw 'Exact installer guard did not identify dedicated task.'}
-        $phase='dedicated-guard-reinstall'
-        $reinstall=Start-Process $Installer -ArgumentList @('/S',"/D=$machineDir") -Wait -PassThru
-        Write-Output "DEDICATED_GUARD_REINSTALL_EXIT=$($reinstall.ExitCode)"
-        if($reinstall.ExitCode -eq 0){throw 'Machine reinstall accepted dedicated account task.'}
-        $phase='dedicated-guard-uninstall'
-        $uninstallExit=Invoke-FrpTestUninstaller $uninstaller $machineDir
-        Write-Output "DEDICATED_GUARD_UNINSTALL_EXIT=$uninstallExit"
-        if($uninstallExit -eq 0){throw 'Machine uninstall accepted dedicated account task.'}
-        $phase='dedicated-guard-integrity'
-        foreach($path in $guarded){if((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne $before[$path]){throw 'Machine guard changed installed files.'}}
-        $guardTask=$guardFolder.GetTask($guardName)
-        if($guardTask.Enabled -or $guardTask.GetInstances(0).Count -ne 0 -or $guardTask.Xml -cne $guardXml -or
-            $guardTask.GetSecurityDescriptor(5) -cne $guardAcl){throw 'Machine guard changed dedicated account task.'}
-        Write-Output 'PASS actual machine installer and uninstaller rejected another account disabled enrollment preserving task and bytes'
+        try{
+            $queryExit=Get-FrpTestGuardExit (Join-Path $PSScriptRoot '../desktop/installer-hooks.nsh')
+            Write-Output "DEDICATED_GUARD_QUERY_EXIT=$queryExit"
+            if($queryExit -ne 2){$guardGateFailed=$true;Write-Output 'DEDICATED_GUARD_FAILED query'}
+        }catch{$guardGateFailed=$true;Write-Output 'DEDICATED_GUARD_FAILED query-exception'}
+        Assert-GuardInvariants
+        if(-not $guardGateFailed){
+            $phase='dedicated-guard-reinstall'
+            try{
+                $reinstall=Start-Process $Installer -ArgumentList @('/S',"/D=$machineDir") -Wait -PassThru
+                Write-Output "DEDICATED_GUARD_REINSTALL_EXIT=$($reinstall.ExitCode)"
+                if($reinstall.ExitCode -eq 0){$guardGateFailed=$true;Write-Output 'DEDICATED_GUARD_FAILED reinstall-exit'}
+            }catch{$guardGateFailed=$true;Write-Output 'DEDICATED_GUARD_FAILED reinstall-exception'}
+            # Even an unexpected success code permits further evidence only
+            # if the actual package and exact disabled enrollment are intact.
+            $phase='dedicated-guard-reinstall-integrity'
+            Assert-GuardInvariants
+            $phase='dedicated-guard-uninstall'
+            try{
+                $uninstallExit=Invoke-FrpTestUninstaller $uninstaller $machineDir
+                Write-Output "DEDICATED_GUARD_UNINSTALL_EXIT=$uninstallExit"
+                if($uninstallExit -eq 0){$guardGateFailed=$true;Write-Output 'DEDICATED_GUARD_FAILED uninstall-exit'}
+            }catch{$guardGateFailed=$true;Write-Output 'DEDICATED_GUARD_FAILED uninstall-exception'}
+            $phase='dedicated-guard-uninstall-integrity'
+            Assert-GuardInvariants
+        }
+        if($guardGateFailed){
+            Write-Output 'DEDICATED_GUARD_GATE_FAILED: exact package/task invariants unchanged; independent relay evidence follows, gate remains failed.'
+        }else{
+            Write-Output 'PASS actual machine installer and uninstaller rejected another account disabled enrollment preserving task and bytes'
+        }
     }
     $phase='worker-launch'
     $process=[Diagnostics.Process]::Start($psi)
@@ -375,6 +397,7 @@ try {
         }
     }
     if($process.ExitCode -ne 0){throw "Ordinary-user qualification failed (exit=$($process.ExitCode))."}
+    if($guardGateFailed){throw 'Dedicated guard gate failed; independent native relay evidence does not override it.'}
 } catch {
     $e=$_.Exception
     while($null -ne $e.InnerException){$e=$e.InnerException}
