@@ -30,6 +30,29 @@ function Run-Logged([string]$file,[string[]]$arguments,[int]$seconds=180){
   if(-not $p.WaitForExit($seconds*1000)){throw "Timeout waiting for $(Split-Path -Leaf $file)"}
   $p.Refresh();if($p.ExitCode -ne 0){throw "$(Split-Path -Leaf $file) exited $($p.ExitCode)"}
 }
+# The fixtures use no private config or credentials. Capture each Inno phase
+# into a unique test log and require exact guard markers for expected failures.
+function Invoke-SetupLogged([string]$program,[string]$expectedRefusal=''){
+  $log=Join-Path $env:RUNNER_TEMP ("electron-setup-qualification-"+[guid]::NewGuid().ToString('N')+".log")
+  $setupArgs=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/LOG="'+$log+'"'))
+  try {
+    $p=Start-Process -FilePath $program -ArgumentList $setupArgs -PassThru -Wait
+    if(-not(Test-Path -LiteralPath $log)){throw 'Inno setup/uninstall produced no qualification log'}
+    if($expectedRefusal -eq ''){
+      if($p.ExitCode -ne 0){throw "Setup/uninstall exited $($p.ExitCode)"}
+    } else {
+      if($p.ExitCode -eq 0){throw "Expected setup/uninstall refusal: $expectedRefusal"}
+      $needle='FRP_EXPERIMENT_REFUSE '+$expectedRefusal
+      if(-not(Select-String -LiteralPath $log -SimpleMatch -Pattern $needle -Quiet)){throw "Unexpected refusal; missing exact guard marker: $needle"}
+      Write-Output ("PASS exact guard refusal: "+$expectedRefusal)
+    }
+  } catch {
+    if(Test-Path -LiteralPath $log){Get-Content -LiteralPath $log -Tail 30 | Write-Output}
+    throw
+  } finally {
+    if(Test-Path -LiteralPath $log){Remove-Item -LiteralPath $log}
+  }
+}
 function Check-Exact([string]$a,[string]$b){
   if((Get-FileHash -LiteralPath $a -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $b -Algorithm SHA256).Hash){throw "Installed file differs: $(Split-Path -Leaf $a)"}
 }
@@ -49,8 +72,13 @@ function Check-InstalledFiles {
   }
 }
 function Qualify-Install {
-  Run-Logged $Installer @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART')
+  Invoke-SetupLogged $Installer
   Check-InstalledFiles
+  # Exercise the exact installed lifecycle helper under the runner's actual
+  # Windows LocalAppData, already seeded with an isolated preservation marker.
+  # --smoke-test separately uses temporary state and does not test this path.
+  & node -e 'const a=require("node:assert/strict"),f=require("node:fs"),p=require("node:path");const l=require(process.argv[1]);const root=l.prepareRoot(process.platform,process.env.APPDATA,process.env.LOCALAPPDATA);a.equal(p.relative(p.join(f.realpathSync.native(process.env.LOCALAPPDATA),"FrpPilot-Electron"),root),"");console.log("PASS actual installed LocalAppData lifecycle path")' (Join-Path $dest 'resources\app\lifecycle.cjs')
+  if($LASTEXITCODE -ne 0){throw 'Installed application data path qualification failed'}
   python packaging/check_runtime.py $side
   if($LASTEXITCODE -ne 0){throw 'Installed Rust desktop backend smoke failed'}
   Run-Logged $exe @('--smoke-test')
@@ -59,8 +87,7 @@ function Qualify-Install {
 function Check-Uninstall {
   # Inno removes files in a child process in TEMP; the first phase can return
   # before usPostUninstall executes. On Windows -Wait includes all descendants.
-  $p=Start-Process -FilePath $unins -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -PassThru -Wait
-  if($p.ExitCode -ne 0){throw 'Uninstall failed'}
+  Invoke-SetupLogged $unins
   if((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $side)){throw 'Uninstaller left program binaries'}
   Check-ProfileIsolation
 }
@@ -129,8 +156,7 @@ function Remove-TestJunction([string]$link){
   Check-JunctionTarget
 }
 function Expect-ReparseRefusal([string]$program){
-  $p=Start-Process -FilePath $program -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -PassThru -Wait
-  if($p.ExitCode -eq 0){throw 'Redirected path was not refused'}
+  Invoke-SetupLogged $program 'UNSAFE_PATH'
   Check-JunctionTarget
 }
 try {
@@ -170,12 +196,10 @@ try {
   # refuse before replacing any binary. The real installed GUI smoke is above.
   $hold=[IO.File]::Open($side,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
   try {
-    $denied=Start-Process $Installer -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -PassThru
-    if(-not $denied.WaitForExit(60000) -or $denied.ExitCode -eq 0){throw 'Busy install was not refused'}
+    Invoke-SetupLogged $Installer 'BUSY'
     Check-InstalledFiles
     Check-ProfileIsolation
-    $deniedUninstall=Start-Process $unins -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -PassThru -Wait
-    if($deniedUninstall.ExitCode -eq 0){throw 'Busy uninstall was not refused'}
+    Invoke-SetupLogged $unins 'BUSY'
     Check-InstalledFiles
     Check-ProfileIsolation
     Write-Output 'PASS busy reinstall/uninstall refused before overwriting installed files'

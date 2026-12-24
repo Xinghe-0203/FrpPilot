@@ -16,8 +16,8 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 UsePreviousAppDir=no
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
 Compression=lzma2
 SolidCompression=yes
 OutputDir={#OutDir}
@@ -146,13 +146,17 @@ function InitializeUninstall(): Boolean;
 begin
   if not SafeExperimentPaths(ExpandConstant('{app}')) then
   begin
+    Log('FRP_EXPERIMENT_REFUSE UNSAFE_PATH');
     Result := False;
     SuppressibleMsgBox('Unsafe or redirected experiment installation/data path. No files or startup entries were changed.', mbError, MB_OK, IDOK);
     Exit;
   end;
   Result := ExperimentIsIdle(ExpandConstant('{app}'));
   if not Result then
+  begin
+    Log('FRP_EXPERIMENT_REFUSE BUSY');
     SuppressibleMsgBox('Exit FRP Pilot Electron Experiment from its tray before uninstalling. Active tunnels will not be stopped by Setup.', mbError, MB_OK, IDOK);
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -161,9 +165,15 @@ begin
   if CompareText(ExpandFileName(WizardDirValue), ExpandFileName(ExpandConstant('{localappdata}\Programs\FrpPilotElectronExperiment'))) <> 0 then
     Result := 'Use the isolated experiment installation directory. Production and custom directories are not supported.'
   else if not SafeExperimentPaths(WizardDirValue) then
-    Result := 'Unsafe or redirected experiment installation/data path. No files or startup entries were changed.'
+  begin
+    Log('FRP_EXPERIMENT_REFUSE UNSAFE_PATH');
+    Result := 'Unsafe or redirected experiment installation/data path. No files or startup entries were changed.';
+  end
   else if not ExperimentIsIdle(WizardDirValue) then
+  begin
+    Log('FRP_EXPERIMENT_REFUSE BUSY');
     Result := 'Exit FRP Pilot Electron Experiment from its tray before installing. Active tunnels will not be stopped by Setup.';
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
