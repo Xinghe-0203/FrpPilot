@@ -1597,8 +1597,8 @@ async fn main() -> Result<()> {
                     (41, "unsupported-account")
                 }
                 "background desktop refuses an elevated Windows token" => (42, "elevated-token"),
-                "background desktop refuses Windows integrity above medium" => {
-                    (43, "above-medium-integrity")
+                "background desktop requires Windows medium integrity" => {
+                    (43, "non-medium-integrity")
                 }
                 _ => (44, "token-query-failed"),
             };

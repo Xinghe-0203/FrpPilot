@@ -24,16 +24,21 @@
     </section>
     <section class="panel" id="boot-panel" hidden aria-labelledby="boot-heading">
       <div class="section-head"><h2 id="boot-heading">开机启动（登录前）</h2><span id="boot-state" class="status" role="status">正在读取开机任务…</span></div>
-      <p id="boot-description">Windows 使用当前用户 S4U 的最低权限计划任务，登录前启动独立后台服务，不保存账户密码。仅自动运行已启用且设置随服务启动的连接。登录后启动与登录前启动互斥。</p>
+      <p id="boot-description">Windows 登录前计划任务仅支持独立本地标准用户。管理员需先从受保护的系统安装目录完成登记；随后由该账户登录并启用。当前候选功能尚未完成生产验收。仅自动运行已启用且设置随服务启动的连接。登录后启动与登录前启动互斥。</p>
       <dl class="facts" id="boot-facts" hidden>
         <div><dt>任务登记</dt><dd id="boot-registration">未核实</dd></div>
         <div><dt>任务运行状态</dt><dd id="boot-runtime">未核实</dd></div>
         <div><dt>最近运行结果</dt><dd id="boot-last-result">未核实</dd></div>
       </dl>
+      <div id="boot-enrollment-note" class="enroll-note" hidden>
+        <p>首次登记（安全操作）：以管理员身份打开 Windows PowerShell（不要执行来自其他位置的脚本），复制下方命令运行；操作会显示 Windows 凭据提示，由管理员确认专用标准账户。程序本身不会自动提升权限。</p>
+        <p class="small enroll-command"><code>&amp; "$([Environment]::GetFolderPath('ProgramFiles'))\FRP Pilot\boot-enrollment.ps1"</code></p>
+        <p>登记完成后登录该标准账户，在这里刷新状态、确认任务已登记后再启用。若机器配置不允许批处理登录，请保持登录后自启方式，不要降低系统安全策略。</p>
+      </div>
       <details id="boot-consent">
         <summary>启用前：权限与运行说明</summary>
-        <p>开机任务在系统登录之前运行。注册或修复可能需要同一 Windows 用户的管理员授权及 UAC 确认；请只在您有权管理的设备上启用。S4U 任务不保存账户密码，部分网络资源可能不适用，请实际验证业务连接。关闭界面或退出托盘不等于停止独立后台服务。使用「停止当前后台」才能明确停止服务与其连接；关闭开机任务后仍应核对后台状态。</p>
-        <a href="./preferences-boot-enable" id="boot-enable" class="primary">确认并启用开机任务</a>
+        <p>开机任务在系统登录之前运行。请在独立标准用户首次登录后退出程序，管理员从 Program Files\FRP Pilot 运行 boot-enrollment.ps1，通过 Windows 凭据提示为该标准账户登记，且仅为该账户配置有效的批处理登录权限。计划任务的密码由 Windows 管理，FRP Pilot 不保存。随后请以同一标准账户登录启用，并实际验证业务连接。关闭界面或退出托盘不等于停止独立后台服务。使用「停止当前后台」才能明确停止服务与其连接；关闭开机任务后仍应核对后台状态。</p>
+        <a href="./preferences-boot-enable" id="boot-enable" class="primary" hidden>确认并启用开机任务</a>
       </details>
       <div class="actions" id="boot-actions">
         <a href="./preferences-boot-start" id="boot-start">立即启动后台</a>

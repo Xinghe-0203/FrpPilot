@@ -1,6 +1,6 @@
-; Current-user Task Scheduler guard. No script file or elevated execution.
-; Any existing normal boot registration must be explicitly removed via app.
-!define FRP_BOOT_GUARD "dAByAHkAewAkAHMAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAALQBDAG8AbQBPAGIAagBlAGMAdAAgAFMAYwBoAGUAZAB1AGwAZQAuAFMAZQByAHYAaQBjAGUAOwAkAHMALgBDAG8AbgBuAGUAYwB0ACgAKQA7ACQAbgA9ACcARgBSAFAALQBQAGkAbABvAHQALQBCAG8AbwB0AC0AJwArAFsAUwBlAGMAdQByAGkAdAB5AC4AUAByAGkAbgBjAGkAcABhAGwALgBXAGkAbgBkAG8AdwBzAEkAZABlAG4AdABpAHQAeQBdADoAOgBHAGUAdABDAHUAcgByAGUAbgB0ACgAKQAuAFUAcwBlAHIALgBWAGEAbAB1AGUAOwB0AHIAeQB7ACQAbgB1AGwAbAA9ACQAcwAuAEcAZQB0AEYAbwBsAGQAZQByACgAJwBcACcAKQAuAEcAZQB0AFQAYQBzAGsAKAAkAG4AKQA7AGUAeABpAHQAIAAyAH0AYwBhAHQAYwBoAHsAJABlAD0AJABfAC4ARQB4AGMAZQBwAHQAaQBvAG4AOwB3AGgAaQBsAGUAKAAkAGUAKQB7AGkAZgAoACQAZQAuAEgAUgBlAHMAdQBsAHQAIAAtAGkAbgAgAEAAKAAtADIAMQA0ADcAMAAyADQAOAA5ADQALAAtADIAMQA0ADcAMgAxADYANgAyADUAKQApAHsAZQB4AGkAdAAgADAAfQA7ACQAZQA9ACQAZQAuAEkAbgBuAGUAcgBFAHgAYwBlAHAAdABpAG8AbgB9ADsAZQB4AGkAdAAgADMAfQB9AGMAYQB0AGMAaAB7AGUAeABpAHQAIAAzAH0A"
+; Machine-install guard. Enumerate all FRP Pilot boot tasks with the installer token.
+; Every registration must be explicitly removed in its owning standard-user desktop.
+!define FRP_BOOT_GUARD "dAByAHkAewAkAHMAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAALQBDAG8AbQBPAGIAagBlAGMAdAAgAFMAYwBoAGUAZAB1AGwAZQAuAFMAZQByAHYAaQBjAGUAOwAkAHMALgBDAG8AbgBuAGUAYwB0ACgAKQA7ACQAdABzAD0AJABzAC4ARwBlAHQARgBvAGwAZABlAHIAKAAnAFwAJwApAC4ARwBlAHQAVABhAHMAawBzACgAMQApADsAZgBvAHIAKAAkAGkAPQAxADsAJABpACAALQBsAGUAIAAkAHQAcwAuAEMAbwB1AG4AdAA7ACQAaQArACsAKQB7AGkAZgAoACQAdABzAC4ASQB0AGUAbQAoACQAaQApAC4ATgBhAG0AZQAgAC0AbABpAGsAZQAgACcARgBSAFAALQBQAGkAbABvAHQALQBCAG8AbwB0AC0AKgAnACkAewBlAHgAaQB0ACAAMgB9AH0AOwBlAHgAaQB0ACAAMAB9AGMAYQB0AGMAaAB7AGUAeABpAHQAIAAzAH0A"
 
 !macro NSIS_HOOK_PREINSTALL
   StrCpy $0 3
@@ -9,9 +9,9 @@
   IfErrors 0 +2
   StrCpy $0 3
   StrCmp $0 0 frp_preinstall_ok
-  MessageBox MB_OK "FRP Pilot: disable and remove the Windows boot task in System Startup Settings before installation or upgrade. Task Scheduler status must be verified." /SD IDOK
+  MessageBox MB_OK "FRP Pilot: disable and remove all Windows boot tasks in System Startup Settings before installation or upgrade. Task Scheduler status must be verified." /SD IDOK
   SetErrorLevel 1
-  Abort
+  Quit
 frp_preinstall_ok:
 !macroend
 
@@ -22,8 +22,8 @@ frp_preinstall_ok:
   IfErrors 0 +2
   StrCpy $0 3
   StrCmp $0 0 frp_preuninstall_ok
-  MessageBox MB_OK "FRP Pilot: disable and remove the Windows boot task in System Startup Settings before uninstalling." /SD IDOK
+  MessageBox MB_OK "FRP Pilot: disable and remove all Windows boot tasks in System Startup Settings before uninstalling." /SD IDOK
   SetErrorLevel 1
-  Abort
+  Quit
 frp_preuninstall_ok:
 !macroend

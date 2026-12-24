@@ -593,14 +593,15 @@ fn render_boot_status<R: tauri::Runtime>(app: &tauri::AppHandle<R>, result: Opti
     let Some(w) = app.get_webview_window("preferences") else {
         return;
     };
+    let needs_enrollment = state.as_ref().is_ok_and(|s| s.missing());
     let (status, registration, runtime, last, can_enable, can_start, can_stop, can_disable) =
         match state {
             Ok(s) if s.missing() => (
-                "未登记".to_owned(),
+                "尚需管理员登记".to_owned(),
                 "无".to_owned(),
                 "未运行".to_owned(),
                 "无".to_owned(),
-                true,
+                false,
                 false,
                 false,
                 false,
@@ -640,11 +641,12 @@ fn render_boot_status<R: tauri::Runtime>(app: &tauri::AppHandle<R>, result: Opti
             ),
         };
     let value = serde_json::json!({"status":status,"registration":registration,"runtime":runtime,"last":last,
-        "result":result.unwrap_or(""),"enable":can_enable,"start":can_start,"stop":can_stop,"disable":can_disable});
+        "result":result.unwrap_or(""),"enable":can_enable,"enrollment":needs_enrollment,"start":can_start,"stop":can_stop,"disable":can_disable});
     let script = format!(
         r#"(() => {{const v={value};
         document.getElementById('boot-panel').hidden=false;
         document.getElementById('boot-facts').hidden=false;
+        document.getElementById('boot-enrollment-note').hidden=!v.enrollment;
         for (const [id,text] of Object.entries({{'boot-state':v.status,'boot-registration':v.registration,
             'boot-runtime':v.runtime,'boot-last-result':v.last,'boot-result':v.result}})) document.getElementById(id).textContent=text;
         for (const id of ['enable','start','stop','disable']) document.getElementById('boot-'+id).hidden=!v[id];
@@ -731,6 +733,9 @@ fn boot_operation<R: tauri::Runtime>(
                 return Ok(true);
             }
             return Ok(false);
+        }
+        if prior.missing() {
+            return Err("请先由管理员运行系统安装目录中的计划任务登记工具，再登录独立标准用户启用任务");
         }
         let old_login = startup_enabled(app)?;
         if old_login && !set_autostart(app, false) {
@@ -876,6 +881,16 @@ fn wait_task_stopped(exe: &Path, root: &Path) -> Result<(), &'static str> {
 #[cfg(windows)]
 fn handle_boot_action<R: tauri::Runtime>(app: &tauri::AppHandle<R>, action: &'static str) {
     let lifecycle = app.state::<ShutdownState>();
+    let initial_window_busy = app.get_webview_window("startup").is_some()
+        && app.get_webview_window("main").is_none()
+        && app.state::<Mutex<Option<Backend>>>().try_lock().map(|b| b.is_some()).unwrap_or(true);
+    if action != "refresh" && (lifecycle.starting.load(Ordering::Acquire)
+        || lifecycle.recovering.load(Ordering::Acquire) || initial_window_busy) {
+        if let Some(w) = app.get_webview_window("preferences") {
+            let _ = w.eval("document.getElementById('boot-result').textContent='管理器正在启动或恢复，请等待界面就绪后刷新并操作。'");
+        }
+        return;
+    }
     if lifecycle.phase.load(Ordering::Acquire) != 0
         || lifecycle
             .boot_transition
@@ -1288,7 +1303,8 @@ fn main() {
     #[cfg(not(windows))]
     let boot_test_id = String::new();
     let boot_attach_test = !boot_test_id.is_empty();
-    if boot_attach_test
+    let normal_boot_attach_test = boot_test_id == "normal";
+    if boot_attach_test && !normal_boot_attach_test
         && (boot_test_id.len() != 32
             || !boot_test_id
                 .bytes()
@@ -1303,6 +1319,7 @@ fn main() {
         && !recovery_test
         && !boot_attach_test
         && std::env::args().any(|v| v == "--tray-only");
+    let open_settings = std::env::args().any(|v| v == "--startup-settings");
     let startup_test = std::env::args().any(|v| v == "--autostart-test");
     let startup_disable = std::env::args().any(|v| v == "--autostart-disable");
     let backend: Mutex<Option<Backend>> = Mutex::new(None);
@@ -1332,6 +1349,10 @@ fn main() {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.set_title(if result { "FRP Pilot" } else { "FRP Pilot - 自动启动设置失败" });
                 }
+                return;
+            }
+            if args.iter().any(|v| v == "--startup-settings") {
+                open_startup_window(app);
                 return;
             }
             show_dashboard_or_startup(app);
@@ -1365,7 +1386,7 @@ fn main() {
             }
             // Tauri/WebView may create its own app-local root with inherited
             // ACLs. The daemon owns a dedicated child created with private ACLs.
-            let dir = if boot_attach_test {
+            let dir = if boot_attach_test && !normal_boot_attach_test {
                 app.path().app_local_data_dir()?.join(format!("boot-test-{boot_test_id}")).join("service")
             } else {
                 app.path().app_local_data_dir()?.join(if recovery_test {
@@ -1429,7 +1450,7 @@ fn main() {
             app.state::<ShutdownState>()
                 .starting
                 .store(true, Ordering::Release);
-            let boot_id = boot_test_id.clone();
+            let boot_id = if normal_boot_attach_test { String::new() } else { boot_test_id.clone() };
             thread::spawn(move || {
                 #[cfg(windows)]
                 let launched = launch_or_attach(&dir, test, recovery_test, &boot_id);
@@ -1685,6 +1706,7 @@ fn main() {
                                 }
                             });
                             let _ = startup.close();
+                            if open_settings { open_startup_window(&h); }
                             monitor_daemon(h.clone(), test || boot_attach_test, recovery_fixture, attached_background);
                         }
                         Err(_) => {

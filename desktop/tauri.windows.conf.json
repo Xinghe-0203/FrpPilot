@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "resources": {
+      "boot-enrollment.ps1": "boot-enrollment.ps1"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine"
+      }
+    }
+  }
+}
