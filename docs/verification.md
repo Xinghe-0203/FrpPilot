@@ -1,5 +1,7 @@
 # 功能验收矩阵
 
+本页主要记录正式 Tauri / Linux 产品。并行的 Windows x64 Electron 候选包有[独立验收证据](electron-experiment.md)；两个版本的结果不能相互替代。
+
 **正式发布记录：** [v1.0.0](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.0) 对应 `main` 提交 [9699459](https://github.com/Xinghe-0203/FrpPilot/commit/969945996de089d6bc452cdf09e4caad4531788d)。六个安装/部署包来自同一次[四架构原生验收（51597846854，attempt 1）](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51597846854/attempts/1)；[同提交依赖审计（51597847007）](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51597847007) 已通过。可下载 [SHA256SUMS](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/SHA256SUMS) 与[构建清单](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/candidate-manifest.json) 核对。
 
 本次发布保留明确限制：Windows x64 / ARM64 均未在独立真机上验证断电开机后无人登录时的转发、实际启动设置按钮操作和输入法体验；Session 0 按需启动不是冷启动证据。Windows 安装程序未作 Authenticode 签名；不含 .NET 分支或 fnOS FPK。下文保留历史测试，不能用旧提交覆盖本次边界。

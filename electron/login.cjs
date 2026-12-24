@@ -105,6 +105,8 @@ async function runLoginProbe(executable,repair=false){
 }
 async function loginStatus(){return runLoginProbe(process.execPath);}
 async function repairDisabled(before,read=loginStatus,canWrite=()=>true,repair=()=>runLoginProbe(process.execPath,true)){
+  // The dialog may have stayed open while Windows Settings changed. Recheck
+  // after consent; repair restores registration, not permission to launch.
   if(before!=='disabled_missing'||await read()!==before||!canWrite())throw Error('启动设置已更改');
   if(await repair()!=='disabled'||await read()!=='disabled')throw Error('无法确认恢复结果，请在 Windows 启动应用中核对');
 }

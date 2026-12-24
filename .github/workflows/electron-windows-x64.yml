@@ -2,6 +2,8 @@ name: Electron experiment · Windows x64
 on:
   push:
     branches: [experiment/electron-windows-x64]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,7 +12,11 @@ concurrency:
   cancel-in-progress: true
 jobs:
   browser-regression:
-    if: github.ref == 'refs/heads/experiment/electron-windows-x64'
+    # PR runs test GitHub's proposed merge commit, never pull_request_target.
+    if: >-
+      github.ref == 'refs/heads/experiment/electron-windows-x64' ||
+      (github.event_name == 'pull_request' && github.head_ref == 'experiment/electron-windows-x64' &&
+      github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -65,7 +71,11 @@ jobs:
           python tests/protocol_e2e.py --pilot "$PWD/target/release/frp-pilot" --archive "$FRP_ARCHIVE"
           PILOT_BINARY="$PWD/target/release/frp-pilot" SCREENSHOT_DIR="$RUNNER_TEMP/frp-telemetry-screens" python web/tests/browser_telemetry.py
   build-install-verify:
-    if: github.ref == 'refs/heads/experiment/electron-windows-x64'
+    # PR runs test GitHub's proposed merge commit, never pull_request_target.
+    if: >-
+      github.ref == 'refs/heads/experiment/electron-windows-x64' ||
+      (github.event_name == 'pull_request' && github.head_ref == 'experiment/electron-windows-x64' &&
+      github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: windows-2022
     timeout-minutes: 55
     steps:
@@ -134,10 +144,12 @@ jobs:
           $setup=Get-Item (Join-Path $out 'FRP-Pilot-Electron-Experiment-windows-x64-setup.exe')
           $manager=(Get-Item target/release/frp-pilot.exe).FullName
           & ./packaging/electron/qualify.ps1 -Installer $setup.FullName -ExpectedSidecar $manager -Stage $stage
-          [ordered]@{commit=$env:GITHUB_SHA;arch='windows-x64';runtime='Electron 45.8.2';node=(node --version);rust=(rustc --version);inno=(Get-Item $iscc).VersionInfo.FileVersion;sidecar_sha256=(Get-FileHash $manager -Algorithm SHA256).Hash.ToLowerInvariant();scope='unsigned isolated experiment; no pre-login or hardware cold-boot acceptance'} | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $out 'BUILD-INFO.json')
+          [ordered]@{commit=$env:GITHUB_SHA;arch='windows-x64';runtime='Electron 45.8.2';node=(node --version);rust=(rustc --version);inno='6.7.4';inno_file_version=(Get-Item $iscc).VersionInfo.FileVersion;inno_installer_sha256=(Get-FileHash $toolSetup -Algorithm SHA256).Hash.ToLowerInvariant();sidecar_sha256=(Get-FileHash $manager -Algorithm SHA256).Hash.ToLowerInvariant();scope='unsigned isolated experiment; no pre-login or hardware cold-boot acceptance'} | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $out 'BUILD-INFO.json')
           $sum=(Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$sum  $($setup.Name)" | Set-Content -Encoding ascii (Join-Path $out 'SHA256SUMS')
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        # Only exact branch builds are downloadable candidates; PR tests validate the merge.
+        if: github.event_name != 'pull_request'
         with:
           name: frp-pilot-electron-windows-x64-${{ github.sha }}
           path: artifacts/electron/*

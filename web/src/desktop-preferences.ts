@@ -20,6 +20,8 @@ function localPrefs():DesktopPreferences{
     return validatedPrefs({theme:["system","light","dark"].includes(theme??"")?theme:"system",effects:["auto","reduced","full"].includes(effects??"")?effects:"auto",metrics_interval_ms:[5000,10000,30000,60000].includes(interval)?interval:10000});
   }catch{return defaults;}
 }
+// This marker selects a UI, not a permission. Rust must authorize both reads
+// and writes even if a different browser sends the same User-Agent.
 export const electronMarker=/(?:^| )FrpPilotElectron\/1(?: |$)/.test(navigator.userAgent);
 export function useDesktopPreferences(mode:string|null, authenticated:boolean,onUnauthorized:()=>void){
   const native=electronMarker&&mode==="desktop", waitingMode=electronMarker&&mode===null;
@@ -32,6 +34,8 @@ export function useDesktopPreferences(mode:string|null, authenticated:boolean,on
   const unauthorized=useRef(onUnauthorized);unauthorized.current=onUnauthorized;
   const apply=(p:DesktopPreferences)=>{ref.current=p;setPreferences(p);};
   useEffect(()=>{
+    // An earlier session's slow read must not replace preferences after lock,
+    // reconnect, or retry, even if its promise resolves after cleanup.
     const id=++epoch.current;
     ready.current=false;inflight.current=false;
     if(!native||!authenticated){setPhase("idle");setMessage("");return;}

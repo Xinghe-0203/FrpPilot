@@ -250,6 +250,30 @@ transport.useEncryption = true
                 csrf = api("GET", "/session")["csrf_token"]
                 assert csrf
                 api("POST", "/versions/install", {"version": VERSION})
+                # Check the exported file, not just our TOML parser: FRP rejects a
+                # TCPMUX template without its public protocol selector. Never start
+                # this profile or contact its example domain during this offline check.
+                mux = create("Backup mux fixture", header + f'''
+[[proxies]]
+name = "private-mux"
+type = "tcpmux"
+localPort = {tcp_echo.server_address[1]}
+multiplexer = "httpconnect"
+customDomains = ["mux.example.invalid"]
+httpUser = "private-user"
+httpPassword = "{stcp_key}"
+''')
+                templates = api("GET", "/backup?redacted=true")["profiles"]
+                assert len(templates) == 1
+                template = templates[0]["config_toml"]
+                assert all(value not in template for value in (token, stcp_key, "private-user", "private-mux"))
+                file = base / "redacted-mux.toml"
+                file.write_text(template, encoding="utf-8")
+                frpc = base / "pilot-data" / "versions" / VERSION / ("frpc.exe" if os.name == "nt" else "frpc")
+                subprocess.run([str(frpc), "verify", "-c", str(file)], check=True, timeout=15)
+                api("DELETE", f"/profiles/{mux}")
+                managed_ids.remove(mux)
+                print("PASS: official frpc verifies exported redacted TCPMUX template", flush=True)
                 first = create("Loopback publisher", publisher)
                 second = create("Private STCP visitor", visitor)
                 api("POST", f"/profiles/{first}/start")

@@ -164,6 +164,8 @@ begin
     WinError := DLLGetLastError;
     Exit;
   end;
+  { Release the probe handle immediately. This detects a busy image at this
+    instant; it does not reserve the installation against a subsequent launch. }
   Result := CloseHandle(Handle);
   if not Result then WinError := DLLGetLastError;
 end;

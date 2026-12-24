@@ -28,6 +28,8 @@ class ReconnectChannel {
   }
   accept(line) {
     const m=/^FRP_PILOT_RECONNECT ([0-9a-f]{32}) ([0-9a-f]{64}|ERROR)$/.exec(line);
+    // A timed-out request can still answer on stdout after the user retries.
+    // Only its own nonce may settle the current request; never adopt a late token.
     if(!m || !this.pending || this.pending.nonce!==m[1])return;
     const p=this.pending;this.pending=null;clearTimeout(p.timer);
     if(m[2]==='ERROR')p.no(Error('本机服务拒绝恢复会话，请稍后重试。'));else p.ok(p.origin+'/bootstrap?token='+m[2]);

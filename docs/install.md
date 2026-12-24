@@ -1,5 +1,7 @@
 # 安装与部署
 
+本文是 **Tauri 桌面 / Linux Web 正式版**的说明。Windows x64 的独立 Electron 候选包、数据目录、更新和登录后启动方式请看[实验版安装指南](electron-experiment.md)；两种桌面壳的安装器不能互相覆盖。
+
 ## Windows 与 Linux 桌面
 
 从 [v1.0.0 发行页](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.0) 下载与你的系统/处理器匹配的正式安装包及 SHA-256 校验清单。Windows 安装包未作 Authenticode 签名；Windows 使用系统 WebView2，Linux 桌面需要对应版本的 WebKitGTK。正式发行附件只在成功构建和测试后提供；源码构建产物或候选版不等同于生产发行。
@@ -70,7 +72,7 @@ sha256sum 下载文件名
 
 ## fnOS
 
-飞牛安装使用独立 FPK 发行包，由包管理器负责启动/停止与 NAS 应用入口。安装前核对系统架构和真实 fnOS 验收记录。包模板要求 fnOS 1.2.0401+；通过统一网关 `/app/frppilot/` 访问，由非 root 应用账号和私有 Unix socket 提供服务，并保留自身认证；不能仅凭 NAS 网关请求的某个 Header 直接免认证。FPK 打包成功不证明实际 NAS 网关、重启、权限、网络和卸载均已通过。尚未完成实机验收时应明确标记，不建议用于正式 NAS。详细见[FPK 打包和验收](../packaging/fnos/README.md)及[飞牛开发者门户](https://developer.fnnas.com/)。
+v1.0.0 正式发行未提供 FPK。仓库另有实验性 FPK 打包模板，由飞牛包管理器负责启动/停止与 NAS 应用入口。安装前核对系统架构和真实 fnOS 验收记录。包模板要求 fnOS 1.2.0401+；通过统一网关 `/app/frppilot/` 访问，由非 root 应用账号和私有 Unix socket 提供服务，并保留自身认证；不能仅凭 NAS 网关请求的某个 Header 直接免认证。FPK 打包成功不证明实际 NAS 网关、重启、权限、网络和卸载均已通过。尚未完成实机验收时应明确标记，不建议用于正式 NAS。详细见[FPK 打包和验收](../packaging/fnos/README.md)及[飞牛开发者门户](https://developer.fnnas.com/)。
 
 ## 备份与升级
 

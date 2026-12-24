@@ -21,7 +21,9 @@ Admin 接口尚未就绪、失联或认证失败时，状态为未知或不可�
 
 ## 2. 开启 FRPS 监控
 
-在自己控制的服务器上按实际环境配置 Dashboard 和 Prometheus，例如：
+以下是与内置 **frp v0.72.1** 匹配的兼容配置，用于在同一个 Dashboard 来源提供归属接口与指标。上游已将 Dashboard 的 `enablePrometheus` 标为弃用；新部署可使用独立 `metricsServer` 做原始指标采集，**但仅提供指标不能验证每份客户端配置的流量归属**。请核对[固定版服务端示例](https://github.com/fatedier/frp/blob/v0.72.1/conf/frps_full_example.toml)，不要照抄到未知上游版本。
+
+在自己控制的服务器上设置回环监听及独立凭据，例如：
 
 ```toml
 webServer.addr = "127.0.0.1"

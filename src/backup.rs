@@ -147,6 +147,13 @@ fn redact_template(p: &mut ProfileInput, index: usize) -> Result<()> {
                             Value::Array(vec![Value::String("service.example.invalid".into())]),
                         );
                     }
+                    // TCPMUX requires the upstream protocol selector. Preserve only
+                    // the public enum, never arbitrary text or HTTP credentials.
+                    if kind == "tcpmux"
+                        && entry.get("multiplexer").and_then(Value::as_str) == Some("httpconnect")
+                    {
+                        t.insert("multiplexer".into(), Value::String("httpconnect".into()));
+                    }
                     if matches!(kind, "stcp" | "sudp" | "xtcp") {
                         t.insert("secretKey".into(), Value::String("".into()));
                     }
@@ -359,6 +366,22 @@ transport.useCompression = true
             duplicates,
         }
     }
+    #[test]
+    fn tcpmux_template_only_preserves_the_known_multiplexer() {
+        for (value, expected) in [("httpconnect", Some("httpconnect")), ("private-label", None)] {
+            let mut input = profile("Private");
+            input.config_toml = format!(
+                "serverAddr='private.example'\n[[proxies]]\nname='private'\ntype='tcpmux'\nlocalPort=8080\nmultiplexer='{value}'\ncustomDomains=['private.example']\nhttpPassword='private-token'"
+            );
+            redact_template(&mut input, 0).unwrap();
+            let config: Value = input.config_toml.parse().unwrap();
+            let proxy = &config["proxies"][0];
+            assert_eq!(proxy.get("multiplexer").and_then(Value::as_str), expected);
+            assert!(proxy.get("httpPassword").is_none());
+            assert!(!input.config_toml.contains("private"));
+        }
+    }
+
     #[tokio::test]
     async fn export_and_safe_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();

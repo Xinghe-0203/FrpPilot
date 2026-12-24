@@ -119,6 +119,8 @@ async function main() {
   if(closing)return;
   if(!owned.live()){renderFailure('本机服务在连接之前退出。');return;}
   const expected=owned.origin;
+  // A new child may bind a port used by an earlier launch. An in-memory partition
+  // and direct loopback access keep old cookies and system proxy settings out of this session.
   const ses=session.fromPartition('frppilot-'+randomUUID(),{cache:false});
   await ses.setProxy({mode:'direct'});
   if(!owned.live() || closing){if(!closing)renderFailure('服务在连接之前已停止。');return;}
@@ -169,6 +171,8 @@ async function main() {
     const action=live() ? classifyNavigation(target,expected) : null;
     if(action?.kind==='page')return;
     e.preventDefault();
+    // A matching URL is not authority to open a system dialog: only navigation
+    // from the current dashboard's main frame may request a native action.
     if(!action || !isRoot() || e.isMainFrame!==true || (e.initiator!=null && e.initiator!==wc.mainFrame))return;
     void (async()=>{
       if(action.kind==='startup') return preferences();

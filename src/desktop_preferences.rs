@@ -70,6 +70,8 @@ pub async fn put(State(a): State<App>, h: HeaderMap, Json(value): Json<Preferenc
     value.validate().map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Unsupported desktop preferences".into()))?;
     owned_task(async move {
         let _gate = a.mutation.write().await;
+        // A lock/logout can revoke this session while the write waits in the queue.
+        // Recheck after taking the gate, immediately before dispatching the file write.
         desktop_guard(&a, &h, true)?;
         let root = a.root.clone();
         tokio::task::spawn_blocking(move || save(&root, value)).await.map_err(|_| failure())?.map_err(|_| failure())?;
