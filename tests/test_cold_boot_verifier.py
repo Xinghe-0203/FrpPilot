@@ -4,7 +4,8 @@ import pathlib
 import socket
 import threading
 import unittest
-from cold_boot_verifier import probe, assert_offline, check_report, file_digest
+from unittest.mock import Mock
+from cold_boot_verifier import probe, assert_offline, check_report, file_digest, strict_json
 
 
 class VerifyTests(unittest.TestCase):
@@ -43,6 +44,17 @@ class VerifyTests(unittest.TestCase):
             srv.bind(("127.0.0.1", 0))
             self.assertGreaterEqual(assert_offline("127.0.0.1", srv.getsockname()[1], .6), 3)
 
+    def test_strict_json(self):
+        path = Mock()
+        path.stat.return_value.st_size = 40
+        for text in ('{"run_id": 123, "run_id": 124}', '{"value": NaN}', '{"value": Infinity}'):
+            path.read_text.return_value = text
+            with self.assertRaises(ValueError):
+                strict_json(path)
+        path.stat.return_value.st_size = 999999
+        with self.assertRaisesRegex(ValueError, 'too large'):
+            strict_json(path)
+
     def test_malformed_reports_rejected(self):
         # Read-only fixture text; byte-hash validation only. Not an installer.
         asset = pathlib.Path(__file__).resolve()
@@ -56,14 +68,20 @@ class VerifyTests(unittest.TestCase):
             "boot_trigger_verified", "no_interactive_before_probe", "same_daemon_after_login",
             "other_user_denied", "stop_recovery_uninstall_verified")}
         guest.update(power_on_ns=3, first_interactive_ns=6)
-        report = dict(schema=1, commit="b"*40, arch="x64", installer_sha256=file_digest(asset),
+        report = dict(schema=2, qualification_run_id=123, qualification_run_attempt=1, candidate_manifest_sha256="f"*64, commit="b"*40, arch="x64", installer_sha256=file_digest(asset),
                       nonce=nonce, raw_evidence_sha256="c"*64, guest=guest, phases=[
                           phase("offline", 1, 2, attempts=5),
                           phase("online", 4, 5, verified_bytes=196608),
                           phase("online", 7, 8, verified_bytes=196608)])
-        self.assertTrue(check_report(report, "b"*40, asset, "x64"))
+        # Synthetic epoch units for ordering only; real reports use verifier timestamps.
+        kw = dict(run_id=123, run_attempt=1, manifest_sha="f"*64, qualified_ns=1, now_ns=9)
+        self.assertTrue(check_report(report, "b"*40, asset, "x64", **kw))
         variations = [
             lambda r: r.update(commit="d"*40),
+            lambda r: r.update(qualification_run_id=124),
+            lambda r: r.update(qualification_run_attempt=2),
+            lambda r: r.update(candidate_manifest_sha256="d"*64),
+            lambda r: r.update(qualification_run_id=True),
             lambda r: r.update(installer_sha256="d"*64),
             lambda r: r.update(arch="arm64"),
             lambda r: r["guest"].update(first_interactive_ns=5),
@@ -77,7 +95,11 @@ class VerifyTests(unittest.TestCase):
             bad = copy.deepcopy(report)
             mutate(bad)
             with self.assertRaises(ValueError):
-                check_report(bad, "b"*40, asset, "x64")
+                check_report(bad, "b"*40, asset, "x64", **kw)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            check_report(report, "b"*40, asset, "x64", **{**kw, "qualified_ns": 2})
+        with self.assertRaisesRegex(ValueError, "freshness"):
+            check_report(report, "b"*40, asset, "x64", **{**kw, "now_ns": 31*24*60*60*10**9})
 
 
 if __name__ == "__main__":

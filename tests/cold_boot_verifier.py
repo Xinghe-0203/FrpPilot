@@ -79,12 +79,17 @@ def file_digest(path):
     return h.hexdigest()
 
 
-def check_report(report, commit, asset, arch):
+def check_report(report, commit, asset, arch, *, run_id, run_attempt, manifest_sha, qualified_ns, now_ns):
     """Strict schema/consistency check; trust still requires reviewed signed evidence."""
     def require(condition, label):
         if not condition:
             raise ValueError(label)
-    require(isinstance(report, dict) and type(report.get("schema")) is int and report["schema"] == 1, "report schema")
+    require(isinstance(report, dict) and type(report.get("schema")) is int and report["schema"] == 2, "report schema")
+    require(type(run_id) is int and run_id > 0 and type(run_attempt) is int and run_attempt > 0, "invalid run identity")
+    require(type(report.get("qualification_run_id")) is int and report["qualification_run_id"] == run_id, "run identity mismatch")
+    require(type(report.get("qualification_run_attempt")) is int and report["qualification_run_attempt"] == run_attempt, "run attempt mismatch")
+    require(isinstance(manifest_sha, str) and SHA.fullmatch(manifest_sha) and report.get("candidate_manifest_sha256") == manifest_sha, "manifest digest mismatch")
+    require(type(qualified_ns) is int and 0 < qualified_ns <= now_ns, "qualification timestamp")
     require(arch in ARCHES and report.get("arch") == arch, "arch")
     require(bool(COMMIT.fullmatch(commit)) and report.get("commit") == commit, "commit")
     require(asset.is_file() and report.get("installer_sha256") == file_digest(asset), "installer digest")
@@ -110,6 +115,8 @@ def check_report(report, commit, asset, arch):
             require(record.get("verified_bytes") == 3 * 65536, "incomplete data probe")
         times.extend((record["started_ns"], record["finished_ns"]))
     require(times == sorted(set(times)), "external probes overlap")
+    require(qualified_ns <= times[0], "prequalification/stale evidence")
+    require(now_ns - 30*24*60*60*1_000_000_000 <= times[0] and times[-1] <= now_ns + 300_000_000_000, "evidence outside freshness window")
     boot = report.get("guest")
     require(isinstance(boot, dict), "guest evidence")
     required = ("cold_power_cycle_observed", "audit_success_enabled", "audit_log_complete",
@@ -127,6 +134,21 @@ def check_report(report, commit, asset, arch):
     return True
 
 
+def strict_json(path):
+    def unique(pairs):
+        d = {}
+        for key, value in pairs:
+            if key in d:
+                raise ValueError(f"duplicate JSON key: {key}")
+            d[key] = value
+        return d
+    def bad_constant(value):
+        raise ValueError(f"non-JSON number: {value}")
+    if path.stat().st_size > 256 * 1024:
+        raise ValueError("report/manifest too large")
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique, parse_constant=bad_constant)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
@@ -141,11 +163,24 @@ def main():
     q.add_argument("--commit", required=True)
     q.add_argument("--arch", choices=sorted(ARCHES), required=True)
     q.add_argument("--installer", type=pathlib.Path, required=True)
+    q.add_argument("--manifest", type=pathlib.Path, required=True,
+                   help="Trusted exact qualification artifact manifest, from pinned successful run")
+    q.add_argument("--run-id", type=int, required=True)
+    q.add_argument("--run-attempt", type=int, required=True)
     a = p.parse_args()
     if a.command == "validate":
-        if a.report.stat().st_size > 256 * 1024:
-            p.error("report too large")
-        check_report(json.loads(a.report.read_text(encoding="utf-8")), a.commit, a.installer, a.arch)
+        manifest = strict_json(a.manifest)
+        if (manifest.get("schema") != 1 or manifest.get("commit") != a.commit
+                or manifest.get("run_id") != a.run_id or manifest.get("run_attempt") != a.run_attempt
+                or manifest.get("event") not in ("push", "workflow_dispatch") or manifest.get("ref") != "refs/heads/main"):
+            p.error("wrong manifest origin or run")
+        name = f"FRP-Pilot-windows-{a.arch}.exe"
+        entries = manifest.get("assets", {})
+        if a.installer.name != name or entries.get(name) != file_digest(a.installer):
+            p.error("installer differs from candidate artifact")
+        check_report(strict_json(a.report), a.commit, a.installer, a.arch,
+                     run_id=a.run_id, run_attempt=a.run_attempt, manifest_sha=file_digest(a.manifest),
+                     qualified_ns=manifest["generated_ns"], now_ns=time.time_ns())
         print("Report structure and installer SHA match; NOT independent signature or cold-boot verification.")
         return
     if not (1 <= a.port <= 65535 and 5 <= a.seconds <= 900 and SHA.fullmatch(a.nonce)):

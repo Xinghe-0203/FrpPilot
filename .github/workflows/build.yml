@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: Publish verified native release and create exact immutable tag
+        description: Publication unavailable until independent cold-boot acceptance (true intentionally fails)
         type: boolean
         default: false
       expected_sha:
-        description: Full current main commit SHA (required for publishing)
+        description: Legacy publishing input (publication intentionally held)
         type: string
         default: ''
 permissions:
@@ -23,16 +23,14 @@ jobs:
   preflight:
     runs-on: ubuntu-24.04
     steps:
-      - name: Validate explicit manual release scope
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_release
-        env:
-          EXPECTED_SHA: ${{ inputs.expected_sha }}
+      - name: Reject publication until independent cold-boot evidence
+        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        shell: bash
         run: |
-          set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/main
-          [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
-          test "$EXPECTED_SHA" = "$GITHUB_SHA"
+          echo 'Publication held: exact installer x64 and ARM64 independent Windows cold boot evidence is not available.' >&2
+          exit 1
   windows-boot-environment:
+    needs: preflight
     name: Windows boot environment (${{ matrix.runner }})
     strategy:
       fail-fast: false
@@ -285,77 +283,35 @@ jobs:
           name: qualified-${{ matrix.platform }}-${{ matrix.arch }}
           path: out/*
           if-no-files-found: error
-  release:
-    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+  qualified-candidate:
+    # Qualification artifacts only. There is no release-capable job or token in
+    # this workflow while the externally observed Windows cold boot gate is open.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.publish_release))
     needs: [native, windows-boot-environment]
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
+      contents: read
       actions: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # official v4
         with:
-          fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # official v4
         with:
-          pattern: qualified-*
-          path: release-assets
-          merge-multiple: true
-      - name: Verify immutable release inputs and package manifest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EXPECTED_SHA: ${{ inputs.expected_sha }}
-        run: |
-          set -euo pipefail
-          sha="$(git rev-parse HEAD)"
-          [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
-          test "$sha" = "$GITHUB_SHA"
-          tag="$(python - <<'PY'
-          import json, re, tomllib
-          from pathlib import Path
-          version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
-          assert re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
-          assert tomllib.loads(Path("desktop/Cargo.toml").read_text())["package"]["version"] == version
-          for path in ("desktop/tauri.conf.json", "desktop/package.json", "web/package.json"):
-              assert json.loads(Path(path).read_text())["version"] == version
-          for path in ("desktop/package-lock.json", "web/package-lock.json"):
-              lock=json.loads(Path(path).read_text())
-              assert lock["version"] == lock["packages"][""]["version"] == version
-          for path, package in (("Cargo.lock","frp-pilot"),("desktop/Cargo.lock","frp-pilot-desktop")):
-              assert next(x["version"] for x in tomllib.loads(Path(path).read_text())["package"] if x["name"]==package) == version
-          assert re.search(r"^version=(.+)$", Path("packaging/fnos/fpk/manifest").read_text(), re.M).group(1) == version
-          print("v" + version)
-          PY
-          )"
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            test "$GITHUB_REF" = refs/heads/main
-            [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
-            test "$sha" = "$EXPECTED_SHA"
-            test "$sha" = "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
-            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
-              echo 'Tag already exists; never overwrite it.' >&2; exit 1
-            fi
-          else
-            test "$tag" = "$GITHUB_REF_NAME"
-            git merge-base --is-ancestor HEAD origin/main
-            test "$(git rev-parse "$tag^{commit}")" = "$sha"
-          fi
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo 'Release already exists; never replace published bytes.' >&2; exit 1
-          fi
-          printf 'RELEASE_TAG=%s\nRELEASE_SHA=%s\n' "$tag" "$sha" >> "$GITHUB_ENV"
-          cd release-assets
-          python - <<'PY'
-          import pathlib
-          expected = {f"FRP-Pilot-windows-{a}.exe" for a in ("x64","arm64")}
-          expected |= {f"FRP-Pilot-linux-{a}.deb" for a in ("x64","arm64")}
-          expected |= {f"FRP-Pilot-web-linux-{a}.tar.gz" for a in ("x64","arm64")}
-          actual = {p.name for p in pathlib.Path(".").iterdir() if p.is_file() and p.stat().st_size > 0}
-          assert actual == expected, (actual, expected)
-          PY
-          sha256sum * > SHA256SUMS
-          sha256sum -c SHA256SUMS
+          name: qualified-windows-x64
+          path: candidate-input/windows-x64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # official v4
+        with:
+          name: qualified-windows-arm64
+          path: candidate-input/windows-arm64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # official v4
+        with:
+          name: qualified-linux-x64
+          path: candidate-input/linux-x64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # official v4
+        with:
+          name: qualified-linux-arm64
+          path: candidate-input/linux-arm64
       - name: Require same-commit independent security audit on main
         env:
           GH_TOKEN: ${{ github.token }}
@@ -365,59 +321,26 @@ jobs:
           # unrelated commit/manual run. Fail closed on missing/failed audit.
           for attempt in $(seq 1 20); do
             audit="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/security-audit.yml/runs" \
-              -f head_sha="$RELEASE_SHA" -f branch=main -f event=push -f per_page=100 |
-              jq -c --arg sha "$RELEASE_SHA" '[.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main" and .event == "push")] | sort_by(.created_at) | last // {}')"
+              -f head_sha="$GITHUB_SHA" -f branch=main -f event=push -f per_page=100 |
+              jq -c --arg sha "$GITHUB_SHA" '[.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main" and .event == "push")] | sort_by(.created_at) | last // {}')"
             if [[ "$(jq -r '.status // ""' <<<"$audit")" == completed ]]; then
               test "$(jq -r '.conclusion' <<<"$audit")" = success
-              echo "Confirmed independent security audit run $(jq -r '.id' <<<"$audit") for $RELEASE_SHA"
+              echo "Confirmed independent security audit run $(jq -r '.id' <<<"$audit") for $GITHUB_SHA"
               exit 0
             fi
             sleep 15
           done
           echo 'No successful exact-commit push-to-main security audit.' >&2
           exit 1
-      - name: Create exact release tag only after qualification
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Assemble exact immutable candidate bytes and SHA-256 manifest
         run: |
           set -euo pipefail
-          test "$RELEASE_SHA" = "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then exit 1; fi
-          # Atomic ref creation fails if the tag already exists; never force-update.
-          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-            -f ref="refs/tags/$RELEASE_TAG" -f sha="$RELEASE_SHA" >/dev/null
-          test "$RELEASE_SHA" = "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')"
-      - name: Publish exact verified assets (no FPK until separate NAS qualification)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          tag="$RELEASE_TAG"
-          python - <<'PY'
-          import os, pathlib
-          tag=os.environ["RELEASE_TAG"]
-          base=f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}"
-          lines=["## Downloads / 下载", "", "| Platform | x64 | ARM64 |", "| --- | --- | --- |"]
-          for platform, stem, suffix in (("Windows", "windows", ".exe"), ("Linux Desktop (DEB)", "linux", ".deb"), ("Linux Web", "web-linux", ".tar.gz")):
-              links=[f"[{arch}]({base}/FRP-Pilot-{stem}-{arch}{suffix})" for arch in ("x64","arm64")]
-              lines.append(f"| {platform} | {' | '.join(links)} |")
-          lines += ["", f"[SHA-256 checksum manifest]({base}/SHA256SUMS)", "",
-                    "Native Windows/Linux tests, installation and real loopback forwarding qualification passed for this commit.",
-                    "Installers are not claimed to be code signed. fnOS is not distributed in this release."]
-          changelog = pathlib.Path("CHANGELOG.md")
-          if changelog.is_file():
-              lines += ["", f"[完整更新日志 / Changelog](https://github.com/{os.environ['GITHUB_REPOSITORY']}/blob/{tag}/CHANGELOG.md)", "", changelog.read_text(encoding="utf-8").replace("(docs/verification.md)", f"(https://github.com/{os.environ['GITHUB_REPOSITORY']}/blob/{tag}/docs/verification.md)")]
-          pathlib.Path("release-notes.md").write_text("\n".join(lines)+"\n")
-          PY
-          gh release create "$tag" --verify-tag --draft --title "FRP Pilot $tag" --notes-file release-notes.md release-assets/*
-          gh release view "$tag" --json assets --jq '.assets[].name' | sort > /tmp/published-names
-          (cd release-assets; printf '%s\n' * | sort) > /tmp/expected-names
-          diff /tmp/expected-names /tmp/published-names
-          gh release download "$tag" --dir /tmp/release-verification
-          cmp release-assets/SHA256SUMS /tmp/release-verification/SHA256SUMS
-          (cd /tmp/release-verification; sha256sum -c SHA256SUMS)
-          # Ensure tag still refers to the exact verified commit immediately before publication.
-          actual="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq '.sha')"
-          test "$actual" = "$RELEASE_SHA"
-          gh release edit "$tag" --draft=false
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python packaging/qualification_manifest.py candidate-input candidate-assets
+          (cd candidate-assets; sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # official v4
+        with:
+          name: qualified-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate-assets/*
+          if-no-files-found: error
+          retention-days: 30

@@ -83,7 +83,7 @@ are **not** sufficient proof of login-before-boot behavior.
    logs, actual product outputs and timings. Hash a fixed evidence archive,
    retain it for independent review; no passwords, tokens, private user
    details, host endpoints or full Security event data in public repo or
-   Actions artifacts. Make a redacted report with schema 1, commit/arch,
+   Actions artifacts. Make a redacted report with schema 2, commit/arch, qualification_run_id, qualification_run_attempt, candidate_manifest_sha256,
    installer_sha256, nonce, phases [offline.json content, prelogin.json
    content, postlogin.json content], raw_evidence_sha256. `guest` object:
    booleans cold_power_cycle_observed, audit_success_enabled,
@@ -97,7 +97,7 @@ are **not** sufficient proof of login-before-boot behavior.
    only after actual reviewed evidence, never sign synthetic/demo report.
    Schema/ordering and package-byte validation:
    ```sh
-   python tests/cold_boot_verifier.py validate --report report-x64.json --commit FULL_COMMIT --arch x64 --installer EXACT_INSTALLER
+   python tests/cold_boot_verifier.py validate --report report-x64.json --commit FULL_COMMIT --arch x64 --installer EXACT_INSTALLER --manifest candidate-manifest.json --run-id RUN_ID --run-attempt RUN_ATTEMPT
    openssl dgst -sha256 -verify TRUSTED_REVIEWER_PUBLIC_KEY -signature report-x64.sig report-x64.json
    ```
    ARM64 requires its own fresh VM, nonce, installer digest, reports and
@@ -106,7 +106,7 @@ are **not** sufficient proof of login-before-boot behavior.
 
 ## Release gate integration
 
-Current native workflow's Windows fixtures are on-demand tests only. Before
+Current native workflow's Windows fixtures are on-demand tests only. This branch removes every release-writing job/token and rejects the legacy publish_release dispatch and tag-triggered qualification in preflight. Candidate artifacts are assembled only after both native and independent same-commit security audit gates on main, with explicit architecture-specific downloads, six exact file names, candidate-manifest.json, SHA256SUMS, exact full commit, run ID, attempt, and generation time. No trusted signer is provisioned; no workflow can promote these candidate bytes. The verifier rejects stale/prequalification evidence, wrong commit, run, attempt, manifest digest or architecture, duplicated JSON keys and malformed reports. Candidate run/attempt and manifest must be independently obtained from GitHub's exact successful run and artifact, not from the evidence author. Before
 v1.0.0 promotion, require actual isolated cold boot on **both architectures**
 in addition to green native + security runs for same commit. Recommended
 workflow integration: create candidate artifacts once without publishing;
@@ -132,3 +132,5 @@ References: [GitHub hosted runners](https://docs.github.com/en/actions/concepts/
 [Windows 4624 logon types](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4624),
 [Windows audit logon](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/audit-logon),
 [Task Scheduler security context](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks).
+
+The hold applies to this workflow revision and cannot override historical workflow definitions at older tags/commits or a maintainer manually creating a release. Protect release refs and permissions at GitHub repository level before any eventual promotion. No repository permission rules were changed by this branch.
