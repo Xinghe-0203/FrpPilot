@@ -3,6 +3,7 @@ param([Parameter(Mandatory=$true)][string]$Installer,[Parameter(Mandatory=$true)
 # and never replace/delete a task we did not create.
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Installer guard fixture is restricted to disposable CI.' }
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'windows_nsis_test_helpers.ps1')
 $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $name="FRP-Pilot-Boot-$sid"
 $source="frp-pilot-ci-disabled-guard-$([Guid]::NewGuid())"
@@ -42,10 +43,11 @@ try {
     foreach($p in @($exe,$sidecar,$uninstaller)){if(-not(Test-Path $p -PathType Leaf)){throw 'Installed fixture file missing.'}}
     $before=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
     $beforeSidecar=(Get-FileHash -LiteralPath $sidecar -Algorithm SHA256).Hash
+    if((Get-FrpTestGuardExit (Join-Path $PSScriptRoot '../desktop/installer-hooks.nsh')) -ne 2){throw 'Exact guard did not identify inert fixture.'}
     $install=Start-Process $Installer -ArgumentList @('/S',"/D=$InstallDir") -Wait -PassThru
     if ($install.ExitCode -eq 0) { throw 'Installer accepted conflicting boot registration.' }
-    $uninstall=Start-Process $uninstaller -ArgumentList '/S' -Wait -PassThru
-    if ($uninstall.ExitCode -eq 0) { throw 'Uninstaller accepted conflicting boot registration.' }
+    $uninstallExit=Invoke-FrpTestUninstaller $uninstaller $InstallDir
+    if ($uninstallExit -eq 0) { throw 'Uninstaller accepted conflicting boot registration.' }
     if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $before -or (Get-FileHash -LiteralPath $sidecar -Algorithm SHA256).Hash -ne $beforeSidecar) {
         throw 'Installer guard modified existing program.'
     }

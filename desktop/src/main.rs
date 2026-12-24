@@ -593,6 +593,7 @@ fn render_boot_status<R: tauri::Runtime>(app: &tauri::AppHandle<R>, result: Opti
     let Some(w) = app.get_webview_window("preferences") else {
         return;
     };
+    let needs_enrollment = state.as_ref().is_ok_and(|s| s.missing());
     let (status, registration, runtime, last, can_enable, can_start, can_stop, can_disable) =
         match state {
             Ok(s) if s.missing() => (
@@ -640,11 +641,12 @@ fn render_boot_status<R: tauri::Runtime>(app: &tauri::AppHandle<R>, result: Opti
             ),
         };
     let value = serde_json::json!({"status":status,"registration":registration,"runtime":runtime,"last":last,
-        "result":result.unwrap_or(""),"enable":can_enable,"start":can_start,"stop":can_stop,"disable":can_disable});
+        "result":result.unwrap_or(""),"enable":can_enable,"enrollment":needs_enrollment,"start":can_start,"stop":can_stop,"disable":can_disable});
     let script = format!(
         r#"(() => {{const v={value};
         document.getElementById('boot-panel').hidden=false;
         document.getElementById('boot-facts').hidden=false;
+        document.getElementById('boot-enrollment-note').hidden=!v.enrollment;
         for (const [id,text] of Object.entries({{'boot-state':v.status,'boot-registration':v.registration,
             'boot-runtime':v.runtime,'boot-last-result':v.last,'boot-result':v.result}})) document.getElementById(id).textContent=text;
         for (const id of ['enable','start','stop','disable']) document.getElementById('boot-'+id).hidden=!v[id];

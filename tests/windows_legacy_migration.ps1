@@ -3,6 +3,7 @@
 param([Parameter(Mandatory=$true)][ValidateSet('x64','arm64')][string]$Arch,[Parameter(Mandatory=$true)][string]$ExportBackup)
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows'){throw 'Disposable hosted Windows migration fixture only.'}
+. (Join-Path $PSScriptRoot 'windows_nsis_test_helpers.ps1')
 $expected=if($Arch -eq 'arm64'){'65f1d3b0512ce44e275724e0c24d9d477692df92c8d192825ef8e100e573ef05'}else{'7ef6c3d60e90546a5f7067076d011951dfe029ecfc8e6c1b00cb5a0dab2a4174'}
 $asset=Join-Path $env:RUNNER_TEMP ("FRP-Pilot-v0.1.0-$Arch.exe")
 $dest=Join-Path $env:LOCALAPPDATA 'FRP Pilot'
@@ -25,8 +26,8 @@ try {
     Set-Content -LiteralPath $marker -Value 'legacy-profile-preserved'
     & python tests/windows_cross_account_export.py --pilot (Join-Path $dest 'frp-pilot.exe') --out $ExportBackup
     if($LASTEXITCODE -ne 0){throw 'Legacy cross-account profile export failed.'}
-    $u=Start-Process (Join-Path $dest 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
-    if($u.ExitCode -ne 0 -or (Test-Path -LiteralPath $exe)){throw 'Legacy uninstall failed.'}
+    $uninstallExit=Invoke-FrpTestUninstaller (Join-Path $dest 'uninstall.exe') $dest
+    if($uninstallExit -ne 0 -or (Test-Path -LiteralPath $exe)){throw 'Legacy uninstall failed.'}
     if(-not(Test-Path -LiteralPath $marker -PathType Leaf) -or (Get-Content -LiteralPath $marker -Raw).Trim() -cne 'legacy-profile-preserved'){throw 'Legacy uninstall removed user profile.'}
     Write-Output 'PASS immutable v0.1.0 actual install, GUI, login startup disable, uninstall, user profile preservation'
 } finally {

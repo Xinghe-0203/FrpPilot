@@ -156,6 +156,7 @@ public static class FrpProbeToken {
  }
 }
 '@
+if(-not $DiagnosticOnly){. (Join-Path $PSScriptRoot 'windows_nsis_test_helpers.ps1')}
 $runner=Get-IdentityFacts
 Safe-Facts $runner 'BOOT_RUNNER_IDENTITY'
 $lua=Get-Lua
@@ -324,10 +325,19 @@ try {
         if($guardTask.Enabled -or $guardTask.State -ne 1 -or $guardTask.GetInstances(0).Count -ne 0 -or
             $guardTask.Definition.RegistrationInfo.Source -cne 'io.frppilot.desktop.boot.standard.v2'){throw 'Dedicated guard requires exact disabled enrollment.'}
         $guardXml=$guardTask.Xml;$guardAcl=$guardTask.GetSecurityDescriptor(5)
+        $phase='dedicated-guard-query'
+        $queryExit=Get-FrpTestGuardExit (Join-Path $PSScriptRoot '../desktop/installer-hooks.nsh')
+        Write-Output "DEDICATED_GUARD_QUERY_EXIT=$queryExit"
+        if($queryExit -ne 2){throw 'Exact installer guard did not identify dedicated task.'}
+        $phase='dedicated-guard-reinstall'
         $reinstall=Start-Process $Installer -ArgumentList @('/S',"/D=$machineDir") -Wait -PassThru
+        Write-Output "DEDICATED_GUARD_REINSTALL_EXIT=$($reinstall.ExitCode)"
         if($reinstall.ExitCode -eq 0){throw 'Machine reinstall accepted dedicated account task.'}
-        $remove=Start-Process $uninstaller -ArgumentList '/S' -Wait -PassThru
-        if($remove.ExitCode -eq 0){throw 'Machine uninstall accepted dedicated account task.'}
+        $phase='dedicated-guard-uninstall'
+        $uninstallExit=Invoke-FrpTestUninstaller $uninstaller $machineDir
+        Write-Output "DEDICATED_GUARD_UNINSTALL_EXIT=$uninstallExit"
+        if($uninstallExit -eq 0){throw 'Machine uninstall accepted dedicated account task.'}
+        $phase='dedicated-guard-integrity'
         foreach($path in $guarded){if((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne $before[$path]){throw 'Machine guard changed installed files.'}}
         $guardTask=$guardFolder.GetTask($guardName)
         if($guardTask.Enabled -or $guardTask.GetInstances(0).Count -ne 0 -or $guardTask.Xml -cne $guardXml -or

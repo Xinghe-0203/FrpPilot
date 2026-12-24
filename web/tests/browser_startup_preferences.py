@@ -19,18 +19,34 @@ try:
   expect(page.get_by_role("heading",name="开机启动（登录前）")).not_to_be_visible()
   expect(page.get_by_role("link",name="启用登录自启")).to_have_attribute("href","./preferences-enable")
   expect(page.get_by_role("link",name="关闭登录自启")).to_have_attribute("href","./preferences-disable")
-  # Simulated native evaluation: test data is explicitly labelled. No OS registration is modified.
+  # Simulated missing task: expose safe manual enrollment instructions,
+  # but not the activation action even after expanding consent.
   page.evaluate("""() => {
    document.getElementById('startup-state').textContent='测试：登录自启未登记';
    document.getElementById('boot-panel').hidden=false;
-   document.getElementById('boot-state').textContent='测试：任务已登记';
+   document.getElementById('boot-state').textContent='测试：尚需管理员登记';
    document.getElementById('boot-facts').hidden=false;
-   document.getElementById('boot-registration').textContent='测试：已登记';
-   document.getElementById('boot-runtime').textContent='测试：后台运行';
-   document.getElementById('boot-last-result').textContent='测试：已验证';
-   document.getElementById('boot-result').textContent='测试：检查登记通过（不是实机状态）';
+   document.getElementById('boot-enrollment-note').hidden=false;
+   document.getElementById('boot-enable').hidden=true;
   }""")
   expect(page.get_by_role("heading",name="开机启动（登录前）")).to_be_visible()
+  expect(page.get_by_text("首次登记（安全操作）",exact=False)).to_be_visible()
+  expect(page.get_by_role("link",name="确认并启用开机任务")).not_to_be_visible()
+  page.get_by_text("启用前：权限与运行说明",exact=True).click()
+  expect(page.get_by_role("link",name="确认并启用开机任务")).not_to_be_visible()
+  page.set_viewport_size({"width":380,"height":700})
+  assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+  # Simulate a verified disabled enrollment; still require explicit consent.
+  page.evaluate("""() => {
+   document.getElementById('boot-state').textContent='测试：任务已登记';
+   document.getElementById('boot-registration').textContent='测试：已登记';
+   document.getElementById('boot-runtime').textContent='测试：未运行';
+   document.getElementById('boot-last-result').textContent='测试：已验证';
+   document.getElementById('boot-result').textContent='测试：检查登记通过（不是实机状态）';
+   document.getElementById('boot-enrollment-note').hidden=true;
+   document.getElementById('boot-enable').hidden=false;
+   document.getElementById('boot-consent').open=false;
+  }""")
   expect(page.get_by_role("link",name="确认并启用开机任务")).not_to_be_visible()
   page.get_by_text("启用前：权限与运行说明",exact=True).click()
   expect(page.get_by_role("link",name="确认并启用开机任务")).to_be_visible()
