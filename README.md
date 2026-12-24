@@ -28,7 +28,7 @@
 | Linux Web x64/ARM64 | `FRP-Pilot-web-linux-{x64,arm64}.tar.gz` | 普通用户 systemd 服务或命令行 |
 | 飞牛 fnOS | 独立 FPK | 真机网关、权限和签名另行验收 |
 
-Windows 桌面依赖系统 WebView2，Linux 桌面依赖 WebKitGTK 4.1；暂不支持 macOS。当前 Linux 原生发行验收基线是 Ubuntu 24.04，不等同于所有 Debian 系发行版。v0.1.0 的 ARM64 包在 Debian 12 的 glibc 2.36 加载器测试中无法启动；x64 Web 在 Debian 12 运行库下通过回环转发，但未在完整 Debian 12 系统验收。详见[Linux 兼容性边界](docs/verification.md#linux-发行包运行库兼容性)。未实际发布的资产不会提供虚假直链。[完整安装、更新和卸载说明](docs/install.md)。
+Windows 桌面依赖系统 WebView2，Linux 桌面依赖 WebKitGTK 4.1；暂不支持 macOS。当前已发布 v0.1.0 的 Linux 原生发行验收基线是 Ubuntu 24.04，不等同于所有 Debian 系发行版。v0.1.0 的 ARM64 包在 Debian 12 的 glibc 2.36 加载器测试中无法启动；x64 Web 在 Debian 12 运行库下通过回环转发，但未在完整 Debian 12 系统验收。未发布的 1.0.0 候选版已在历史候选提交上通过 Debian 12 x64/ARM64 原生 CPU 容器构建及桌面、转发测试，同一份安装包另在 Ubuntu 24.04 原生系统通过完整服务验收；不代表已完成 Debian 12 整机冷启动或已正式发行。详见[Linux 兼容性边界](docs/verification.md#linux-发行包运行库兼容性)。未实际发布的资产不会提供虚假直链。[完整安装、更新和卸载说明](docs/install.md)。
 
 ## 快速开始
 

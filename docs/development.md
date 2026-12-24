@@ -21,7 +21,7 @@ cargo test
 cargo build --release
 ```
 
-进入 `desktop/` 使用该目录的构建配置生成桌面安装包；Linux Web 与 FPK 的构建及服务管理由 `packaging/` 中的脚本和 GitHub Actions 完成。发行平台、处理器架构、产物名称以同一 commit 的 CI 结果为准。
+进入 `desktop/` 使用该目录的构建配置生成桌面安装包；Linux Web 与 FPK 的构建及服务管理由 `packaging/` 中的脚本和 GitHub Actions 完成。发行平台、处理器架构、产物名称以同一 commit 的 CI 结果为准。 Linux 候选包使用 `packaging/linux/debian12-qualification.sh` 在固定摘要的官方 Node/Debian 12 容器中原生构建、运行测试并检查 GLIBC 版本需求；Native qualification 使用原始 Web/DEB 字节继续 Ubuntu 24.04 原生系统测试和最终校验，避免新系统重新链接旧基线产物。容器不代表独立 Debian 12 整机。
 
 ## 真实集成测试
 

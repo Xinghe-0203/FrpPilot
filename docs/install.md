@@ -4,7 +4,7 @@
 
 从 [GitHub Releases](https://github.com/Xinghe-0203/FrpPilot/releases) 下载与你的系统/处理器匹配的正式安装包及 SHA-256 校验清单。Windows 使用系统 WebView2，Linux 桌面需要对应版本的 WebKitGTK。正式发行附件只在成功构建和测试后提供；源码构建产物或候选版不等同于生产发行。
 
-Windows：打开对应架构的 EXE 安装程序后，从开始菜单启动 FRP Pilot。Linux 桌面：已发行且完成原生验收的 Linux 基线为 Ubuntu 24.04，需要 WebKitGTK 4.1。安装对应架构 DEB，例如 `sudo apt install ./FRP-Pilot-linux-x64.deb`；ARM64 设备选择 ARM64 包。**不要把 `.deb` 格式误认为所有 Debian 系统均受支持。** v0.1.0 ARM64 的后台程序在 Debian 12 glibc 2.36 加载器下实际拒绝启动；x64 Web 使用 Debian 12 运行库通过 TCP 回环测试，但未完成完整 Debian 12 的系统服务、桌面安装或 GUI 验收。请使用已验收的系统基线，勿手工替换系统 glibc。详见[运行库测试](verification.md#linux-发行包运行库兼容性)。
+Windows：打开对应架构的 EXE 安装程序后，从开始菜单启动 FRP Pilot。Linux 桌面：已发行且完成原生验收的 Linux 基线为 Ubuntu 24.04，需要 WebKitGTK 4.1。安装对应架构 DEB，例如 `sudo apt install ./FRP-Pilot-linux-x64.deb`；ARM64 设备选择 ARM64 包。**不要把 `.deb` 格式误认为所有 Debian 系统均受支持。** v0.1.0 ARM64 的后台程序在 Debian 12 glibc 2.36 加载器下实际拒绝启动；x64 Web 使用 Debian 12 运行库通过 TCP 回环测试，但未完成完整 Debian 12 的系统服务、桌面安装或 GUI 验收。未发布的 1.0.0 历史候选产物已在 Debian 12 原生 CPU 容器内完成双架构构建、DEB 安装与桌面运行、真实转发，并由 Ubuntu 24.04 原生系统验证同一产物的 systemd 用户服务；Debian 12 完整系统的 systemd 和冷启动仍需单独验收。请使用已发行版本的已验收系统基线，勿手工替换系统 glibc。详见[运行库测试](verification.md#linux-发行包运行库兼容性)。
 
 打开客户端后先完成初次登录/初始化，等待官方内核下载或在版本页指定版本，再新建连接。关闭桌面程序及退出后检查连接是否符合所选运行方式；不要将单纯的配置自动启动解释成系统开机运行。CI 分开验证登录项注册与管理器重启恢复真实转发，两者不等同于实际系统注销、再次登录或冷启动。请在目标设备上另外验收真实登录自启及卸载后进程清理。
 

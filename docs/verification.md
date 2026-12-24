@@ -28,7 +28,20 @@
 | ARM64 Web / DEB 内置后台 | ARM64 两个包的后台二进制 SHA-256 相同；GLIBC_2.39 的 ELF 版本需求非弱。使用已校验的 Debian 12 AArch64 加载器和 QEMU 用户态模拟实际执行 `--version`，报 `version GLIBC_2.39 not found` 并退出 1；现有 ARM64 发行包不能在该运行库上启动。 |
 | ARM64 DEB 桌面 | 启动器同样有非弱 GLIBC_2.39 版本需求，且内置后台已明确无法加载；没有 Debian 12 原生 GUI 运行证据。 |
 
-后续候选版应采用足够老且支持所需 WebKitGTK 4.1 的构建基线，分别验证 x64/ARM64 真实安装、Web 服务与 TCP 转发；若没有真实 Debian 12 原生验收则仅列出确实验证的发行版。不得用这次 ABI 测试替代 Windows 登录前验收或 fnOS 实机验收。
+### 1.0.0 未发布候选产物的 Debian 12 构建基线
+
+根据 [Tauri 官方 Debian 打包兼容性指南](https://v2.tauri.app/distribute/debian/#limitations)，改用支持 WebKitGTK 4.1 的最老目标构建基线 Debian 12。构建在 GitHub Ubuntu 24.04 的 x64/ARM64 原生 CPU runner 上，以固定摘要的官方 Debian 12 Node 容器执行；未使用 QEMU 或替换系统 glibc。
+
+历史候选提交 [9642802](https://github.com/Xinghe-0203/FrpPilot/commit/964280271ed7334b15321461a8229b1b1fd19f27) 的 [Debian 12 双架构试验](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51488507564) 两项通过；随后 [5378413](https://github.com/Xinghe-0203/FrpPilot/commit/537841347619de30c82d9bc854f361c1c23f4a7a) 的 [整合原生验收](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51490103520) 两项 Linux job 都通过（[x64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51490103520/job/159123612061)、[ARM64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51490103520/job/159123612025)）。整个工作流的 Windows 旧方案门槛仍未通过，不代表全平台合格或 1.0.0 已发布。
+
+| 范围 | 候选 x64 / ARM64 实测 |
+| --- | --- |
+| Debian 12 容器构建与运行 | glibc 2.36；主程序与桌面 ELF 全部 GLIBC 版本要求不高于 2.36（包括弱依赖），动态库无缺失；93 Rust 单测通过、10 项环境依赖测试未在该单测阶段运行、桌面 6 项回归通过；真实 TCP/UDP/HTTP/STCP、TLS/压缩/加密、状态与精确字节统计、管理认证及备份；实际 DEB 安装、WebKitGTK GUI/自启动登记/恢复、重装与卸载 |
+| 同一产物 Ubuntu 24.04 原生系统 | 从 Web tar.gz 提取的原始后台驱动协议、首次下载安装、批量操作、恢复及 fnOS 生命周期包装测试；DEB 实际安装的后台逐字节一致，GUI、登录项恢复、重装、卸载；Web 安装事务失败回滚、实际 systemd 用户服务启动/停止/重装/卸载及私有状态保留，已安装后台逐字节一致 |
+| x64 额外测试 | 实际 Chromium 管理和传输、两台 FRPS 同名代理明确归属（128 KiB / 48 KiB）、32 个真实 FRP 客户端 30.32 秒验证 2,944 × 64 KiB 回显；状态 API P95 5.509 ms，管理器采样 RSS 峰值 34,696 KiB（不含 frpc、frps、GUI 或容器），受控子进程残留 0；独立后台真实 TLS/加密/压缩转发及认证接管 |
+| 候选产物 | Linux DEB 和 Web tar.gz 在构建与原生系统验收后均再次通过同一 SHA-256 清单；不重建、不改变待交付字节，仅在合格 job 内形成候选附件 |
+
+此结果证明该历史候选提交的 Debian 12 原生 CPU 用户空间兼容性与 Ubuntu 24.04 系统服务验收；不等于 Debian 12 整机 systemd、冷启动、公网/长期负载或飞牛真机验收。已发布 v0.1.0 的 ABI 边界没有改变；仍必须在最终候选提交重复全部验收，不能用历史结果替代最新提交发布门槛。
 
 ## 性能与稳定性
 
