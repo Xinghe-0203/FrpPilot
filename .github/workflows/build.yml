@@ -29,6 +29,13 @@ jobs:
         run: |
           echo 'Publication held: exact installer x64 and ARM64 independent Windows cold boot evidence is not available.' >&2
           exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # official v4
+        with:
+          persist-credentials: false
+      - name: Test cold-boot verifier and candidate provenance (synthetic host tests only)
+        run: |
+          python -m unittest discover -s tests -p test_cold_boot_verifier.py
+          python -m unittest discover -s tests -p test_qualification_manifest.py
   windows-boot-environment:
     needs: preflight
     name: Windows boot environment (${{ matrix.runner }})
