@@ -2,7 +2,7 @@ name: Native qualification
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, qualification/debian12-integrated]
     tags: ['v*']
   workflow_dispatch:
     inputs:
@@ -80,6 +80,27 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # official v4
         with:
           persist-credentials: false
+      - name: Build exact Linux candidate packages on native Debian 12 baseline
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          EXPECTED_MACHINE: ${{ matrix.arch == 'x64' && 'x86_64' || 'aarch64' }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          test ! -e baseline-out
+          mkdir baseline-out
+          docker run --rm --env EXPECTED_MACHINE --env ARCH \
+            --mount "type=bind,source=$PWD,target=/source,readonly" \
+            --mount "type=bind,source=$PWD/baseline-out,target=/out" \
+            node:24-bookworm@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f bash /source/packaging/linux/debian12-qualification.sh
+          (cd baseline-out && sha256sum -c SHA256SUMS)
+          # The exact packaged core, not a new Ubuntu build, drives every host integration test.
+          mkdir -p target/release
+          tar -xOf "baseline-out/FRP-Pilot-web-linux-$ARCH.tar.gz" ./frp-pilot > target/release/frp-pilot
+          chmod 0755 target/release/frp-pilot
+          python packaging/check_runtime.py target/release/frp-pilot
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # official v4
         with:
           node-version: '24'
@@ -87,7 +108,8 @@ jobs:
           cache-dependency-path: |
             web/package-lock.json
             desktop/package-lock.json
-      - shell: bash
+      - if: matrix.platform == 'windows'
+        shell: bash
         run: |
           rustup toolchain install "1.100.1-${{ matrix.target }}" --profile minimal
           rustup default "1.100.1-${{ matrix.target }}"
@@ -99,7 +121,8 @@ jobs:
       - name: Prepare one pinned official native FRP fixture
         shell: bash
         run: python tests/prepare_ci_fixture.py "$RUNNER_TEMP/frp-pilot-fixture"
-      - shell: bash
+      - if: matrix.platform == 'windows'
+        shell: bash
         run: |
           cargo test --locked --all-targets
           cargo build --locked --release
@@ -114,7 +137,8 @@ jobs:
           python tests/loopback_e2e.py --archive "$FRP_ARCHIVE" --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
           python tests/protocol_e2e.py --archive "$FRP_ARCHIVE" --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
           python tests/first_launch_e2e.py --archive "$FRP_ARCHIVE" --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
-      - shell: bash
+      - if: matrix.platform == 'windows'
+        shell: bash
         run: python packaging/prepare.py "${{ github.ref_type == 'tag' && github.ref_name || '-' }}"
       - name: Prepare Chromium and verify dashboard/editor contract (Linux x64)
         if: matrix.platform == 'linux' && matrix.arch == 'x64'
@@ -146,13 +170,12 @@ jobs:
       - name: Verify fnOS lifecycle wrapper on Linux (not actual gateway acceptance)
         if: matrix.platform == 'linux'
         run: packaging/fnos/test-lifecycle.sh target/release/frp-pilot
-      - working-directory: desktop
-        run: cargo test --locked
-      - working-directory: desktop
-        run: npm ci --ignore-scripts
-      - if: matrix.platform == 'linux'
+      - if: matrix.platform == 'windows'
         working-directory: desktop
-        run: npm run build:linux
+        run: cargo test --locked
+      - if: matrix.platform == 'windows'
+        working-directory: desktop
+        run: npm ci --ignore-scripts
       - if: matrix.platform == 'windows'
         working-directory: desktop
         run: npm run build:windows
@@ -160,25 +183,26 @@ jobs:
         shell: bash
         run: |
           set -eu
-          mkdir -p out/web
-          deb="$(find desktop/target/release/bundle/deb -name '*.deb' -type f)"
+          mkdir -p out
+          deb="baseline-out/FRP-Pilot-linux-${{ matrix.arch }}.deb"
           test -f "$deb"
           test "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)"
           sudo apt-get install -y "$PWD/$deb"
           test -x /usr/bin/frp-pilot
+          cmp target/release/frp-pilot /usr/bin/frp-pilot
           python packaging/check_runtime.py /usr/bin/frp-pilot
           timeout 180s xvfb-run -a dbus-run-session -- env LIBGL_ALWAYS_SOFTWARE=1 frp-pilot-desktop --smoke-test
           timeout 180s xvfb-run -a dbus-run-session -- env LIBGL_ALWAYS_SOFTWARE=1 frp-pilot-desktop --autostart-test
           timeout 180s xvfb-run -a dbus-run-session -- env LIBGL_ALWAYS_SOFTWARE=1 frp-pilot-desktop --recovery-test
           sudo apt-get install -y --reinstall "$PWD/$deb"
+          cmp target/release/frp-pilot /usr/bin/frp-pilot
           timeout 180s xvfb-run -a dbus-run-session -- env LIBGL_ALWAYS_SOFTWARE=1 frp-pilot-desktop --smoke-test
           package="$(dpkg-deb -f "$deb" Package)"
           sudo apt-get remove -y "$package"
           if command -v frp-pilot-desktop; then echo "desktop executable left after uninstall"; exit 1; fi
           cp "$deb" "out/FRP-Pilot-linux-${{ matrix.arch }}.deb"
-          cp target/release/frp-pilot packaging/linux/install-web.sh packaging/linux/uninstall-web.sh packaging/linux/frp-pilot.service packaging/linux/README.md out/web/
-          tar -C out/web -czf "out/FRP-Pilot-web-linux-${{ matrix.arch }}.tar.gz" .
-          rm -rf out/web
+          cp "baseline-out/FRP-Pilot-web-linux-${{ matrix.arch }}.tar.gz" out/
+          (cd out && sha256sum -c ../baseline-out/SHA256SUMS)
       - name: Qualify installed Linux Web service (actual systemd user manager)
         if: matrix.platform == 'linux'
         shell: bash
@@ -196,6 +220,7 @@ jobs:
           trap 'systemctl --user disable --now frp-pilot.service >/dev/null 2>&1 || true; rm -rf "$testdir"' EXIT
           tar -C "$testdir" -xzf "out/FRP-Pilot-web-linux-${{ matrix.arch }}.tar.gz"
           "$testdir/install-web.sh"
+          cmp target/release/frp-pilot "$HOME/.local/bin/frp-pilot"
           systemctl --user enable --now frp-pilot.service
           for _ in $(seq 1 50); do
             if curl --fail --silent --max-time 2 http://127.0.0.1:8765/api/v1/health > "$testdir/health.json"; then break; fi
@@ -207,6 +232,7 @@ jobs:
           test "$(stat -c %a "$state_dir")" = 700
           systemctl --user stop frp-pilot.service
           "$testdir/install-web.sh"
+          cmp target/release/frp-pilot "$HOME/.local/bin/frp-pilot"
           systemctl --user enable --now frp-pilot.service
           systemctl --user is-active --quiet frp-pilot.service
           "$testdir/uninstall-web.sh"
@@ -285,6 +311,10 @@ jobs:
           if($u.ExitCode -ne 0 -or (Test-Path $exe)){throw "Uninstall failed"}
           New-Item out -ItemType Directory -Force
           Copy-Item $setup[0].FullName "out/FRP-Pilot-windows-${{ matrix.arch }}.exe"
+      - name: Verify exact qualified Linux assets after all host tests
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: (cd out && sha256sum -c ../baseline-out/SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # official v4
         with:
           name: qualified-${{ matrix.platform }}-${{ matrix.arch }}
