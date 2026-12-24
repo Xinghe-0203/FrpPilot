@@ -1,0 +1,21 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const {setVerified}=require('../login.cjs');
+test('only expected off/on transition mutates exact user startup command',async()=>{
+ let status='off',calls=0;
+ const app={setLoginItemSettings(opts){assert.equal(opts.path,process.execPath);assert.deepEqual(opts.args,['--tray']);assert.equal(opts.name,'FrpPilotElectronExperiment');calls++;status=opts.openAtLogin?'on':'off';}};
+ await setVerified(app,status,async()=>status);assert.equal(status,'on');
+ await setVerified(app,status,async()=>status);assert.equal(status,'off');
+ for(const value of ['disabled','conflict','on'])await assert.rejects(setVerified(app,'off',async()=>value));
+ assert.equal(calls,2);
+});
+test('failed operation that actually applied restores only its exact state',async()=>{
+ let status='off',writes=[];
+ const app={setLoginItemSettings(opts){status=opts.openAtLogin?'on':'off';writes.push(status);if(writes.length===1)throw Error('unknown outcome');}};
+ await assert.rejects(setVerified(app,'off',async()=>status));assert.deepEqual(writes,['on','off']);assert.equal(status,'off');
+});
+test('never restores over an externally changed entry',async()=>{
+ let i=0,writes=0;const states=['off','disabled','conflict'];
+ await assert.rejects(setVerified({setLoginItemSettings(){writes++;}},'off',async()=>states[i++]));
+ assert.equal(writes,1);
+});

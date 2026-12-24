@@ -789,6 +789,9 @@ function App() {
     setNotice(null);
   }
   const desktopMode=serviceMode==="desktop"||health?.mode==="desktop";
+  // Presentation only. The desktop main process owns all policy decisions;
+  // spoofing this token in a normal browser grants no native capabilities.
+  const electronExperiment=desktopMode && /(?:^| )FrpPilotElectron\/1(?: |$)/.test(navigator.userAgent);
   if (!session?.authenticated)
     return (
       <div
@@ -2013,7 +2016,7 @@ function App() {
                       </a>
                     </div>
                     <p className="small muted" style={{ marginTop: 8 }}>
-                      {health.platform.toLowerCase()==="windows"?"“登录后打开桌面”只在用户登录后生效。“未登录时后台运行”是单独的开机计划任务：需要受保护的计算机级安装、管理员登记独立标准账户，并在需要的配置中启用“服务启动时自动运行”。它不会在登录屏幕打开窗口。":"桌面模式支持登录后启动；Windows 登录前任务不适用于 Linux，Linux Web 版可使用系统服务。"}
+                      {electronExperiment?"此 Electron 实验版使用独立数据目录，不登记或修改正式版的 Windows 登录前计划任务。关闭窗口与退出后台不同；实际选项请见启动与托盘设置。":health.platform.toLowerCase()==="windows"?"“登录后打开桌面”只在用户登录后生效。“未登录时后台运行”是单独的开机计划任务：需要受保护的计算机级安装、管理员登记独立标准账户，并在需要的配置中启用“服务启动时自动运行”。它不会在登录屏幕打开窗口。":"桌面模式支持登录后启动；Windows 登录前任务不适用于 Linux，Linux Web 版可使用系统服务。"}
                     </p>
                   </Card>
                 </div>
@@ -2304,7 +2307,9 @@ function App() {
               hidden={settingsTab !== "backup"}
             >
               <BackupPanel desktop={health?.mode==="desktop"} onImported={() => refresh()} />
-              <AppUpdatePanel desktop={health?.mode === "desktop"} />
+              {electronExperiment
+                ? <Card title="Electron 实验版更新" subtitle="这是独立的 Windows 桌面候选版，不会用正式版安装包覆盖实验版。"><p>此实验版尚无自动更新渠道。更新实验版请使用对应测试构建；FRP 核心仍可在核心管理中单独更新。</p><a className="btn" href="https://github.com/Xinghe-0203/FrpPilot/releases" target="_blank" rel="noopener noreferrer">查看正式版发行说明</a></Card>
+                : <AppUpdatePanel desktop={health?.mode === "desktop"} />}
             </div>
             <div
               className="settings-tabpanel"
@@ -2361,7 +2366,7 @@ function App() {
                   </div>
                   <div className="info-row">
                     <span className="muted">前端技术</span>
-                    <strong>React · TypeScript · Lucide</strong>
+                    <strong>{electronExperiment ? "Electron · React · TypeScript · Lucide" : "React · TypeScript · Lucide"}</strong>
                   </div>
                 </div>
                 <p className="small muted" style={{ marginTop: 15 }}>

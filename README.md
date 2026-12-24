@@ -25,6 +25,8 @@
 
 </details>
 
+> **Electron Windows x64 实验**：本分支另行试验独立 Electron 桌面壳，保持 Rust + React 架构不变；不替换当前正式发行，不支持原版任务注册迁移。请参阅[实验说明与对照测试方法](docs/electron-experiment.md)。
+
 ## 下载与安装
 
 从下表选择系统和 CPU 架构。下载后用同版本 [SHA256SUMS](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.0/SHA256SUMS) 校验；Windows 安装程序未作 Authenticode 签名。安装不需要 Rust、Node.js 或 Go。
@@ -161,3 +163,5 @@ FRP Pilot 自身源码使用 [MIT 许可证](LICENSE)。官方 frpc 是独立程
 - [GitHub Actions](https://docs.github.com/actions) · [GitHub Releases](https://docs.github.com/repositories/releasing-projects-on-github/about-releases)：CI 与发行。
 
 所有第三方依赖的许可及归属以其官方项目和发行包内的许可证为准。
+
+- [Electron](https://www.electronjs.org/)：Windows x64 实验桌面壳；运行时遵守上游许可证。
