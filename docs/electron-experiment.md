@@ -94,3 +94,5 @@ TCP 探测属于只读观测；取消或超时不应触发配置写入结果未�
 扩展 Electron 真实协议测试 `tests/electron_protocol_flow.py` 使用官方固定 0.72.1 核心和仅回环的测试数据，覆盖 TCP、UDP、HTTP、HTTPS（可信测试证书和错误 SNI）、TCPMUX（0.72.1 密码认证）、STCP（错误密钥拒绝）、SUDP、Dashboard 流量界面与权限失败、批量启停、删除及端口清理，共 17 组。依据 [官方代理配置](https://gofrp.org/en/docs/reference/proxy/) 与 [服务端配置](https://gofrp.org/en/docs/reference/server-configures/)；0.72.0+ 的独立 `metricsServer` 可以用于全局统计，旧 Dashboard 的 `enablePrometheus` 已弃用。但按连接归属需要同一经过授权的 Dashboard 来源同时提供 `/metrics` 与 `/api/v2/proxies`，只存在独立指标时明确显示无法验证归属，不推测。XTCP 实际 NAT 穿透不在此次验收范围。
 
 另一并发复现：外部修改同一连接的代理地址或端口时，后台状态轮询会返回新修订号；代理表与探测曾显示旧端口的成功状态。代理列表现绑定观测到的配置修订号，修订变更取消并重新请求，忽略迟到响应；本地配置提交尚未核对完成时保留操作状态，避免重置提交进度或丢失成功回执。已加同 ID 配置变更、修订回切和提交期间并发轮询的确定性回归。
+
+第五轮 Windows 原生修订：第四轮 [CI 51652474374](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51652474374) 的真实安装、离线初始化、TCP 转发、繁忙拒绝、临时文件锁释放后的重装以及原生启动登记恢复均通过；最后的卸载回归发现相同字面内容的 REG_EXPAND_SZ 外部登记会被误删。根据 [Microsoft RegGetValueW](https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-reggetvaluew)，读取类型时增加 RRF_NOEXPAND，保留原本的 64 位视图、REG_SZ 类型限定和精确命令比较。保留现有真实 REG_EXPAND_SZ 卸载回归，不放松验收。Linux 回归和该提交六项依赖审计通过；新提交仍须重新运行完整验收。

@@ -43,9 +43,11 @@ var ValueType, DataSize: LongWord;
 begin
   ValueType := 0;
   DataSize := 0;
-  { HKCU, 64-bit view, REG_SZ only. NULL data asks for exact type and size. }
+  { HKCU, 64-bit view, RRF_RT_REG_SZ | RRF_NOEXPAND.
+    Without RRF_NOEXPAND, RegGetValueW can expand REG_EXPAND_SZ and report
+    REG_SZ. NULL data asks for the actual unexpanded type and size. }
   Result := (RegGetValueW($80000001, 'Software\Microsoft\Windows\CurrentVersion\Run',
-    'FrpPilotElectronExperiment', $10002, ValueType, 0, DataSize) = 0) and
+    'FrpPilotElectronExperiment', $10010002, ValueType, 0, DataSize) = 0) and
     (ValueType = 1);
 end;
 
