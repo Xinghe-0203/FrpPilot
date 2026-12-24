@@ -5,8 +5,8 @@ param(
     [Parameter(Mandatory=$true)][string]$ExpectedSid,
     [string]$TestId = ''
 )
-# Compiled into the desktop. Task Scheduler registration alone may need UAC;
-# executable always runs under the original current-user SID, S4U and LUA.
+# Compiled into the desktop. Standard-user task management only; registration
+# is performed explicitly by the protected administrative enrollment utility.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $script:FrpPhase = 'preflight'
@@ -17,7 +17,8 @@ $sid = $identity.User.Value
 $sidMatch = $sid -ceq $ExpectedSid
 $ordinarySid = $sid -match '^S-1-5-21-(\d+-){3}\d+$'
 $builtinAdmin = $sid.EndsWith('-500')
-if (-not $sidMatch -or -not $ordinarySid -or $builtinAdmin) {
+$hasAdminGroup = @($identity.Groups | Where-Object { $_.Value -eq 'S-1-5-32-544' }).Count -ne 0
+if (-not $sidMatch -or -not $ordinarySid -or $builtinAdmin -or $hasAdminGroup) {
     Write-Output ("FRP_TASK_IDENTITY match={0} ordinary={1} rid500={2}" -f $sidMatch.ToString().ToLowerInvariant(),$ordinarySid.ToString().ToLowerInvariant(),$builtinAdmin.ToString().ToLowerInvariant())
     throw 'Current non-built-in user identity does not match intended task owner.'
 }
@@ -41,7 +42,7 @@ $taskName = "FRP-Pilot-Boot-$sid"
 if ($TestId -ne '') { $taskName = "$taskName-test-$TestId" }
 $argsString = '--desktop-background --bind 127.0.0.1:0 --data-dir "' + $DataDir + '"'
 $workingDir = [IO.Path]::GetDirectoryName($ExecutablePath)
-$source = 'io.frppilot.desktop.boot.v1'
+$source = 'io.frppilot.desktop.boot.standard.v2'
 $description = "FRP Pilot same-user pre-login manager ($sid)"
 $script:FrpPhase = 'scheduler'
 $scheduler = New-Object -ComObject 'Schedule.Service'
@@ -72,7 +73,7 @@ function Assert-Owned($Task) {
              $ace.SecurityIdentifier.Value -notin @('S-1-5-18','S-1-5-32-544',$sid))) { throw 'Unexpected task DACL; no modification made.' }
     }
     if ($Task.Path -ine "\$taskName" -or $d.RegistrationInfo.Source -cne $source -or $d.RegistrationInfo.Description -cne $description -or
-        (Resolve-Sid $d.Principal.UserId) -cne $sid -or $d.Principal.LogonType -ne 2 -or $d.Principal.RunLevel -ne 0 -or
+        (Resolve-Sid $d.Principal.UserId) -cne $sid -or $d.Principal.LogonType -ne 1 -or $d.Principal.RunLevel -ne 0 -or
         $d.Actions.Count -ne 1 -or $d.Triggers.Count -ne 1) { throw 'Conflicting scheduled task identity; no modification made.' }
     $a = $d.Actions.Item(1); $t = $d.Triggers.Item(1)
     if ($a.Type -ne 0 -or $a.Path -ine $ExecutablePath -or $a.Arguments -cne $argsString -or $a.WorkingDirectory -ine $workingDir -or
@@ -100,50 +101,7 @@ $created = $false
 $script:FrpPhase = 'mutation'
 switch ($Operation) {
     'Status' { }
-    'Register' {
-        if ($null -ne $task) { throw 'An owned or conflicting task already exists; use status/enable.' }
-        if ($null -eq $task) {
-            $definition = $scheduler.NewTask(0)
-            $definition.RegistrationInfo.Source = $source
-            $definition.RegistrationInfo.Description = $description
-            $definition.RegistrationInfo.Author = 'FRP Pilot'
-            $definition.Principal.UserId = $sid
-            $definition.Principal.LogonType = 2 # TASK_LOGON_S4U
-            $definition.Principal.RunLevel = 0 # TASK_RUNLEVEL_LUA
-            $definition.Settings.Enabled = $true
-            $definition.Settings.AllowDemandStart = $true
-            $definition.Settings.StartWhenAvailable = $true
-            $definition.Settings.DisallowStartIfOnBatteries = $false
-            $definition.Settings.StopIfGoingOnBatteries = $false
-            $definition.Settings.MultipleInstances = 2 # IgnoreNew
-            $definition.Settings.ExecutionTimeLimit = 'PT0S'
-            $definition.Settings.RestartInterval = 'PT1M'
-            $definition.Settings.RestartCount = 3
-            $definition.Settings.RunOnlyIfNetworkAvailable = $false
-            $trigger = $definition.Triggers.Create(8) # TASK_TRIGGER_BOOT
-            $trigger.Enabled = $true
-            $trigger.Delay = 'PT15S'
-            $action = $definition.Actions.Create(0) # TASK_ACTION_EXEC
-            $action.Path = $ExecutablePath
-            $action.Arguments = $argsString
-            $action.WorkingDirectory = $workingDir
-            # TASK_CREATE only, never overwrite a racing/foreign task. DACL
-            # allows owner, SYSTEM and administrators, no unrelated users.
-            $sddl = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;$sid)"
-            $task = $folder.RegisterTaskDefinition($taskName, $definition, 2, $sid, $null, 2, $sddl)
-            $created = $true
-            try { Assert-Owned $task }
-            catch {
-                # Newly created task has not been started. Remove only our
-                # returned registration if still the same, otherwise fail closed.
-                if ($task.Path -ieq "\$taskName" -and $task.Definition.RegistrationInfo.Source -ceq $source -and
-                    (Resolve-Sid $task.Definition.Principal.UserId) -ceq $sid -and $task.State -notin @(2,4)) {
-                    $folder.DeleteTask($taskName,0)
-                }
-                throw
-            }
-        }
-    }
+    'Register' { throw 'Use the protected administrative enrollment utility; desktop registration is disabled.' }
     'Start' {
         if ($null -eq $task -or -not $task.Enabled) { throw 'Owned task missing or disabled.' }
         if ($task.State -notin @(2,4)) { $null = $task.Run($null) }

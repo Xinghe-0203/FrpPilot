@@ -4,22 +4,12 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use std::{
     io::Read,
-    os::windows::{ffi::OsStrExt, process::CommandExt},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
-use windows_sys::Win32::{
-    Foundation::{CloseHandle, WAIT_OBJECT_0},
-    System::{
-        SystemInformation::GetSystemDirectoryW,
-        Threading::{GetExitCodeProcess, WaitForSingleObject},
-    },
-    UI::{
-        Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
-        WindowsAndMessaging::SW_HIDE,
-    },
-};
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 const SCRIPT: &str = include_str!("windows_boot_task.ps1");
 const NORMAL_GUARD: &str = include_str!("windows_boot_guard.ps1");
 // A timed-out COM/UAC operation may still have mutated the Scheduler. Block
@@ -246,73 +236,18 @@ fn direct(encoded: &str, mutating: bool) -> Result<Snapshot, &'static str> {
     Ok(state)
 }
 
-fn elevated(encoded: &str) -> Result<(), &'static str> {
-    let exe: Vec<u16> = powershell()?.as_os_str().encode_wide().chain([0]).collect();
-    let verb: Vec<u16> = "runas".encode_utf16().chain([0]).collect();
-    let args: Vec<u16> = format!("-NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}")
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    // Process handle observes actual exit; UAC cancel and other-user admin are
-    // failures. No arbitrary path/operation or password forwarded.
-    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = SEE_MASK_NOCLOSEPROCESS;
-    info.lpVerb = verb.as_ptr();
-    info.lpFile = exe.as_ptr();
-    info.lpParameters = args.as_ptr();
-    info.nShow = SW_HIDE;
-    if unsafe { ShellExecuteExW(&mut info) } == 0 || info.hProcess.is_null() {
-        return Err("管理员授权取消或系统计划任务操作失败");
-    }
-    let waited = unsafe { WaitForSingleObject(info.hProcess, 120000) };
-    let mut code = 1;
-    let ok = waited == WAIT_OBJECT_0
-        && unsafe { GetExitCodeProcess(info.hProcess, &mut code) } != 0
-        && code == 0;
-    unsafe {
-        CloseHandle(info.hProcess);
-    }
-    if waited != WAIT_OBJECT_0 {
-        MUTATION_UNCERTAIN.store(true, Ordering::Release);
-    }
-    if !ok {
-        return Err("管理员操作未确认成功，请重新检查计划任务状态");
-    }
-    Ok(())
-}
-
 pub fn call(
     operation: Operation,
     exe: &Path,
     dir: &Path,
     test_id: &str,
-    allow_elevation: bool,
+    _allow_elevation: bool,
 ) -> Result<Snapshot, &'static str> {
     if operation != Operation::Status && MUTATION_UNCERTAIN.load(Ordering::Acquire) {
         return Err("上一次任务操作状态不确定，请先重新打开程序并核对");
     }
     let encoded = command(operation, exe, dir, test_id)?;
-    // Ordinary task query/start/stop control stays unprivileged. Only explicit
-    // registration/removal/settings actions may request same-user UAC.
-    match direct(&encoded, operation != Operation::Status) {
-        Ok(state) => Ok(state),
-        Err(_error)
-            if allow_elevation
-                && !MUTATION_UNCERTAIN.load(Ordering::Acquire)
-                && matches!(
-                    operation,
-                    Operation::Register
-                        | Operation::Disable
-                        | Operation::Enable
-                        | Operation::Remove
-                ) =>
-        {
-            elevated(&encoded)?;
-            let mut state = direct(&command(Operation::Status, exe, dir, test_id)?, false)?;
-            state.created = operation == Operation::Register && !state.missing();
-            Ok(state)
-        }
-        Err(error) => Err(error),
-    }
+    // No encoded command or caller-controlled path is elevated. The dedicated
+    // user can operate the task only through its assigned scheduler DACL.
+    direct(&encoded, operation != Operation::Status)
 }

@@ -732,6 +732,9 @@ fn boot_operation<R: tauri::Runtime>(
             }
             return Ok(false);
         }
+        if prior.missing() {
+            return Err("请先由管理员运行系统安装目录中的计划任务登记工具，再登录独立标准用户启用任务");
+        }
         let old_login = startup_enabled(app)?;
         if old_login && !set_autostart(app, false) {
             return Err("无法关闭原登录自启登记");
