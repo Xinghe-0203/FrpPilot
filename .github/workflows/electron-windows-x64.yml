@@ -1,7 +1,7 @@
 name: Electron experiment · Windows x64
 on:
   push:
-    branches: [experiment/electron-windows-x64]
+    branches: [main, experiment/electron-windows-x64]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -14,6 +14,7 @@ jobs:
   browser-regression:
     # PR runs test GitHub's proposed merge commit, never pull_request_target.
     if: >-
+      (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
       github.ref == 'refs/heads/experiment/electron-windows-x64' ||
       (github.event_name == 'pull_request' && github.head_ref == 'experiment/electron-windows-x64' &&
       github.event.pull_request.head.repo.full_name == github.repository)
@@ -73,6 +74,7 @@ jobs:
   build-install-verify:
     # PR runs test GitHub's proposed merge commit, never pull_request_target.
     if: >-
+      (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
       github.ref == 'refs/heads/experiment/electron-windows-x64' ||
       (github.event_name == 'pull_request' && github.head_ref == 'experiment/electron-windows-x64' &&
       github.event.pull_request.head.repo.full_name == github.repository)
@@ -149,6 +151,7 @@ jobs:
           "$sum  $($setup.Name)" | Set-Content -Encoding ascii (Join-Path $out 'SHA256SUMS')
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         # Only exact branch builds are downloadable candidates; PR tests validate the merge.
+        # Main builds this isolated Windows x64 artifact even after the experiment branch is removed.
         if: github.event_name != 'pull_request'
         with:
           name: frp-pilot-electron-windows-x64-${{ github.sha }}

@@ -56,7 +56,7 @@ Get-Content .\BUILD-INFO.json
 
 2026-12-25 在独立 Linux 环境用官方校验的 Rust 1.100.1、Electron 45.8.2、FRP 0.72.1 重新编译并运行本轮业务源码：真实窗口操作 21 组、整进程重启 2 组，以及实际协议/监控 17 组全部通过。通过实际 API 导出的 TCPMUX 脱敏模板也由官方 frpc 验证。页面截图来自该次真实回环测试；未将云端输入或启动时间作为 Windows 性能证明。另修正真实浏览器转发测试的临时端口批内重复分配问题（同时持有四个端口再释放），未改变产品行为。
 
-**怎样看 PR 的绿色检查：** 本仓库的实验分支向 `main` 发起 PR 时，PR 检查默认验证 GitHub 生成的预合并提交；它不会合并代码或上传下载包。需要取用候选安装包时，看实验分支 push 或手动运行成功的产物，并核对该次运行的 `BUILD-INFO.json`。不能用上一提交的通过状态替新 PR 背书。[GitHub 的 pull_request 事件语义](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+**怎样看 PR 的绿色检查：** 本仓库的实验分支向 `main` 发起 PR 时，PR 检查默认验证 GitHub 生成的预合并提交；它不会合并代码或上传下载包。需要取用候选安装包时，看 `main` 或实验分支 push / 手动运行成功的产物（分支合并并清理后，`main` 仍能继续构建），并核对该次运行的 `BUILD-INFO.json`。不能用上一提交的通过状态替新 PR 背书。若后来建立独立 Electron 预发行版，下载入口为 [GitHub Releases](https://github.com/Xinghe-0203/FrpPilot/releases)，只选择明确标注非生产就绪、与该次 `BUILD-INFO.json` 一致的 Electron 安装包。[GitHub 的 pull_request 事件语义](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
 
 遇到卡顿时请记下：系统与架构、`BUILD-INFO.json` 的提交、正在编辑的页面、使用的输入法、是否正在刷新日志、最短复现步骤。不要公开上传完整备份、令牌或私人服务器信息。[反馈入口](https://github.com/Xinghe-0203/FrpPilot/issues)
 
