@@ -82,8 +82,16 @@ def main():
             native = browser.new_page(viewport={"width": 1280, "height": 820})
             errors = []
             native.on("pageerror", lambda error: errors.append(str(error)))
+            initial_session_delayed = False
 
             def session(route):
+                nonlocal initial_session_delayed
+                if not initial_session_delayed:
+                    # Force the public mode read to finish first, while the
+                    # existing authenticated session is still unknown to React.
+                    native.wait_for_function("window.__fixtureHealthObserved===true", timeout=5000)
+                    native.wait_for_timeout(500)
+                    initial_session_delayed = True
                 route.fulfill(status=200, content_type="application/json", body=json.dumps({
                     "authenticated": fixture.authenticated,
                     "csrf_token": "fixture-token" if fixture.authenticated else None,
@@ -97,11 +105,24 @@ def main():
             native.route("**/api/v1/session", session)
             native.expose_function("__fixtureReconnect", reconnect)
             native.add_init_script(BRIDGE)
+            native.add_init_script("""(() => {
+              const request=window.fetch.bind(window);
+              window.fetch=async(...args)=>{
+                const response=await request(...args);
+                if(new URL(args[0],location.href).pathname==='/api/v1/health'){
+                  await response.clone().json();
+                  window.__fixtureHealthObserved=true;
+                }
+                return response;
+              };
+            })();""")
             native.add_init_script("""if(!sessionStorage.getItem('fixture-pending-consumed')) {window.__FRP_PILOT_PENDING_STARTUP__=true;sessionStorage.setItem('fixture-pending-consumed','1');}""")
             native.goto(url)
             # Native Finished may precede React's effect listener. The pending
             # marker must open settings after mount without timing retries.
             expect(native.get_by_role("heading", name="启动与后台运行", exact=True)).to_be_visible()
+            assert initial_session_delayed
+            assert not native.evaluate("JSON.parse(sessionStorage.getItem('fixture-native-calls')||'[]').some(c=>c.action==='reconnect')"), "A pending healthy session must not trigger native reauthentication"
             assert native.evaluate("window.__FRP_PILOT_PENDING_STARTUP__===undefined")
             native.get_by_role("button", name="总览", exact=True).click()
             expect(native.get_by_role("heading", name="连接总览")).to_be_visible()

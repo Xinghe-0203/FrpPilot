@@ -1987,14 +1987,14 @@ fn main() {
                                 return false;
                             }
                             if test || recovery_test || boot_attach_test {
-                                let code = match next.path() {
-                                    "/__desktop_smoke_fail" => Some(6),
-                                    _ => None,
-                                };
-                                if let Some(code) = code {
-                                    request_shutdown_with_code(&navigation_app, code);
-                                    return false;
+                                match next.path() {
+                                    "/__desktop_smoke_fail/dashboard" => eprintln!("Native smoke: dashboard did not render"),
+                                    "/__desktop_smoke_fail/session" => eprintln!("Native smoke: dashboard session request failed"),
+                                    "/__desktop_smoke_fail" => eprintln!("Native smoke: authenticated dashboard interaction failed"),
+                                    _ => return true,
                                 }
+                                request_shutdown_with_code(&navigation_app, 6);
+                                return false;
                             }
                             true
                         })
@@ -2036,7 +2036,8 @@ fn main() {
                                 let script = r#"(() => {
                                   if (window.__pilotSmokeStarted) return;
                                   window.__pilotSmokeStarted = true;
-                                  const fail = () => location.replace('/__desktop_smoke_fail');
+                                  let failurePath = '/__desktop_smoke_fail/dashboard';
+                                  const fail = () => location.replace(failurePath);
                                   const deadline = Date.now() + 25000;
                                   (async () => {
                                     // The native bridge automatically restores only the
@@ -2050,6 +2051,7 @@ fn main() {
                                       await new Promise(resolve => setTimeout(resolve, 200));
                                     }
                                     if (!document.querySelector('#root .shell')) return fail();
+                                    failurePath = '/__desktop_smoke_fail/session';
                                     const [session, profiles] = await Promise.all([
                                       fetch('/api/v1/session', {credentials:'same-origin'}),
                                       fetch('/api/v1/profiles', {credentials:'same-origin'})
@@ -2057,6 +2059,7 @@ fn main() {
                                     if (!session.ok || !profiles.ok) return fail();
                                     const data = await session.json();
                                     if (data.authenticated !== true || typeof data.csrf_token !== 'string') return fail();
+                                    failurePath = '/__desktop_smoke_fail';
                                     if (__BOOT_ATTACH_TEST__) {
                                       if (!Array.isArray(await profiles.json())) return fail();
                                       location.replace('/__desktop_boot_attach_ok');

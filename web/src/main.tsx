@@ -249,7 +249,9 @@ function App() {
   useEffect(() => {
     if (session?.authenticated) { desktopReconnect.current=false; return; }
     const bridge=desktopBridge();
-    if (!bridge || serviceMode!=="desktop" || desktopReconnect.current) return;
+    // Health can arrive first. Recover only after the service reports that
+    // the session is unauthenticated, not while its initial request is pending.
+    if (session?.authenticated!==false || !bridge || serviceMode!=="desktop" || desktopReconnect.current) return;
     desktopReconnect.current=true;
     void bridge.request("reconnect").catch(e => {
       if (mounted.current) setAuthError("本机服务重新连接失败："+redactDiagnostic(String(e)));
