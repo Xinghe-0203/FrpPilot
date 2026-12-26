@@ -96,9 +96,9 @@ fn endpoint(raw: &str, path: &str, client_only: bool) -> Result<Url> {
     if client_only && !loopback(&url) {
         bail!("client admin endpoint must use a literal loopback address");
     }
-    if url.scheme() == "http" && !loopback(&url) {
-        bail!("remote dashboard requires HTTPS; use a trusted TLS reverse proxy if necessary");
-    }
+    // FRPS dashboards commonly serve plain HTTP. The administrator explicitly
+    // configures this origin; preserve its scheme instead of forcing TLS.
+    // Client admin APIs remain literal loopback-only and redirects stay disabled.
     if url.path() == "/" {
         url.set_path(path);
     } else if url.path() != path {
@@ -149,7 +149,15 @@ async fn fetch(
     let mut response = request
         .send()
         .await
-        .map_err(|_| anyhow!("telemetry endpoint unavailable or timed out"))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                anyhow!("telemetry endpoint timed out; check the dashboard address and network")
+            } else if e.is_connect() {
+                anyhow!("telemetry connection failed; check the dashboard address, port and HTTP/HTTPS scheme")
+            } else {
+                anyhow!("telemetry endpoint unavailable")
+            }
+        })?;
     if !response.status().is_success() {
         bail!(
             "telemetry endpoint returned HTTP {}",
@@ -506,12 +514,22 @@ go_goroutines 3
         assert!(endpoint("http://[::1]:1234", "/api/status", true).is_ok());
         assert!(endpoint("https://frps.example.com/metrics", "/metrics", false).is_ok());
         for url in [
-            "http://frps.example.com/metrics",
+            "http://frps.example.com:7500",
+            "http://frps.example.com:7500/metrics",
+            "http://192.0.2.1:7500",
+            "http://localhost:7500",
+            "https://[2001:db8::1]:7500/metrics",
+        ] {
+            let parsed = endpoint(url, "/metrics", false).unwrap();
+            assert_eq!(parsed.scheme(), Url::parse(url).unwrap().scheme());
+            assert_eq!(parsed.path(), "/metrics");
+        }
+        for url in [
             "http://user:pass@127.0.0.1:1",
             "http://127.0.0.1:1/api/stop",
             "http://127.0.0.1:1/metrics?secret=1",
             "file:///metrics",
-            "http://localhost/metrics",
+            "http://localhost/metrics#fragment",
         ] {
             assert!(endpoint(url, "/metrics", false).is_err(), "{url}");
         }
@@ -523,6 +541,8 @@ go_goroutines 3
             )
             .is_err()
         );
+        assert!(endpoint("http://localhost:7500", "/api/status", true).is_err());
+        assert!(endpoint("http://192.0.2.1:7500", "/api/status", true).is_err());
     }
 
     async fn fixture(
@@ -563,6 +583,27 @@ go_goroutines 3
         let (config, server) = fixture("/metrics", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfrp_server_traffic_in{name=\"tcp1\",type=\"tcp\"} 10\n").await;
         let sample = sample(&config).await.unwrap();
         assert_eq!(sample.proxies[0].traffic_in_bytes, Some(10));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn configured_http_hostname_keeps_scheme_and_authentication() {
+        // Resolve an explicitly configured non-loopback hostname to our local
+        // fixture, without contacting DNS or any user's actual dashboard.
+        let (mut config, server) = fixture("/metrics", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfrp_server_traffic_out{name=\"http-fixture\",type=\"tcp\"} 42\n").await;
+        let local_url = Url::parse(&config.server_url).unwrap();
+        let addr =
+            std::net::SocketAddr::new("127.0.0.1".parse().unwrap(), local_url.port().unwrap());
+        config.server_url = format!("http://dashboard.example.test:{}", addr.port());
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(3))
+            .resolve("dashboard.example.test", addr)
+            .build()
+            .unwrap();
+        let sample = sample_with_client(&config, &client).await.unwrap();
+        assert_eq!(sample.proxies[0].traffic_out_bytes, Some(42));
         server.await.unwrap();
     }
 

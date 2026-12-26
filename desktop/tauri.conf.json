@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "FRP Pilot",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "identifier": "io.frppilot.desktop",
   "build": {
     "frontendDist": "startup"
@@ -15,10 +15,6 @@
   },
   "bundle": {
     "active": true,
-    "targets": [
-      "deb",
-      "nsis"
-    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -27,24 +23,6 @@
     "externalBin": [
       "binaries/frp-pilot"
     ],
-    "windows": {
-      "nsis": {
-        "installMode": "currentUser",
-        "installerHooks": "installer-hooks.nsh"
-      },
-      "webviewInstallMode": {
-        "type": "downloadBootstrapper",
-        "silent": true
-      }
-    },
-    "linux": {
-      "deb": {
-        "depends": [
-          "libwebkit2gtk-4.1-0",
-          "libgtk-3-0"
-        ]
-      }
-    },
     "resources": {
       "../licenses/FRP-LICENSE.txt": "FRP-LICENSE.txt"
     }

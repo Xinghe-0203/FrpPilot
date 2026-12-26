@@ -55,10 +55,12 @@ def main():
 
             request("/bootstrap?token="+initial)
             session = json.loads(request("/api/v1/session"))
-            assert session["authenticated"]
+            assert session["authenticated"] and session["desktop_session"]
             csrf = session["csrf_token"]
+            request("/api/v1/logout", "POST", expect=403)
             request("/api/v1/logout", "POST", csrf=csrf)
-            assert not json.loads(request("/api/v1/session"))["authenticated"]
+            logged_out = json.loads(request("/api/v1/session"))
+            assert not logged_out["authenticated"] and not logged_out["desktop_session"]
             # Browser navigation alone has no auth effect; private inherited
             # pipe remains the only way to mint an additional token.
             request("/__native/reconnect", expect=404)
@@ -72,7 +74,7 @@ def main():
             assert prefix=="FRP_PILOT_RECONNECT" and received==nonce and len(token)==64
             request("/bootstrap?token="+token)
             fresh = json.loads(request("/api/v1/session"))
-            assert fresh["authenticated"] and fresh["csrf_token"] != csrf
+            assert fresh["authenticated"] and fresh["desktop_session"] and fresh["csrf_token"] != csrf
             request("/bootstrap?token="+token, expect=403)
             assert p.poll() is None
             request("/api/v1/profiles")

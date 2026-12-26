@@ -52,7 +52,9 @@ fn approval(name: &str) -> Result<bool, &'static str> {
 }
 
 fn approved_bytes(bytes: &[u8]) -> bool {
-    bytes == [2u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    // Windows keeps a FILETIME in bytes 4..12 after a user changes this
+    // setting. The timestamp is not part of the enabled/disabled flag.
+    bytes.len() == 12 && u32::from_le_bytes(bytes[..4].try_into().unwrap()) == 2
 }
 
 pub fn enabled(name: &str) -> Result<bool, &'static str> {
@@ -123,5 +125,6 @@ mod tests {
         );
         assert!(!approved_bytes(&[3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         assert!(approved_bytes(&[2u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(approved_bytes(&[2u8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]));
     }
 }

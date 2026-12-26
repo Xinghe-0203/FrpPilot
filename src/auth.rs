@@ -39,6 +39,7 @@ fn eq(a: &str, b: &str) -> bool {
 struct Session {
     csrf: String,
     expires: Instant,
+    desktop: bool,
 }
 #[derive(Clone)]
 pub struct Auth {
@@ -58,6 +59,9 @@ pub struct SessionView {
     pub authenticated: bool,
     pub csrf_token: Option<String>,
     pub setup_required: bool,
+    /// True only after the native launcher exchanged a one-use launch token.
+    /// A loopback listener or a password login does not confer native identity.
+    pub desktop_session: bool,
 }
 impl Auth {
     pub fn open(
@@ -146,6 +150,7 @@ impl Auth {
         let s = self.get(h);
         SessionView {
             authenticated: s.is_some(),
+            desktop_session: s.as_ref().is_some_and(|s| s.desktop),
             csrf_token: s.map(|s| s.csrf),
             setup_required: false,
         }
@@ -164,7 +169,7 @@ impl Auth {
         }
         Ok(())
     }
-    fn issue(&self) -> Result<(HeaderValue, SessionView)> {
+    fn issue(&self, desktop: bool) -> Result<(HeaderValue, SessionView)> {
         let token = random();
         let csrf = random();
         let mut m = self
@@ -181,6 +186,7 @@ impl Auth {
             Session {
                 csrf: csrf.clone(),
                 expires: now + SESSION_TTL,
+                desktop,
             },
         );
         let suffix = if self.secure { "; Secure" } else { "" };
@@ -194,6 +200,7 @@ impl Auth {
                 authenticated: true,
                 csrf_token: Some(csrf),
                 setup_required: false,
+                desktop_session: desktop,
             },
         ))
     }
@@ -262,7 +269,7 @@ impl Auth {
             .lock()
             .map_err(|_| anyhow!("authentication unavailable"))?
             .clear();
-        self.issue()
+        self.issue(false)
     }
     /// Only the private, signed background-control endpoint can request
     /// these additional one-use desktop tokens. No password or cookie is
@@ -301,7 +308,7 @@ impl Auth {
             .position(|(token, _)| eq(token, t))
             .ok_or_else(|| anyhow!("invalid or consumed desktop launch token"))?;
         b.swap_remove(index);
-        let (c, _) = self.issue()?;
+        let (c, _) = self.issue(true)?;
         Ok(c)
     }
     pub fn logout(&self, headers: &HeaderMap) -> Result<HeaderValue> {
@@ -415,6 +422,73 @@ pub fn same_origin(h: &HeaderMap) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cookie_headers(cookie: &HeaderValue) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(cookie.to_str().unwrap().split(';').next().unwrap()).unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn native_sessions_require_one_use_proof_and_keep_csrf_protection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("auth");
+        crate::store::private_dir(&root).unwrap();
+        let proof = "n".repeat(48);
+        let auth = Auth::open(
+            &root,
+            Some("fixture-password-123".into()),
+            Some(proof.clone()),
+            "/".into(),
+            false,
+        )
+        .unwrap();
+        let anonymous = auth.view(&HeaderMap::new());
+        assert!(!anonymous.authenticated && !anonymous.desktop_session);
+        assert!(auth.authorize(&HeaderMap::new(), false).is_err());
+
+        let (browser_cookie, browser_view) = auth
+            .login(&HeaderMap::new(), "fixture-password-123".into())
+            .await
+            .unwrap();
+        assert!(browser_view.authenticated && !browser_view.desktop_session);
+        assert!(!auth.view(&cookie_headers(&browser_cookie)).desktop_session);
+
+        assert!(auth.bootstrap(&"x".repeat(48)).is_err());
+        let native_cookie = auth.bootstrap(&proof).unwrap();
+        assert!(
+            auth.bootstrap(&proof).is_err(),
+            "launch proof is single-use"
+        );
+        let mut headers = cookie_headers(&native_cookie);
+        let view = auth.view(&headers);
+        assert!(view.authenticated && view.desktop_session);
+        assert!(auth.authorize(&headers, false).is_ok());
+        assert!(auth.authorize(&headers, true).is_err());
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(view.csrf_token.as_deref().unwrap()).unwrap(),
+        );
+        assert!(auth.authorize(&headers, true).is_ok());
+        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(auth.authorize(&headers, true).is_err());
+
+        // An expired native session cannot become anonymous access. Only a
+        // fresh one-use token supplied by the native launcher restores access.
+        for session in auth.sessions.lock().unwrap().values_mut() {
+            session.expires = Instant::now() - Duration::from_secs(1);
+        }
+        assert!(!auth.view(&headers).authenticated);
+        assert!(!auth.view(&headers).desktop_session);
+        let fresh_proof = auth.issue_desktop_bootstrap().unwrap();
+        let renewed = auth.bootstrap(&fresh_proof).unwrap();
+        assert!(auth.view(&cookie_headers(&renewed)).desktop_session);
+        assert!(auth.bootstrap(&fresh_proof).is_err());
+    }
+
     #[test]
     fn rejects_cross_site_and_other_host() {
         let mut h = HeaderMap::new();

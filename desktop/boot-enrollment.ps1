@@ -1,6 +1,8 @@
-# Candidate administrative enrollment. Run ONLY from the machine-installed
-# Program Files copy, interactively as an administrator. No caller parameters.
-# The scheduled principal is authenticated via Windows, never the admin caller.
+﻿param([ValidatePattern("^S-1-5-21-(\d+-){3}\d+$")][string]$OwnerSid = "")
+# Administrative enrollment. Run ONLY from the machine-installed Program Files
+# copy. OwnerSid selects an account, never an executable, script or data path.
+# The scheduled principal must authenticate through Windows credentials. The
+# scheduler always uses LUA; the daemon independently verifies the limited token.
 # This script is not a qualification result and must not be used in production
 # until native startup/rollback/installer acceptance has passed.
 Set-StrictMode -Version Latest
@@ -12,7 +14,7 @@ trap {
     Write-Output ('FRP_ENROLLMENT_ERROR '+$script:EnrollmentPhase+' '+$e.GetType().Name+' '+[string]$e.HResult)
     throw
 }
-if ($args.Count -ne 0) { throw 'No command-line enrollment parameters are accepted.' }
+if ($args.Count -ne 0) { throw 'Unknown enrollment parameters.' }
 $me = [Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not [Security.Principal.WindowsPrincipal]::new($me).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run the protected enrollment utility interactively as administrator.'
@@ -116,59 +118,52 @@ public static class FrpTaskAcl {
 '@
 }
 $script:EnrollmentPhase='credential-prompt'
-# Admin explicitly approves a local account with real Windows credentials.
+if ((Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name EnableLUA) -ne 1) { throw 'UAC must be enabled for a limited background task.' }
+if ($OwnerSid -match '-(500|501|503|504)$') { throw 'Built-in accounts cannot own this task.' }
+# Admin explicitly approves the selected account with real Windows credentials.
 # Password is never a CLI argument, file, environment variable or log.
-$credential = Get-Credential -Message 'FRP Pilot: enter the credentials of a dedicated local STANDARD user, not an administrator. The Windows Task Scheduler stores the task password.'
+if ($OwnerSid -ne '') {
+    $ownerName = ([Security.Principal.SecurityIdentifier]::new($OwnerSid)).Translate([Security.Principal.NTAccount]).Value
+    $credential = Get-Credential -UserName $ownerName -Message 'FRP Pilot: confirm the Windows password for this account (not the PIN). Windows Task Scheduler stores the credential; the application never receives it.'
+} else {
+    # Manual administrator/qualification mode may select a separate account.
+    # The fixed executable/profile/SID checks still apply after authentication.
+    $credential = Get-Credential -Message 'FRP Pilot: select the Windows account that owns the FRP Pilot data and confirm its Windows password (not the PIN).'
+}
 if ($null -eq $credential) { throw 'Enrollment cancelled.' }
-$name = $credential.UserName
+$account = $credential.UserName
 $machine=[Environment]::MachineName
-if ($name.StartsWith('.\')) { $name = $name.Substring(2) }
-elseif ($name.StartsWith($machine+'\',[StringComparison]::OrdinalIgnoreCase)) { $name = $name.Substring($machine.Length+1) }
-if ($name -notmatch '^[A-Za-z0-9_.-]{1,20}$') { throw 'Only a dedicated local account with a simple account name is supported.' }
-$script:EnrollmentPhase='local-account'
-# Resolve an explicit machine-qualified local principal without importing a
-# script module from the caller's environment. LogonUser below verifies its
-# actual token and rejects disabled accounts or invalid credentials.
-$expectedSid=[Security.Principal.NTAccount]::new($machine,$name).Translate([Security.Principal.SecurityIdentifier]).Value
+if ($account -match '[\r\n\x00]' -or $account.Length -gt 256) { throw 'Invalid Windows account.' }
+$expectedSid=[Security.Principal.NTAccount]::new($account).Translate([Security.Principal.SecurityIdentifier]).Value
+if ($OwnerSid -ne '' -and $expectedSid -cne $OwnerSid) { throw 'Credentials must match the account selected in FRP Pilot.' }
+if ($expectedSid -match '-(500|501|503|504)$') { throw 'Built-in accounts cannot own this task.' }
+$name=$account
+$domain=$null
+if ($account.Contains('\')) {
+    $parts=$account.Split('\',2)
+    $domain=$parts[0]; $name=$parts[1]
+} elseif (-not $account.Contains('@')) { $domain='.' }
 $ptr = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($credential.Password)
 $token = [IntPtr]::Zero
 try {
     $script:EnrollmentPhase='interactive-token'
     # Interactive token is used solely to authenticate identity and group
     # membership. It does not create a desktop session or task process.
-    if (-not [FrpEnrollment]::LogonUser($name,'.',$ptr,2,0,[ref]$token)) { throw 'Windows could not authenticate this local account.' }
-    $kind=0;$returned=0
-    if (-not [FrpEnrollment]::GetTokenInformation($token,18,[ref]$kind,4,[ref]$returned) -or $returned -ne 4 -or $kind -ne 1) { throw 'Account has a split/elevated token; dedicated standard account required.' }
-    if(-not [FrpEnrollment]::HasStandardGroupsAndIntegrity($token)){throw 'Account token includes an administrator group or is not medium integrity.'}
+    if (-not [FrpEnrollment]::LogonUser($name,$domain,$ptr,2,0,[ref]$token)) { throw 'Windows could not authenticate this account. Use the Windows password rather than a PIN.' }
     $identity = [Security.Principal.WindowsIdentity]::new($token)
     try {
         $sid = $identity.User.Value
-        if ($sid -cne $expectedSid -or $sid -notmatch '^S-1-5-21-(\d+-){3}\d+$' -or
-            $sid -match '-(500|501|503|504)$' -or
-            [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
-            @($identity.Groups | Where-Object { $_.Value -eq 'S-1-5-32-544' }).Count -ne 0) { throw 'Account is not an ordinary standard user.' }
+        if ($sid -cne $expectedSid -or $sid -match '-(500|501|503|504)$') { throw 'The authenticated account does not match the task owner.' }
     } finally { $identity.Dispose() }
-    $script:EnrollmentPhase='batch-token'
-    # Fail closed on policy denial. Never grant the right or edit policy.
-    $batchToken=[IntPtr]::Zero
-    if(-not [FrpEnrollment]::LogonUser($name,'.',$ptr,4,0,[ref]$batchToken)){
-        $code=[Runtime.InteropServices.Marshal]::GetLastWin32Error()
-        if($code -eq 1385){throw 'The selected account does not have effective Log on as a batch job permission. Ask the administrator to configure that exact account and verify no applicable deny.'}
-        throw "Windows batch logon preflight failed (Win32 $code)."
-    }
-    try {
-        $batchIdentity=[Security.Principal.WindowsIdentity]::new($batchToken)
-        try { if($batchIdentity.User.Value -cne $sid){throw 'Batch token identity mismatch.'} }
-        finally {$batchIdentity.Dispose()}
-        $batchKind=0;$batchReturned=0
-        if(-not [FrpEnrollment]::GetTokenInformation($batchToken,18,[ref]$batchKind,4,[ref]$batchReturned) -or $batchReturned -ne 4 -or $batchKind -ne 1){throw 'Batch token not standard.'}
-        if(-not [FrpEnrollment]::HasStandardGroupsAndIntegrity($batchToken)){throw 'Batch token includes an administrator group or is not medium integrity.'}
-    } finally {$null=[FrpEnrollment]::CloseHandle($batchToken)}
+    # TASK_RUNLEVEL_LUA below filters administrative membership. The daemon
+    # independently rejects elevated, enabled-admin and non-medium tokens.
+    # Do not require the raw LogonUser token itself to be a standard account:
+    # that incorrectly excluded ordinary UAC administrator desktop users.
     $script:EnrollmentPhase='profile'
     $profileKey = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\'+$sid
     $profile = [Environment]::ExpandEnvironmentVariables((Get-ItemPropertyValue -LiteralPath $profileKey -Name ProfileImagePath))
     $profile = [IO.Path]::GetFullPath($profile)
-    if ($profile -notmatch '^[A-Za-z]:\\' -or $profile -match '["\r\n]' -or -not (Test-Path -LiteralPath $profile -PathType Container)) { throw 'Initialize the dedicated account profile before enrollment.' }
+    if ($profile -notmatch '^[A-Za-z]:\\' -or $profile -match '["\r\n]' -or -not (Test-Path -LiteralPath $profile -PathType Container)) { throw 'Initialize this Windows account profile before enrollment.' }
     # The standard user's desktop must independently resolve this same
     # LocalAppData path. Redirected known folders are intentionally unsupported.
     $data = Join-Path $profile 'AppData\Local\io.frppilot.desktop\service'
@@ -285,7 +280,7 @@ try {
         } catch { throw 'Enrollment verification failed; registration preserved for administrator review, never blindly removed.' }
         throw 'Enrollment verification failed; exact disabled registration rolled back.'
     }
-    Write-Output 'Enrollment created disabled. Sign into the dedicated standard user and verify/activate from FRP Pilot startup settings.'
+    Write-Output 'Enrollment created disabled. Return to FRP Pilot to enable it for the next boot.'
 } finally {
     if ($token -ne [IntPtr]::Zero) { $null=[FrpEnrollment]::CloseHandle($token) }
     [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($ptr)

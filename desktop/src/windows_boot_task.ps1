@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory=$true)][string]$ExpectedSid,
     [string]$TestId = ''
 )
-# Compiled into the desktop. Standard-user task management only; registration
+# Compiled into the desktop. Unelevated same-user task management; registration
 # is performed explicitly by the protected administrative enrollment utility.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -20,9 +20,9 @@ $builtinAdmin = $sid -match '-(500|501|503|504)$'
 $whoami=Join-Path ([Environment]::SystemDirectory) 'whoami.exe'
 $groups=@(& $whoami /groups /fo csv /nh)
 if($LASTEXITCODE -ne 0){throw 'Cannot inspect actual user token groups.'}
-$hasAdminGroup = @($groups | Where-Object { $_ -match 'S-1-5-32-544(?:,|")' }).Count -ne 0
+$isElevated = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $mediumIntegrity = @($groups | Where-Object { $_ -match 'S-1-16-8192(?:,|")' }).Count -eq 1
-if (-not $sidMatch -or -not $ordinarySid -or $builtinAdmin -or $hasAdminGroup -or -not $mediumIntegrity) {
+if (-not $sidMatch -or -not $ordinarySid -or $builtinAdmin -or $isElevated -or -not $mediumIntegrity) {
     Write-Output ("FRP_TASK_IDENTITY match={0} ordinary={1} rid500={2}" -f $sidMatch.ToString().ToLowerInvariant(),$ordinarySid.ToString().ToLowerInvariant(),$builtinAdmin.ToString().ToLowerInvariant())
     throw 'Current non-built-in user identity does not match intended task owner.'
 }

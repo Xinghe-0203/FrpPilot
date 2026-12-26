@@ -1,7 +1,7 @@
-# Actual native Windows accessibility control invocation, disposable host only.
+﻿# Actual native Windows accessibility control invocation, disposable host only.
 # No DOM event injection, no direct native command invocation, no elevation.
 param([Parameter(Mandatory=$true)][int]$ProcessId,
-      [Parameter(Mandatory=$true)][ValidateSet('Inspect','Enable','Start','Stop','Remove')][string]$Action)
+      [Parameter(Mandatory=$true)][ValidateSet('Inspect','Enable','Remove')][string]$Action)
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
    $env:RUNNER_OS -ne 'Windows' -or $env:FRP_BOOT_FIXTURE_WORKER -ne '1'){throw 'Disposable dedicated standard user fixture only.'}
@@ -13,7 +13,8 @@ if($null -eq $process -or $process.ExecutablePath -ine $expectedExe -or
    (Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid).Sid -cne $identity.User.Value){throw 'Target GUI does not have expected installed image and same user identity.'}
 $windowFilter=[System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@(
     [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ProcessIdProperty,$ProcessId),
-    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'FRP Pilot · 系统启动设置')))
+    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Window),
+    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::IsOffscreenProperty,$false)))
 function Wait-Element($Root,$Scope,$Filter,[int]$Seconds) {
     $watch=[Diagnostics.Stopwatch]::StartNew()
     while($watch.Elapsed.TotalSeconds -lt $Seconds){
@@ -45,23 +46,19 @@ function Invoke-Visible($Element) {
 if($Action -eq 'Inspect'){
     $all=$window.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)
     if($all.Count -eq 0){Write-Output 'HOSTED_UIA_UNAVAILABLE no-accessibility-descendants';exit 31}
-    $null=Named '任务已禁用' 45
-    $null=Named '启用前：权限与运行说明'
+    if(-not $window.Current.Name.StartsWith('FRP Pilot')){throw 'Main dashboard window title not observed.'}
+    $null=Named '启动与后台运行' 45
+    $null=Named '已登记，未启用'
+    $null=Named '启用开机自启'
     Write-Output 'PASS actual native startup preferences accessible'
     exit 0
 }
 if($Action -eq 'Enable'){
-    $null=Named '任务已禁用' 45
-    $summary=Named '启用前：权限与运行说明'
-    $expand=$null
-    if($summary.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$expand)){
-        $typed=[System.Windows.Automation.ExpandCollapsePattern]$expand
-        if($typed.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed){$typed.Expand()}
-    }else{Invoke-Visible $summary}
-    $link=Named '确认并启用开机任务'
-    Invoke-Visible $link
+    $null=Named '启动与后台运行' 45
+    Invoke-Visible (Named '启用开机自启')
 }else{
-    $label=switch($Action){'Start'{'立即启动后台'}'Stop'{'停止当前后台'}'Remove'{'关闭开机任务'}}
-    Invoke-Visible (Named $label)
+    Invoke-Visible (Named '移除开机任务')
+    $null=Named '移除开机任务？'
+    Invoke-Visible (Named '确认停止并移除')
 }
 Write-Output "PASS actual native accessible control invoked: $Action (independent task/relay check follows)"

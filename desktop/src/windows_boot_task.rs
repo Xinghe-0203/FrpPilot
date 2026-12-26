@@ -17,6 +17,9 @@ const NORMAL_GUARD: &str = include_str!("windows_boot_guard.ps1");
 static MUTATION_UNCERTAIN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 use std::sync::atomic::Ordering;
+pub fn mutations_uncertain() -> bool {
+    MUTATION_UNCERTAIN.load(Ordering::Acquire)
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Status,
@@ -141,6 +144,16 @@ pub fn normal_task_exists() -> Result<bool, &'static str> {
 }
 
 fn direct(encoded: &str, mutating: bool) -> Result<Snapshot, &'static str> {
+    let result = direct_inner(encoded, mutating);
+    // A helper can commit before failing its final ownership/snapshot check.
+    // Any unsuccessful mutating response is ambiguous, not only a timeout.
+    if mutating && result.is_err() {
+        MUTATION_UNCERTAIN.store(true, Ordering::Release);
+    }
+    result
+}
+
+fn direct_inner(encoded: &str, mutating: bool) -> Result<Snapshot, &'static str> {
     let mut child = Command::new(powershell()?)
         .args([
             "-NoLogo",
@@ -250,4 +263,120 @@ pub fn call(
     // No encoded command or caller-controlled path is elevated. The dedicated
     // user can operate the task only through its assigned scheduler DACL.
     direct(&encoded, operation != Operation::Status)
+}
+
+/// Launch only the installed, byte-for-byte bundled enrollment utility.
+/// Windows owns both UAC and credential collection; no password crosses the UI.
+pub fn enroll(exe: &Path) -> Result<(), &'static str> {
+    if MUTATION_UNCERTAIN.load(Ordering::Acquire) {
+        return Err("上一次系统登记尚未确认结束，请重新打开程序并核对计划任务");
+    }
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+        UI::Shell::{
+            ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        },
+    };
+    // Resolve the machine install root from HKLM, never the caller's mutable
+    // ProgramFiles environment variable. A development/user-writable copy
+    // cannot turn this bridge into an elevated script launcher.
+    let program_files = windows_registry::LOCAL_MACHINE
+        .open(r"SOFTWARE\Microsoft\Windows\CurrentVersion")
+        .and_then(|key| key.get_string("ProgramFilesDir"))
+        .map_err(|_| "无法定位受保护的系统安装目录")?;
+    let expected_exe = PathBuf::from(program_files)
+        .join("FRP Pilot")
+        .join("frp-pilot.exe");
+    if std::fs::canonicalize(exe).ok() != std::fs::canonicalize(&expected_exe).ok()
+        || !expected_exe.is_file()
+    {
+        return Err("登录前开机启动需要使用安装到 Program Files 的完整安装包");
+    }
+    let script = exe
+        .parent()
+        .ok_or("程序安装目录无效")?
+        .join("boot-enrollment.ps1");
+    let expected = include_bytes!("../boot-enrollment.ps1");
+    // Deny write/delete sharing until the helper exits, so the verified
+    // script cannot be replaced between verification and the UAC launch.
+    let mut script_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&script)
+        .map_err(|_| "系统登记工具缺失或正在更新")?;
+    let mut actual = Vec::new();
+    (&mut script_lock)
+        .take(128 * 1024)
+        .read_to_end(&mut actual)
+        .map_err(|_| "无法验证系统登记工具")?;
+    if actual.as_slice() != expected.as_slice() {
+        return Err("请先安装新版完整安装包：系统登记工具缺失或版本不匹配");
+    }
+    let script_text = script.to_str().ok_or("系统登记工具路径无效")?;
+    if script_text.contains(['"', '\r', '\n']) {
+        return Err("系统登记工具路径无效");
+    }
+    let sid =
+        super::windows_privacy::current_sid_string().map_err(|_| "无法确认当前 Windows 用户")?;
+    if !sid
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'S' || b == b'-')
+    {
+        return Err("当前用户标识无效");
+    }
+    let parameters=format!("-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{script_text}\" -OwnerSid {sid}");
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
+    let file = wide(powershell()?.as_os_str());
+    let params = wide(std::ffi::OsStr::new(&parameters));
+    let verb = wide(std::ffi::OsStr::new("runas"));
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    struct ComApartment;
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+    if unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) } < 0 {
+        return Err("无法初始化 Windows 系统授权组件");
+    }
+    let _apartment = ComApartment;
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = 0; // SW_HIDE: UAC and Get-Credential remain system-owned dialogs.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        return Err("管理员授权已取消或系统无法启动登记工具");
+    }
+    if info.hProcess.is_null() {
+        MUTATION_UNCERTAIN.store(true, Ordering::Release);
+        return Err("系统登记工具未返回状态");
+    }
+    let result = unsafe { WaitForSingleObject(info.hProcess, 150_000) };
+    let mut exit = 1;
+    let success =
+        result == 0 && unsafe { GetExitCodeProcess(info.hProcess, &mut exit) } != 0 && exit == 0;
+    unsafe {
+        CloseHandle(info.hProcess);
+    }
+    if result != 0 {
+        // The elevated Windows credential dialog may still be open. Do not
+        // issue another registration or force-kill an administrator's helper.
+        MUTATION_UNCERTAIN.store(true, Ordering::Release);
+        return Err("系统登记仍未结束，请完成或取消 Windows 凭据框后重新打开程序核对");
+    }
+    if success {
+        Ok(())
+    } else {
+        MUTATION_UNCERTAIN.store(true, Ordering::Release);
+        Err("开机任务登记未完成：请核对 Windows 密码、批处理登录权限及安装位置")
+    }
 }

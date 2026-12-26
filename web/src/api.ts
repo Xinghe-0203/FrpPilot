@@ -2,6 +2,7 @@ export type Session = {
   csrf_token?: string;
   authenticated: boolean;
   setup_required: boolean;
+  desktop_session?: boolean;
 };
 export type Profile = {
   id: string;

@@ -1,0 +1,156 @@
+"""Desktop presentation and native-bridge contract regression using disposable data."""
+import json
+import os
+import sys
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from playwright.sync_api import sync_playwright, expect
+import browser_fixture as fixture
+
+
+BRIDGE = r"""
+(() => {
+  let state = {
+    platform: 'windows',
+    login: {supported:true,enabled:false},
+    boot: {supported:true,enabled:false,registered:false,running:false,state:'missing',requiresElevation:true},
+    busy:false
+  };
+  window.__FRP_PILOT_DESKTOP__ = {
+    platform:'windows', customTitlebar:true,
+    request: async (action, payload) => {
+      const calls=JSON.parse(sessionStorage.getItem('fixture-native-calls')||'[]');
+      calls.push({action,payload});
+      sessionStorage.setItem('fixture-native-calls',JSON.stringify(calls));
+      if (action==='set-login-startup') {
+        state.login.enabled=payload.enabled;
+        if(payload.enabled)state.boot.enabled=false;
+      }
+      if(action==='set-boot-startup') {
+        state.boot={...state.boot,enabled:payload.enabled,registered:true,state:'ready',requiresElevation:false,lastResult:'0x00000000'};
+        if(payload.enabled)state.login.enabled=false;
+      }
+      if(action==='remove-boot-startup') {
+        if(payload.confirmed!==true)throw new Error('Explicit confirmation required');
+        state.boot={...state.boot,enabled:false,registered:false,running:false,state:'missing',requiresElevation:true};
+      }
+      if(action==='reconnect') {
+        await window.__fixtureReconnect();
+        location.reload();
+        return {};
+      }
+      return structuredClone(state);
+    }
+  };
+})();
+"""
+
+
+class FixtureServer(fixture.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # Cancelling stale reads is expected browser behavior, including reload.
+        if not isinstance(sys.exception(), (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):
+            super().handle_error(request, client_address)
+
+
+def main():
+    server = FixtureServer(("127.0.0.1", 0), fixture.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}/"
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=os.getenv("CHROMIUM", "/usr/bin/chromium"), args=["--no-sandbox"])
+            web = browser.new_page(viewport={"width": 1280, "height": 820})
+            web.goto(url)
+            expect(web.get_by_role("heading", name="连接总览")).to_be_visible()
+            web.get_by_role("button", name="设置 / 关于").click()
+            expect(web.get_by_role("tab", name="安全", exact=True)).to_be_visible()
+            expect(web.get_by_role("button", name="退出登录", exact=True)).to_be_visible()
+            expect(web.get_by_role("button", name="启动设置", exact=True)).to_have_count(0)
+
+            # Even a desktop /health response cannot grant a browser desktop access.
+            fixture.desktop_mode = True
+            web.reload()
+            web.get_by_role("button", name="设置 / 关于").click()
+            web.get_by_role("tab", name="安全", exact=True).click()
+            expect(web.get_by_role("heading", name="管理员密码", exact=True)).to_be_visible()
+            expect(web.get_by_role("button", name="退出登录", exact=True)).to_be_visible()
+            expect(web.locator(".desktop-titlebar")).to_have_count(0)
+
+            native = browser.new_page(viewport={"width": 1280, "height": 820})
+            errors = []
+            native.on("pageerror", lambda error: errors.append(str(error)))
+
+            def session(route):
+                route.fulfill(status=200, content_type="application/json", body=json.dumps({
+                    "authenticated": fixture.authenticated,
+                    "csrf_token": "fixture-token" if fixture.authenticated else None,
+                    "setup_required": False,
+                    "desktop_session": fixture.authenticated,
+                }))
+
+            def reconnect():
+                fixture.authenticated = True
+
+            native.route("**/api/v1/session", session)
+            native.expose_function("__fixtureReconnect", reconnect)
+            native.add_init_script(BRIDGE)
+            native.add_init_script("""if(!sessionStorage.getItem('fixture-pending-consumed')) {window.__FRP_PILOT_PENDING_STARTUP__=true;sessionStorage.setItem('fixture-pending-consumed','1');}""")
+            native.goto(url)
+            # Native Finished may precede React's effect listener. The pending
+            # marker must open settings after mount without timing retries.
+            expect(native.get_by_role("heading", name="启动与后台运行", exact=True)).to_be_visible()
+            assert native.evaluate("window.__FRP_PILOT_PENDING_STARTUP__===undefined")
+            native.get_by_role("button", name="总览", exact=True).click()
+            expect(native.get_by_role("heading", name="连接总览")).to_be_visible()
+            expect(native.locator(".desktop-titlebar")).to_be_visible()
+            expect(native.get_by_role("button", name="退出登录", exact=True)).to_have_count(0)
+            expect(native.get_by_role("button", name="锁定界面", exact=True)).to_have_count(0)
+            count = len(browser.contexts[-1].pages)
+            native.get_by_role("button", name="启动设置", exact=True).click()
+            expect(native.get_by_role("heading", name="启动与后台运行", exact=True)).to_be_visible()
+            expect(native.get_by_role("tab", name="安全", exact=True)).to_have_count(0)
+            expect(native.get_by_label("当前密码", exact=True)).to_have_count(0)
+            native.get_by_role("button", name="启用登录自启", exact=True).click()
+            expect(native.get_by_role("button", name="关闭登录自启", exact=True)).to_be_visible()
+            native.get_by_role("button", name="授权并启用开机自启", exact=True).click()
+            expect(native.get_by_role("button", name="关闭开机自启", exact=True)).to_be_visible()
+            expect(native.get_by_role("button", name="启用登录自启", exact=True)).to_be_visible()
+            native.get_by_role("button", name="移除开机任务", exact=True).click()
+            expect(native.get_by_role("dialog", name="移除开机任务？", exact=True)).to_be_visible()
+            expect(native.get_by_text("连接可能短暂重连", exact=False)).to_be_visible()
+            native.get_by_role("button", name="取消", exact=True).click()
+            assert not native.evaluate("JSON.parse(sessionStorage.getItem('fixture-native-calls')).some(c=>c.action==='remove-boot-startup')")
+            native.get_by_role("button", name="移除开机任务", exact=True).click()
+            native.get_by_role("button", name="确认停止并移除", exact=True).click()
+            expect(native.get_by_role("dialog", name="移除开机任务？", exact=True)).to_have_count(0)
+            expect(native.get_by_role("button", name="移除开机任务", exact=True)).to_have_count(0)
+            assert len(browser.contexts[-1].pages) == count, "Startup settings must stay in the dashboard"
+
+            native.get_by_role("button", name="最小化", exact=True).click()
+            native.get_by_role("button", name="最大化或还原", exact=True).click()
+            native.get_by_role("button", name="关闭到托盘", exact=True).click()
+            actions = native.evaluate("JSON.parse(sessionStorage.getItem('fixture-native-calls')).map(c=>c.action)")
+            for action in ("get-startup", "set-login-startup", "set-boot-startup", "remove-boot-startup", "minimize", "toggle-maximize", "close"):
+                assert action in actions, (action, actions)
+            native.evaluate("window.dispatchEvent(new CustomEvent('frp-pilot:notification',{detail:{message:'已保存下载到本地目录',kind:'info'}}))")
+            expect(native.get_by_text("已保存下载到本地目录", exact=True)).to_be_visible()
+            native.get_by_role("button", name="关闭系统通知", exact=True).click()
+
+            native.get_by_role("tab", name="监控", exact=True).click()
+            expect(native.get_by_text("支持 HTTP 和 HTTPS，请填写实际 Dashboard 地址；默认 HTTP 可直接使用。", exact=True)).to_be_visible()
+            fixture.authenticated = False
+            native.wait_for_function("JSON.parse(sessionStorage.getItem('fixture-native-calls')||'[]').some(c=>c.action==='reconnect')", timeout=12000)
+            expect(native.get_by_role("heading", name="连接总览")).to_be_visible()
+            expect(native.get_by_label("管理员密码", exact=True)).to_have_count(0)
+            assert not errors, errors
+            browser.close()
+            print("PASS desktop private-session UI, web authentication, embedded startup switches, confirmed task removal, window bridge controls, native notices, HTTP guidance, automatic desktop reconnect")
+    finally:
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

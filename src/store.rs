@@ -509,11 +509,66 @@ mod win_privacy {
         }
         Ok(LocalAllocation(raw))
     }
+
+    fn background_elevation_allowed(elevated: bool, kind: i32) -> bool {
+        use windows_sys::Win32::Security::{TokenElevationTypeDefault, TokenElevationTypeLimited};
+        !elevated && (kind == TokenElevationTypeDefault || kind == TokenElevationTypeLimited)
+    }
+
+    fn background_admin_group_allowed(attributes: u32) -> bool {
+        use windows_sys::Win32::System::SystemServices::{
+            SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY,
+        };
+        attributes & SE_GROUP_USE_FOR_DENY_ONLY as u32 != 0
+            && attributes & SE_GROUP_ENABLED as u32 == 0
+    }
+
+    #[cfg(test)]
+    mod background_token_tests {
+        use super::*;
+        use windows_sys::Win32::Security::{
+            TokenElevationTypeDefault, TokenElevationTypeFull, TokenElevationTypeLimited,
+        };
+        use windows_sys::Win32::System::SystemServices::{
+            SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY,
+        };
+
+        #[test]
+        fn accepts_standard_and_filtered_admin_tokens_only() {
+            assert!(background_elevation_allowed(
+                false,
+                TokenElevationTypeDefault
+            ));
+            assert!(background_elevation_allowed(
+                false,
+                TokenElevationTypeLimited
+            ));
+            assert!(!background_elevation_allowed(false, TokenElevationTypeFull));
+            assert!(!background_elevation_allowed(
+                true,
+                TokenElevationTypeDefault
+            ));
+            assert!(!background_elevation_allowed(
+                true,
+                TokenElevationTypeLimited
+            ));
+            assert!(!background_elevation_allowed(false, 0));
+            assert!(background_admin_group_allowed(
+                SE_GROUP_USE_FOR_DENY_ONLY as u32
+            ));
+            assert!(!background_admin_group_allowed(SE_GROUP_ENABLED as u32));
+            assert!(!background_admin_group_allowed(0));
+            assert!(!background_admin_group_allowed(
+                (SE_GROUP_ENABLED | SE_GROUP_USE_FOR_DENY_ONLY) as u32
+            ));
+        }
+    }
+
     pub(super) fn verify_background_token() -> Result<()> {
         use windows_sys::Win32::Security::{
-            GetSidSubAuthority, GetSidSubAuthorityCount, SID_AND_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_GROUPS,
-            TOKEN_MANDATORY_LABEL, TokenElevation, TokenElevationType, TokenElevationTypeDefault,
-            TokenGroups, TokenIntegrityLevel, WinAccountAdministratorSid, WinLocalServiceSid,
+            GetSidSubAuthority, GetSidSubAuthorityCount, SID_AND_ATTRIBUTES, TOKEN_ELEVATION,
+            TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TokenElevation, TokenElevationType, TokenGroups,
+            TokenIntegrityLevel, WinAccountAdministratorSid, WinLocalServiceSid,
             WinNetworkServiceSid,
         };
         let current = CurrentSid::new()?;
@@ -556,21 +611,32 @@ mod win_privacy {
         if elevation.TokenIsElevated != 0 {
             bail!("background desktop refuses an elevated Windows token");
         }
-        // A dedicated standard account must not carry a linked/split admin
-        // token, even when the current half has medium integrity. Recheck
-        // this on every launch, including after account group changes.
+        // A normal administrator desktop runs with UAC's filtered, limited
+        // token. Accept that same unelevated identity for background startup;
+        // the linked full token is never requested or used.
+        // https://learn.microsoft.com/windows/win32/api/winnt/ne-winnt-token_elevation_type
         let mut kind = 0i32;
-        if unsafe { GetTokenInformation(token.0, TokenElevationType, (&mut kind as *mut i32).cast(), std::mem::size_of::<i32>() as u32, &mut returned) } == 0 || returned != std::mem::size_of::<i32>() as u32 {
+        if unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenElevationType,
+                (&mut kind as *mut i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+                &mut returned,
+            )
+        } == 0
+            || returned != std::mem::size_of::<i32>() as u32
+        {
             bail!("unable to verify background desktop token elevation");
         }
-        if kind != TokenElevationTypeDefault {
+        if !background_elevation_allowed(elevation.TokenIsElevated != 0, kind) {
             bail!("background desktop refuses an elevated Windows token");
         }
-        // Inspect every real group SID, including a deny-only Administrators
-        // group. CheckTokenMembership alone is insufficient for split tokens.
+        // Administrators membership is safe only when Windows marks it
+        // deny-only: such a SID cannot grant access or be re-enabled.
+        // https://learn.microsoft.com/windows/win32/secauthz/sid-attributes-in-an-access-token
         let mut groups_len = 0u32;
-        if unsafe { GetTokenInformation(token.0, TokenGroups, null_mut(), 0, &mut groups_len) }
-            != 0
+        if unsafe { GetTokenInformation(token.0, TokenGroups, null_mut(), 0, &mut groups_len) } != 0
             || std::io::Error::last_os_error().raw_os_error()
                 != Some(ERROR_INSUFFICIENT_BUFFER as i32)
             || groups_len < std::mem::size_of::<TOKEN_GROUPS>() as u32
@@ -595,7 +661,8 @@ mod win_privacy {
         let count = unsafe { (*header).GroupCount } as usize;
         let first = std::mem::offset_of!(TOKEN_GROUPS, Groups);
         if count > 4096
-            || first.checked_add(count.saturating_mul(std::mem::size_of::<SID_AND_ATTRIBUTES>()))
+            || first
+                .checked_add(count.saturating_mul(std::mem::size_of::<SID_AND_ATTRIBUTES>()))
                 .is_none_or(|end| end > groups_len as usize)
         {
             bail!("unable to verify background desktop token elevation");
@@ -604,7 +671,10 @@ mod win_privacy {
         let end = start + groups_len as usize;
         for i in 0..count {
             let entry = unsafe {
-                &*groups.as_ptr().cast::<u8>().add(first + i * std::mem::size_of::<SID_AND_ATTRIBUTES>())
+                &*groups
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(first + i * std::mem::size_of::<SID_AND_ATTRIBUTES>())
                     .cast::<SID_AND_ATTRIBUTES>()
             };
             let address = entry.Sid as usize;
@@ -612,12 +682,16 @@ mod win_privacy {
                 bail!("unable to verify background desktop token elevation");
             }
             let sub_count = unsafe { *entry.Sid.cast::<u8>().add(1) } as usize;
-            if address.checked_add(8 + sub_count * 4).is_none_or(|n| n > end)
+            if address
+                .checked_add(8 + sub_count * 4)
+                .is_none_or(|n| n > end)
                 || unsafe { IsValidSid(entry.Sid) } == 0
             {
                 bail!("unable to verify background desktop token elevation");
             }
-            if unsafe { IsWellKnownSid(entry.Sid, WinBuiltinAdministratorsSid) } != 0 {
+            if unsafe { IsWellKnownSid(entry.Sid, WinBuiltinAdministratorsSid) } != 0
+                && !background_admin_group_allowed(entry.Attributes)
+            {
                 bail!("background desktop refuses an elevated Windows token");
             }
         }

@@ -1253,8 +1253,6 @@ mod tests {
     #[test]
     fn rejects_unsafe_sources_and_explicit_credential_clear() {
         for url in [
-            "http://example.com:7500",
-            "http://localhost:7500",
             "https://user:pass@example.com",
             "https://example.com/path",
             "https://example.com/?query=x",
@@ -1262,6 +1260,8 @@ mod tests {
             assert!(normalized_url(url).is_err(), "{url}");
         }
         assert!(normalized_url("http://127.0.0.1:7500").is_ok());
+        assert!(normalized_url("http://localhost:7500").is_ok());
+        assert!(normalized_url("http://example.com:7500/metrics").is_ok());
         let mut initial = input("https://example.com");
         initial.username = Some("user".into());
         initial.password = Some("old".into());

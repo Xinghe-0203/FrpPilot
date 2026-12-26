@@ -28,7 +28,6 @@ import {
   X,
   Edit3,
   LogOut,
-  LockKeyhole,
   Check,
   Info,
   ChevronRight,
@@ -105,6 +104,7 @@ import {
   ProfileTelemetryPanel,
 } from "./telemetry-panels";
 import {usePageVisible,sameSnapshot} from "./hooks";
+import { DesktopTitlebar, StartupPanel, desktopBridge } from "./desktop";
 import "./styles.css";
 
 const nav = [
@@ -117,6 +117,13 @@ const nav = [
   ["settings", "设置 / 关于", Settings],
 ] as const;
 type Page = (typeof nav)[number][0];
+const settingsTabs = [
+  ["general", "常规", Sun],
+  ["monitor", "监控", Activity],
+  ["security", "安全", Shield],
+  ["backup", "备份与更新", CloudDownload],
+  ["about", "关于", Info],
+] as const;
 type EditorSelection={id?:string;input:Input;focusProxy?:string;revision?:string};
 const StableProfileEditor=React.memo(ProfileEditor);
 const LogLine=React.memo(function LogLine({timestamp,level,message}:Log){
@@ -128,6 +135,7 @@ const LogLine=React.memo(function LogLine({timestamp,level,message}:Log){
 });
 function App() {
   const foreground=usePageVisible();
+  const desktopReconnect=useRef(false);
   const [effects,setEffects]=useState(()=>localStorage.getItem("visualEffects")??"auto");
   const refreshSequence=useRef(0),authEpoch=useRef(0),actionLock=useRef(false);
   const metricDraftVersion=useRef(0);
@@ -225,6 +233,31 @@ function App() {
   const navToggle = useRef<HTMLButtonElement>(null),
     navClose = useRef<HTMLButtonElement>(null),
     logBox = useRef<HTMLDivElement>(null);
+  const openStartupSettings = useCallback(() => {
+    delete window.__FRP_PILOT_PENDING_STARTUP__;
+    setPage("settings"); setSettingsTab("general"); setMenu(false);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      document.getElementById("desktop-startup-settings")?.scrollIntoView({block:"start"});
+    }));
+  }, []);
+  useEffect(() => {
+    if (!desktopBridge()) return;
+    window.addEventListener("frp-pilot:open-startup", openStartupSettings);
+    if (window.__FRP_PILOT_PENDING_STARTUP__) openStartupSettings();
+    return () => window.removeEventListener("frp-pilot:open-startup", openStartupSettings);
+  }, [openStartupSettings]);
+  useEffect(() => {
+    if (session?.authenticated) { desktopReconnect.current=false; return; }
+    const bridge=desktopBridge();
+    if (!bridge || serviceMode!=="desktop" || desktopReconnect.current) return;
+    desktopReconnect.current=true;
+    void bridge.request("reconnect").catch(e => {
+      if (mounted.current) setAuthError("本机服务重新连接失败："+redactDiagnostic(String(e)));
+    });
+  }, [session?.authenticated, serviceMode]);
+  useEffect(() => {
+    if (session?.desktop_session && settingsTab==="security") setSettingsTab("general");
+  }, [session?.desktop_session, settingsTab]);
   useEffect(()=>{
     localStorage.setItem("visualEffects",effects);
     document.documentElement.dataset.effects=(effects==="reduced"||(effects==="auto"&&health?.mode==="desktop"))?"reduced":"full";
@@ -836,7 +869,7 @@ function App() {
     try {
       const text = safeLogText(visibleLogs);
       if (save) {
-        await exportText("frp-pilot-diagnostics.txt",text,health?.mode==="desktop");
+        await exportText("frp-pilot-diagnostics.txt",text,nativeDesktop);
       } else if (navigator.clipboard) {
         await navigator.clipboard.writeText(text);
       } else {
@@ -870,9 +903,13 @@ function App() {
     setMenu(false);
     setNotice(null);
   }
-  const desktopMode=serviceMode==="desktop"||health?.mode==="desktop";
+  const desktopMode=!!desktopBridge()&&(serviceMode==="desktop"||health?.mode==="desktop");
+  const desktopSession=session?.desktop_session===true;
+  const nativeDesktop=desktopSession&&!!desktopBridge();
+  const visibleSettingsTabs=settingsTabs.filter(([id])=>id!=="security"||!desktopSession);
   if (!session?.authenticated)
     return (
+      <><DesktopTitlebar />
       <div
         style={{
           minHeight: "100vh",
@@ -900,7 +937,7 @@ function App() {
           <p className="muted" style={{ margin: "7px 0 20px" }}>
             {session&&serviceMode
               ? desktopMode
-                ? "桌面管理会话已锁定或失效。点击重新连接，由本机程序安全建立会话，无需输入 Web 管理密码。不会停止已有 FRP 连接。"
+                ? "正在重新连接本机服务，无需输入管理密码。已有 FRP 连接继续在后台运行。"
                 : "使用管理服务的私有凭据登录。首次使用请查阅部署文档。"
               : "请稍候，正在验证会话状态和服务类型。"}
           </p>
@@ -909,8 +946,12 @@ function App() {
               {authError||modeError}
             </div>
           )}
-          {session&&serviceMode==="desktop" ? (
-            <a className="btn primary" href="./__native/reconnect">重新连接本机服务 <ChevronRight size={16}/></a>
+          {session&&desktopMode ? (
+            <Button kind="primary" onClick={() => {
+              const bridge=desktopBridge();
+              if(bridge) void bridge.request("reconnect").catch(e=>setAuthError(redactDiagnostic(String(e))));
+              else window.location.assign(new URL("./__native/reconnect",document.baseURI));
+            }}>重新连接本机服务 <ChevronRight size={16}/></Button>
           ) : session&&serviceMode ? (
             <form onSubmit={login}>
               <Field label="管理员密码">
@@ -933,8 +974,10 @@ function App() {
           )}
         </div>
       </div>
+      </>
     );
   return (
+    <><DesktopTitlebar />
     <div className="shell">
       <aside className={"sidebar " + (menu ? "open" : "")}>
         <div className="brand">
@@ -978,7 +1021,7 @@ function App() {
             </select>
           </div>
         )}
-        <div className="sidebar-shortcuts"><Button onClick={create}><Plus size={14}/>快速新建配置</Button>{health?.mode==="desktop"&&<a href="./__native/startup" className="btn"><Settings size={14}/>启动设置</a>}</div>
+        <div className="sidebar-shortcuts"><Button onClick={create}><Plus size={14}/>快速新建配置</Button>{desktopSession&&desktopBridge()&&<Button onClick={openStartupSettings}><Settings size={14}/>启动设置</Button>}</div>
         <div>
           <div className="nav-label">管理</div>
           <nav id="main-navigation" className="nav" aria-label="主导航">
@@ -1002,7 +1045,7 @@ function App() {
               style={{ gap: 5, fontSize: 11, fontWeight: 650 }}
             >
               <span className="dot" style={{ color: "var(--good)" }} />
-              管理会话
+              {desktopSession?"本机桌面":"管理会话"}
             </span>
             <span className="muted small">v{health?.version ?? "—"}</span>
           </div>
@@ -1061,10 +1104,10 @@ function App() {
                   <Moon size={17} />
                 )}
               </button>
-              <button
+              {!desktopSession&&<button
                 className="icon-btn"
-                aria-label={desktopMode?"锁定界面":"退出登录"}
-                title={desktopMode?"锁定界面（保留后台连接）":"退出登录"}
+                aria-label="退出登录"
+                title="退出登录"
                 disabled={!!working}
                 onClick={() =>
                   void action(
@@ -1073,12 +1116,12 @@ function App() {
                       await api("/logout", "POST");
                       resetSession();
                     },
-                    desktopMode?"界面已锁定":"已退出登录",
+                    "已退出登录",
                   )
                 }
               >
-                {desktopMode?<LockKeyhole size={16}/>:<LogOut size={16}/>}
-              </button>
+                <LogOut size={16}/>
+              </button>}
             </div>
           </div>
         </header>
@@ -1745,7 +1788,7 @@ function App() {
           <Card title="选择客户端" action={<div className="actions">{workspaceProfile&&<>
             <Button disabled={!!working||!workspaceProfile.enabled||["running","starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"start")}><Play size={15}/>启动客户端</Button>
             <Button disabled={!!working||!["running","starting","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void command(workspaceProfile,"stop")}><Square size={15}/>停止客户端</Button></>}<Button onClick={create}><Plus size={15}/>新建配置</Button></div>}><Field label="当前配置"><select value={workspaceProfile?.id??""} onChange={e=>setSelectedProfileId(e.target.value)}>{profileOptions}</select></Field></Card>
-          {workspaceProfile&&page==="config"&&<ConfigPage desktop={health?.mode==="desktop"} key={workspaceProfile.id} profile={workspaceProfile} runtime={rt(workspaceProfile)} onSaved={async()=>{void refresh();setProfileRevision(x=>x+1)}}/>}
+          {workspaceProfile&&page==="config"&&<ConfigPage desktop={nativeDesktop} key={workspaceProfile.id} profile={workspaceProfile} runtime={rt(workspaceProfile)} onSaved={async()=>{void refresh();setProfileRevision(x=>x+1)}}/>}
           {workspaceProfile&&page==="proxies"&&<Card title="代理工作区" subtitle="运行中修改代理需确认重启；转换状态期间禁止修改。">
             <div className="proxy-quick-add">{["tcp","udp","http","https","stcp","xtcp","sudp","tcpmux"].map(t=><Button key={t} disabled={!!working||["starting","stopping","restarting"].includes(rt(workspaceProfile)?.state??"")} onClick={()=>void edit(workspaceProfile,undefined,t)}><Plus size={15}/>{t.toUpperCase()}</Button>)}</div>
             <ProfileProxyManager key={workspaceProfile.id+"-"+profileRevision} id={workspaceProfile.id} runtime={rt(workspaceProfile)} globalBusy={!!working} onBusy={v=>setWorking(v?"proxy":"")} onRefresh={()=>refresh()} onEdit={name=>void edit(workspaceProfile,name)} onDelete={(name,revision)=>{if(!window.confirm("删除代理 "+name+"？"))return;void action("delete-proxy",async()=>{const p=await api<Profile>("/profiles/"+enc(workspaceProfile.id));if(p.revision!==revision)throw Error("配置已在其他窗口修改，请刷新并重新检查后操作。");const c=readConfig(p.config_toml??"");c.proxies=c.proxies.filter((q:any)=>q.name!==name);if(Array.isArray(c.start)){const prior=c.start;c.start=prior.filter((q:any)=>q!==name);if(prior.length&&!c.start.length)c.start=["__frp_pilot_no_proxy__"];}const outcome=await applyProfile(p.id,{name:p.name,version:p.version,enabled:p.enabled,auto_start:p.auto_start,config_toml:writeConfig(c)},revision);setProfileRevision(x=>x+1);if(outcome.includes("失败"))throw Error(outcome)},"代理已删除")}}/>
@@ -2100,15 +2143,7 @@ function App() {
               detail="调整界面外观、配置服务端统计来源，并查看软件信息。"
             />
             <div className="settings-tabs" role="tablist" aria-label="设置类别">
-              {(
-                [
-                  ["general", "常规", Sun],
-                  ["monitor", "监控", Activity],
-                  ["security", "安全", Shield],
-                  ["backup", "备份与更新", CloudDownload],
-                  ["about", "关于", Info],
-                ] as const
-              ).map(([id, label, Icon]) => (
+              {visibleSettingsTabs.map(([id, label, Icon]) => (
                 <button
                   role="tab"
                   aria-selected={settingsTab === id}
@@ -2117,13 +2152,7 @@ function App() {
                   aria-controls={"settings-panel-" + id}
                   onClick={() => setSettingsTab(id)}
                   onKeyDown={(e) => {
-                    const tabs = [
-                      "general",
-                      "monitor",
-                      "security",
-                      "backup",
-                      "about",
-                    ] as const;
+                    const tabs = visibleSettingsTabs.map(([key])=>key);
                     const i = tabs.indexOf(id);
                     if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
                       e.preventDefault();
@@ -2177,26 +2206,7 @@ function App() {
                 </div>
               </Card>
               <div style={{marginTop:16}}><Card title="界面性能" subtitle="减少额外阴影与渐变，适合虚拟机、远程桌面及低性能显卡；不影响后台连接。"><Field label="视觉效果"><select value={effects} onChange={e=>setEffects(e.target.value)}><option value="auto">自动（桌面减少效果）</option><option value="reduced">减少效果</option><option value="full">完整玻璃效果</option></select></Field></Card></div>
-              {health?.mode === "desktop" && (
-                <div style={{ marginTop: 16 }}>
-                  <Card
-                    title="桌面启动与存储"
-                    subtitle="使用本机系统设置管理真实启动登记、后台服务、托盘及数据目录。"
-                  >
-                    <div className="actions">
-                      <a className="btn" href="./__native/startup">
-                        启动与托盘设置
-                      </a>
-                      <a className="btn" href="./__native/data-dir">
-                        打开本地数据目录
-                      </a>
-                    </div>
-                    <p className="small muted" style={{ marginTop: 8 }}>
-                      {health.platform.toLowerCase()==="windows"?"Windows 支持登录后或登录前开机任务；请在本机设置中核对真实登记、后台状态，并明确停止后台连接。":"桌面模式支持登录后启动；Windows 登录前任务不适用于 Linux，Linux Web 版可使用系统服务。"}
-                    </p>
-                  </Card>
-                </div>
-              )}
+              {desktopSession && desktopBridge() && <StartupPanel active={page==="settings"&&settingsTab==="general"} />}
             </div>
             <div
               className="settings-tabpanel"
@@ -2236,11 +2246,11 @@ function App() {
                     <Field
                       label="Dashboard URL"
                       full
-                      help="使用安全受信任的地址，例如已启用 HTTPS 的服务器管理端点。"
+                      help="支持 HTTP 和 HTTPS，请填写实际 Dashboard 地址；默认 HTTP 可直接使用。"
                     >
                       <input
                         type="url"
-                        placeholder="https://frps.example.com:7500"
+                        placeholder="http://frps.example.com:7500"
                         value={metricConfig.server_url}
                         onChange={(e) => {metricDraftVersion.current++;
                           setMetricConfig({
@@ -2379,7 +2389,7 @@ function App() {
                 />
               </div>
             </div>
-            <div
+            {!desktopSession&&<div
               className="settings-tabpanel"
               role="tabpanel"
               id="settings-panel-security"
@@ -2474,7 +2484,7 @@ function App() {
                   </div>
                 </form>
               </Card>
-            </div>
+            </div>}
             <div
               className="settings-tabpanel settings-layout"
               role="tabpanel"
@@ -2482,8 +2492,8 @@ function App() {
               aria-labelledby="settings-tab-backup"
               hidden={settingsTab !== "backup"}
             >
-              <BackupPanel desktop={health?.mode==="desktop"} onImported={() => refresh()} />
-              <AppUpdatePanel desktop={health?.mode === "desktop"} />
+              <BackupPanel desktop={nativeDesktop} onImported={() => refresh()} />
+              <AppUpdatePanel desktop={nativeDesktop} />
             </div>
             <div
               className="settings-tabpanel"
@@ -2553,7 +2563,7 @@ function App() {
         {editor && (
           <StableProfileEditor
             initial={editor.input}
-            desktop={health?.mode==="desktop"}
+            desktop={nativeDesktop}
             focusProxy={editor.focusProxy}
             versions={installed}
             onClose={closeEditor}
@@ -2580,6 +2590,7 @@ function App() {
         )}
       </main>
     </div>
+    </>
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);

@@ -42,7 +42,9 @@ class VerifyTests(unittest.TestCase):
     def test_offline_closed(self):
         with socket.socket() as srv:
             srv.bind(("127.0.0.1", 0))
-            self.assertGreaterEqual(assert_offline("127.0.0.1", srv.getsockname()[1], .6), 3)
+            # Windows may spend the full connection timeout rejecting a bound
+            # but non-listening port. Allow three real probes on either OS.
+            self.assertGreaterEqual(assert_offline("127.0.0.1", srv.getsockname()[1], 4), 3)
 
     def test_strict_json(self):
         path = Mock()

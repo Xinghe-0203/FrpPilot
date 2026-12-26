@@ -520,6 +520,8 @@ def main():
         # Desktop mode deliberately delegates through native route, not WebKit downloads.
         desktop_mode=True
         native=browser.new_page(viewport={'width':1280,'height':800})
+        native.route('**/api/v1/session',lambda route:route.fulfill(status=200,content_type='application/json',body=json.dumps({'authenticated':True,'csrf_token':'fixture-token','setup_required':False,'desktop_session':True})))
+        native.add_init_script("""window.__FRP_PILOT_DESKTOP__={platform:'linux',customTitlebar:false,request:async()=>({platform:'linux',login:{supported:true,enabled:false},boot:{supported:false,enabled:false,registered:false,running:false,state:'unsupported',requiresElevation:false},busy:false})};""")
         intercepted=[]
         def intercept(route):
             intercepted.append(route.request.url);route.fulfill(status=204,body="")

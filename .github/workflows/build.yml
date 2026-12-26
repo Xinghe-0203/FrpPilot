@@ -36,6 +36,9 @@ jobs:
         run: |
           python -m unittest discover -s tests -p test_cold_boot_verifier.py
           python -m unittest discover -s tests -p test_qualification_manifest.py
+          python -m unittest discover -s tests -p test_platform_packaging.py
+          python -m unittest discover -s tests -p test_release_candidate.py
+          node --test desktop/tests/native_bridge.test.mjs
   windows-boot-environment:
     needs: preflight
     name: Windows boot environment (${{ matrix.runner }})
@@ -162,6 +165,7 @@ jobs:
           python tests/protocol_e2e.py --archive "$FRP_ARCHIVE" --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
           python tests/first_launch_e2e.py --archive "$FRP_ARCHIVE" --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
           python tests/desktop_reconnect_e2e.py --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
+          python tests/background_session_e2e.py --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
       - name: Explicit online core catalog and non-bundled core download (trusted main only)
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         shell: bash

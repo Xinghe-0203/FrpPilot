@@ -3,6 +3,8 @@
 /web/dist/
 /desktop/target/
 /desktop/node_modules/
+/desktop/binaries/*
+!/desktop/binaries/.gitkeep
 .env
 *.log
 *.local

@@ -1,5 +1,5 @@
-//! Native launcher. The authenticated loopback web service is the only application API.
-//! No frontend IPC, shell access or privileged commands are registered.
+//! Native launcher. Application data uses the authenticated loopback API;
+//! a fixed allowlist of native window/startup actions is scoped to its origin.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use rand::{distributions::Alphanumeric, Rng};
 use std::{
@@ -22,6 +22,7 @@ use tauri::{
 #[cfg(not(windows))]
 use tauri_plugin_autostart::ManagerExt;
 use url::Url;
+mod native_bridge;
 mod native_download;
 #[cfg(windows)]
 mod windows_background;
@@ -126,11 +127,14 @@ fn request_shutdown_with_code<R: tauri::Runtime>(app: &tauri::AppHandle<R>, code
             .unwrap()
             .as_ref()
             .is_some_and(|b| b.child.is_none());
-        let _ = w.set_title(if attached {
-            "FRP Pilot - 关闭界面，保留后台连接…"
-        } else {
-            "FRP Pilot - 正在安全停止连接…"
-        });
+        let _ = native_window_title(
+            &w,
+            if attached {
+                "FRP Pilot - 关闭界面，保留后台连接…"
+            } else {
+                "FRP Pilot - 正在安全停止连接…"
+            },
+        );
     }
     let app = app.clone();
     thread::spawn(move || {
@@ -193,82 +197,133 @@ fn owned_daemon_running<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
 }
 
 fn reconnect_reply(line: &str) -> Option<(String, String)> {
-    let mut parts = line.strip_prefix("FRP_PILOT_RECONNECT ")?.split_ascii_whitespace();
+    let mut parts = line
+        .strip_prefix("FRP_PILOT_RECONNECT ")?
+        .split_ascii_whitespace();
     let nonce = parts.next()?;
     let token = parts.next()?;
-    if nonce.len() != 32 || parts.next().is_some()
+    if nonce.len() != 32
+        || parts.next().is_some()
         || !nonce.bytes().all(|b| b.is_ascii_hexdigit())
-        || (token != "ERROR" && (token.len()!=64 || !token.bytes().all(|b| b.is_ascii_hexdigit()))) {
+        || (token != "ERROR"
+            && (token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit())))
+    {
         return None;
     }
     Some((nonce.to_owned(), token.to_owned()))
 }
 fn reconnect_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>, mut origin_url: Url) {
     let lifecycle = app.state::<ShutdownState>();
-    let Some(_flight) = OpeningGuard::try_acquire(&lifecycle.reconnecting) else { return; };
+    let Some(_flight) = OpeningGuard::try_acquire(&lifecycle.reconnecting) else {
+        return;
+    };
     // Serialize against every production path that replaces the Backend.
-    let Some(_transition) = OpeningGuard::try_acquire(&lifecycle.boot_transition) else { return; };
-    if !owned_daemon_running(app) { return; }
+    let Some(_transition) = OpeningGuard::try_acquire(&lifecycle.boot_transition) else {
+        return;
+    };
+    if !owned_daemon_running(app) {
+        return;
+    }
     let expected = origin_url.origin();
     let state = app.state::<Mutex<Option<Backend>>>();
-    let result: Result<(Url,Arc<()>), &'static str> = (|| {
+    let result: Result<(Url, Arc<()>), &'static str> = (|| {
         let mut guard = state.lock().map_err(|_| "本机服务繁忙")?;
         let backend = guard.as_mut().ok_or("本机服务不可用")?;
-        let identity=backend.identity.clone();
+        let identity = backend.identity.clone();
         #[cfg(windows)]
         if let Some(endpoint) = backend.background.clone() {
             drop(guard);
-            return endpoint.attach().map(|url|(url,identity));
+            return endpoint.attach().map(|url| (url, identity));
         }
-        if backend.origin.as_ref()!=Some(&expected) { return Err("本机服务地址已变化"); }
+        if backend.origin.as_ref() != Some(&expected) {
+            return Err("本机服务地址已变化");
+        }
         let rx = backend.reconnect.clone().ok_or("无法恢复桌面会话")?;
         let rx = rx.lock().map_err(|_| "本机服务繁忙")?;
         // After an ambiguous timeout, never enqueue another frame until the
         // exact previous request has been drained. A late token is discarded.
-        if let Some(old)=backend.reconnect_pending.as_ref() {
-            let mut drained=false;
-            while let Ok((reply,_))=rx.try_recv() {
-                if &reply==old { drained=true; break; }
+        if let Some(old) = backend.reconnect_pending.as_ref() {
+            let mut drained = false;
+            while let Ok((reply, _)) = rx.try_recv() {
+                if &reply == old {
+                    drained = true;
+                    break;
+                }
             }
-            if !drained { return Err("本机服务尚未回应上一次请求"); }
-            backend.reconnect_pending=None;
+            if !drained {
+                return Err("本机服务尚未回应上一次请求");
+            }
+            backend.reconnect_pending = None;
         }
         let nonce = format!("{:032x}", rand::random::<u128>());
-        let frame: [u8;32] = nonce.as_bytes().try_into().map_err(|_| "无法恢复桌面会话")?;
+        let frame: [u8; 32] = nonce
+            .as_bytes()
+            .try_into()
+            .map_err(|_| "无法恢复桌面会话")?;
         // Never perform OS pipe I/O on the state mutex or GUI thread.
-        backend.stdin.as_ref().ok_or("本机服务不可用")?.try_send(frame).map_err(|_| "本机服务恢复会话繁忙")?;
-        backend.reconnect_pending=Some(nonce.clone());
+        backend
+            .stdin
+            .as_ref()
+            .ok_or("本机服务不可用")?
+            .try_send(frame)
+            .map_err(|_| "本机服务恢复会话繁忙")?;
+        backend.reconnect_pending = Some(nonce.clone());
         drop(guard);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let (reply, token) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_| "本机服务恢复会话超时")?;
-            if reply != nonce { continue; }
+            let (reply, token) = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| "本机服务恢复会话超时")?;
+            if reply != nonce {
+                continue;
+            }
             // Avoid lock-order inversion: never acquire the backend mutex
             // while retaining the response lock.
             drop(rx);
-            let mut guard=state.lock().map_err(|_| "本机服务繁忙")?;
-            let current=guard.as_mut().ok_or("本机服务不可用")?;
-            if !Arc::ptr_eq(&current.identity,&identity) || current.origin.as_ref()!=Some(&expected) || current.reconnect_pending.as_deref()!=Some(nonce.as_str()){
+            let mut guard = state.lock().map_err(|_| "本机服务繁忙")?;
+            let current = guard.as_mut().ok_or("本机服务不可用")?;
+            if !Arc::ptr_eq(&current.identity, &identity)
+                || current.origin.as_ref() != Some(&expected)
+                || current.reconnect_pending.as_deref() != Some(nonce.as_str())
+            {
                 return Err("本机服务身份已变化");
             }
-            current.reconnect_pending=None;
+            current.reconnect_pending = None;
             drop(guard);
-            if token=="ERROR" { return Err("本机服务拒绝恢复会话，请稍后重试"); }
+            if token == "ERROR" {
+                return Err("本机服务拒绝恢复会话，请稍后重试");
+            }
             origin_url.set_path("/bootstrap");
             origin_url.set_query(None);
             origin_url.set_fragment(None);
             origin_url.query_pairs_mut().append_pair("token", &token);
-            return Ok((origin_url,identity));
+            return Ok((origin_url, identity));
         }
     })();
     if let Some(w) = app.get_webview_window("main") {
-        let current=|identity:&Arc<()>| state.lock().ok().and_then(|guard|guard.as_ref().map(|b|Arc::ptr_eq(&b.identity,identity))).unwrap_or(false);
+        let current = |identity: &Arc<()>| {
+            state
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|b| Arc::ptr_eq(&b.identity, identity)))
+                .unwrap_or(false)
+        };
         match result {
-            Ok((url,identity)) if url.origin() == expected && current(&identity) && owned_daemon_running(app) && current(&identity) => {
-                if w.navigate(url).is_err() { let _ = w.set_title("FRP Pilot - 会话恢复失败，请重试"); }
-                else { let _ = w.set_title("FRP Pilot"); }
+            Ok((url, identity))
+                if url.origin() == expected
+                    && current(&identity)
+                    && owned_daemon_running(app)
+                    && current(&identity) =>
+            {
+                if w.navigate(url).is_err() {
+                    let _ = native_window_title(&w, "FRP Pilot - 会话恢复失败，请重试");
+                } else {
+                    let _ = native_window_title(&w, "FRP Pilot");
+                }
             }
-            _ => { let _ = w.set_title("FRP Pilot - 会话恢复失败，请重试"); }
+            _ => {
+                let _ = native_window_title(&w, "FRP Pilot - 会话恢复失败，请重试");
+            }
         }
     }
 }
@@ -371,6 +426,10 @@ fn set_autostart<R: tauri::Runtime>(app: &tauri::AppHandle<R>, desired: bool) ->
     #[cfg(windows)]
     {
         if desired {
+            if windows_boot_task::mutations_uncertain() {
+                refresh_startup_tray(app);
+                return false;
+            }
             let clear = match windows_boot_task::normal_task_exists() {
                 Ok(false) => Ok(true),
                 Ok(true) => (|| {
@@ -387,7 +446,10 @@ fn set_autostart<R: tauri::Runtime>(app: &tauri::AppHandle<R>, desired: bool) ->
                         "",
                         false,
                     )?;
-                    Ok(!state.enabled && !state.active())
+                    // A disabled task cannot start at the next boot. Its
+                    // existing manager may finish normally; later GUI launches
+                    // safely attach to it instead of spawning another manager.
+                    Ok(!state.enabled)
                 })(),
                 Err(error) => Err(error),
             };
@@ -824,7 +886,9 @@ fn boot_operation<R: tauri::Runtime>(
             return Ok(false);
         }
         if prior.missing() {
-            return Err("请先由管理员运行系统安装目录中的计划任务登记工具，再登录独立标准用户启用任务");
+            return Err(
+                "请先由管理员运行系统安装目录中的计划任务登记工具，再登录独立标准用户启用任务",
+            );
         }
         let old_login = startup_enabled(app)?;
         if old_login && !set_autostart(app, false) {
@@ -972,9 +1036,16 @@ fn handle_boot_action<R: tauri::Runtime>(app: &tauri::AppHandle<R>, action: &'st
     let lifecycle = app.state::<ShutdownState>();
     let initial_window_busy = app.get_webview_window("startup").is_some()
         && app.get_webview_window("main").is_none()
-        && app.state::<Mutex<Option<Backend>>>().try_lock().map(|b| b.is_some()).unwrap_or(true);
-    if action != "refresh" && (lifecycle.starting.load(Ordering::Acquire)
-        || lifecycle.recovering.load(Ordering::Acquire) || initial_window_busy) {
+        && app
+            .state::<Mutex<Option<Backend>>>()
+            .try_lock()
+            .map(|b| b.is_some())
+            .unwrap_or(true);
+    if action != "refresh"
+        && (lifecycle.starting.load(Ordering::Acquire)
+            || lifecycle.recovering.load(Ordering::Acquire)
+            || initial_window_busy)
+    {
         if let Some(w) = app.get_webview_window("preferences") {
             let _ = w.eval("document.getElementById('boot-result').textContent='管理器正在启动或恢复，请等待界面就绪后刷新并操作。'");
         }
@@ -1031,12 +1102,131 @@ impl Drop for OpeningGuard<'_> {
 }
 
 fn open_startup_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    open_startup_window_internal(app, false);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        let _ = w.eval("window.__FRP_PILOT_PENDING_STARTUP__=true;window.dispatchEvent(new CustomEvent('frp-pilot:open-startup'))");
+    }
+}
+
+fn run_integrated_ui_smoke<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let Some(w) = app.get_webview_window("main") else {
+        request_shutdown_with_code(app, 7);
+        return;
+    };
+    let script = r#"(async()=>{
+      const fail=()=>location.replace('/__desktop_smoke_fail');
+      const bridge=window.__FRP_PILOT_DESKTOP__;
+      if(!bridge||typeof bridge.request!=='function')return fail();
+      const state=await bridge.request('get-startup');
+      if(state.platform!==bridge.platform||typeof state.login.enabled!=='boolean'||typeof state.boot.registered!=='boolean')return fail();
+      window.__FRP_PILOT_PENDING_STARTUP__=true;
+      window.dispatchEvent(new CustomEvent('frp-pilot:open-startup'));
+      const deadline=Date.now()+12000;
+      while(Date.now()<deadline){
+        const panel=document.querySelector('#desktop-startup-settings');
+        if(panel&&panel.getClientRects().length&&panel.textContent.includes('登录后启动')&&!panel.textContent.includes('正在读取系统启动状态'))break;
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
+      const panel=document.querySelector('#desktop-startup-settings');
+      if(!panel||!panel.getClientRects().length||!panel.textContent.includes('登录后启动'))return fail();
+      if(bridge.customTitlebar){
+        const bar=document.querySelector('.desktop-titlebar');
+        const minimize=bar?.querySelector('button[aria-label="最小化"]');
+        if(!bar?.getClientRects().length||!minimize)return fail();
+        minimize.click();
+        await new Promise(resolve=>setTimeout(resolve,300));
+        location.replace('/__desktop_integrated_minimized');
+      }else location.replace('/__desktop_integrated_ok');
+    })().catch(()=>location.replace('/__desktop_smoke_fail'));"#;
+    if w.eval(script).is_err() {
+        request_shutdown_with_code(app, 7);
+    }
+}
+
+fn native_window_title<R: tauri::Runtime>(
+    w: &tauri::WebviewWindow<R>,
+    title: &str,
+) -> Result<(), tauri::Error> {
+    w.set_title(title)?;
+    if w.label() == "main" && title != "FRP Pilot" {
+        let message = title.strip_prefix("FRP Pilot - ").unwrap_or(title);
+        let kind = if message.contains("失败") || message.contains("拒绝") {
+            "error"
+        } else {
+            "info"
+        };
+        let detail = serde_json::json!({"message":message,"kind":kind});
+        let _ = w.eval(&format!(
+            "window.dispatchEvent(new CustomEvent('frp-pilot:notification',{{detail:{detail}}}))"
+        ));
+    }
+    Ok(())
+}
+
+// Fixed-shape local diagnostics never contain tokens, credentials, paths,
+// profile names or raw daemon output. Bound the file so tray operation is cheap.
+fn write_desktop_diagnostic<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    event: &str,
+    success: bool,
+) {
+    if !matches!(
+        event,
+        "launch"
+            | "get-startup"
+            | "set-login-startup"
+            | "set-boot-startup"
+            | "remove-boot-startup"
+            | "open-data-dir"
+            | "minimize"
+            | "toggle-maximize"
+            | "close"
+            | "start-drag"
+            | "reconnect"
+    ) {
+        return;
+    }
+    let Ok(root) = app.path().app_local_data_dir() else {
+        return;
+    };
+    let path = root.join("desktop-diagnostics.jsonl");
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return;
+            }
+        }
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        if file.metadata().is_ok_and(|m| m.len() > 256 * 1024) {
+            let _ = file.set_len(0);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let record = serde_json::json!({"time":now,"event":event,"success":success});
+        let _ = writeln!(file, "{record}");
+    }
 }
 
 fn open_startup_window_internal<R: tauri::Runtime>(app: &tauri::AppHandle<R>, test: bool) {
-    if app.state::<ShutdownState>().preferences_opening
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+    if app
+        .state::<ShutdownState>()
+        .preferences_opening
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
         return;
     }
     let app = app.clone();
@@ -1285,13 +1475,15 @@ fn launch(data_dir: &Path, smoke_test: bool) -> Result<(Backend, Url), Box<dyn s
     }
     let mut child = cmd.spawn()?;
     let mut private_stdin = child.stdin.take().ok_or("missing service stdin")?;
-    let (stdin_tx, stdin_rx) = mpsc::sync_channel::<[u8;32]>(1);
+    let (stdin_tx, stdin_rx) = mpsc::sync_channel::<[u8; 32]>(1);
     thread::spawn(move || {
-        let mut usable=true;
-        while let Ok(frame)=stdin_rx.recv() {
+        let mut usable = true;
+        while let Ok(frame) = stdin_rx.recv() {
             // Preserve the child's lifetime on a reconnect write error; only
             // destruction of the sender requests normal EOF shutdown.
-            if usable && private_stdin.write_all(&frame).is_err() { usable=false; }
+            if usable && private_stdin.write_all(&frame).is_err() {
+                usable = false;
+            }
         }
     });
     let stdout = child.stdout.take().ok_or("missing service stdout")?;
@@ -1356,7 +1548,7 @@ fn launch(data_dir: &Path, smoke_test: bool) -> Result<(Backend, Url), Box<dyn s
             return Err(std::io::Error::other(format!("本机服务未就绪：{recent}")).into());
         }
     };
-    backend.origin=Some(url.origin());
+    backend.origin = Some(url.origin());
     url.set_path("/bootstrap");
     url.query_pairs_mut().append_pair("token", &token);
     Ok((backend, url))
@@ -1449,7 +1641,8 @@ fn main() {
     let boot_test_id = String::new();
     let boot_attach_test = !boot_test_id.is_empty();
     let normal_boot_attach_test = boot_test_id == "normal";
-    if boot_attach_test && !normal_boot_attach_test
+    if boot_attach_test
+        && !normal_boot_attach_test
         && (boot_test_id.len() != 32
             || !boot_test_id
                 .bytes()
@@ -1502,7 +1695,7 @@ fn main() {
                     };
                     let result = set_autostart(&app, false);
                     if let Some(w) = app.get_webview_window("main") {
-                        let _ = w.set_title(if result { "FRP Pilot" } else { "FRP Pilot - 自动启动设置失败" });
+                        let _ = native_window_title(&w, if result { "FRP Pilot" } else { "FRP Pilot - 自动启动设置失败" });
                     }
                 });
                 return;
@@ -1558,7 +1751,7 @@ fn main() {
                     .title("FRP Pilot")
                     .inner_size(640.0, 400.0)
                     .resizable(false)
-                    .visible(!tray_only)
+                    .visible(false)
                     .build()?;
             let show = MenuItemBuilder::with_id("show", "打开 FRP Pilot").build(app)?;
             let quit = MenuItemBuilder::with_id("quit", "退出（停止连接）").build(app)?;
@@ -1586,7 +1779,7 @@ fn main() {
                             lifecycle.boot_transition.store(false, Ordering::Release);
                             let _ = login.set_checked(startup_enabled(&app).unwrap_or(false));
                             if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.set_title(if result {"FRP Pilot"} else {"FRP Pilot - 自动启动设置失败"});
+                                let _ = native_window_title(&w, if result {"FRP Pilot"} else {"FRP Pilot - 自动启动设置失败"});
                             }
                         });
                     }
@@ -1615,13 +1808,14 @@ fn main() {
                 let (backend, url) = match launched {
                     Ok(value) => value,
                     Err(error) => {
+                        write_desktop_diagnostic(&handle,"launch",false);
                         handle
                             .state::<ShutdownState>()
                             .starting
                             .store(false, Ordering::Release);
                         // Startup page explains retry; there is no leaked path or secret.
                         let message: String = error.to_string().chars().take(180).collect();
-                        let _ = startup.set_title(&format!("FRP Pilot - 启动失败：{message}"));
+                        let _ = native_window_title(&startup, &format!("FRP Pilot - 启动失败：{message}"));
                         let _ = startup.show();
                         if test || recovery_test || boot_attach_test {
                             eprintln!("Installed desktop launch failure: {message}");
@@ -1630,6 +1824,7 @@ fn main() {
                         return;
                     }
                 };
+                write_desktop_diagnostic(&handle,"launch",true);
                 let attached_background = backend.child.is_none();
                 if boot_attach_test && !attached_background {
                     handle.state::<ShutdownState>().starting.store(false, Ordering::Release);
@@ -1668,6 +1863,7 @@ fn main() {
                 }
                 let recovery_fixture = if recovery_test { Some((dir.clone(), url.port().unwrap())) } else { None };
                 let expected_origin = url.origin();
+                let bridge_script = native_bridge::script(&expected_origin);
                 let allow_origin = expected_origin.clone();
                 let download_root = dir.clone();
                 let h = handle.clone();
@@ -1680,9 +1876,12 @@ fn main() {
                         .title("FRP Pilot")
                         .inner_size(1280.0, 820.0)
                         .min_inner_size(860.0, 560.0)
-                        .visible(!tray_only)
+                        .decorations(!cfg!(windows))
+                        .initialization_script(&bridge_script)
+                        .visible(false)
                         .on_navigation(move |next| {
                             if next.origin() != allow_origin { return false; }
+                            if native_bridge::navigate(&navigation_app,next,&allow_origin){return false;}
                             if native_download::download_navigation(next) {
                                 let Some((url, kind)) = native_download::request_url(next, &allow_origin) else { return false; };
                                 if saving.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
@@ -1698,7 +1897,7 @@ fn main() {
                                     let result = (|| {
                                         if !owned_daemon_running(&app) { return Err("本地服务已停止"); }
                                         let w = app.get_webview_window("main").ok_or("下载窗口已关闭")?;
-                                        let _ = w.set_title("FRP Pilot - 正在安全保存附件…");
+                                        let _ = native_window_title(&w, "FRP Pilot - 正在安全保存附件…");
                                         let cookies = w.cookies_for_url(url.clone()).map_err(|_| "无法读取本地会话")?;
                                         let cookie = native_download::session_header(cookies.iter().map(|c| (c.name(), c.value())))
                                             .ok_or("本地会话已失效，请重新登录")?;
@@ -1713,7 +1912,7 @@ fn main() {
                                             Ok(_) => "FRP Pilot - 已保存至本地数据目录/downloads".to_owned(),
                                             Err(reason) => format!("FRP Pilot - {reason}"),
                                         };
-                                        let _ = w.set_title(&title);
+                                        let _ = native_window_title(&w, &title);
                                     }
                                     if test {
                                         let verified = result.as_ref().is_ok_and(|p| {
@@ -1728,7 +1927,7 @@ fn main() {
                                                 let _ = std::fs::remove_file(&p);
                                                 if let Some(parent) = p.parent() { let _ = std::fs::remove_dir(parent); }
                                             }
-                                            open_startup_window_internal(&app, true);
+                                            run_integrated_ui_smoke(&app);
                                         } else {
                                             if let Err(reason) = result {
                                                 eprintln!("Native direct attachment failed: {reason}");
@@ -1754,6 +1953,20 @@ fn main() {
                             if next.path() == "/__native/data-dir" && next.query().is_none() && next.fragment().is_none() {
                                 let app = navigation_app.clone();
                                 thread::spawn(move || open_data_dir(&app));
+                                return false;
+                            }
+                            if test && matches!(next.path(),"/__desktop_integrated_minimized"|"/__desktop_integrated_ok") && next.query().is_none() && next.fragment().is_none(){
+                                let minimized=next.path()=="/__desktop_integrated_minimized";
+                                let app=navigation_app.clone();
+                                thread::spawn(move||{
+                                    let Some(w)=app.get_webview_window("main") else{request_shutdown_with_code(&app,7);return;};
+                                    if app.get_webview_window("preferences").is_some() || (minimized&&!w.is_minimized().unwrap_or(false)) {
+                                        request_shutdown_with_code(&app,7);return;
+                                    }
+                                    let _=w.unminimize();let _=w.show();let _=w.set_focus();
+                                    eprintln!("Integrated native bridge, startup panel and platform window controls verified");
+                                    open_startup_window_internal(&app,true);
+                                });
                                 return false;
                             }
                             if boot_attach_test && next.path() == "/__desktop_boot_attach_ok" && next.query().is_none() && next.fragment().is_none() {
@@ -1805,6 +2018,11 @@ fn main() {
                             }
                         })
                         .on_page_load(move |w, event| {
+                            if event.event() == tauri::webview::PageLoadEvent::Finished
+                                && event.url().origin() == expected_origin && event.url().path() == "/" {
+                                if !tray_only {let _=w.show();let _=w.set_focus();}
+                                if open_settings {let _=w.eval("window.__FRP_PILOT_PENDING_STARTUP__=true;window.dispatchEvent(new CustomEvent('frp-pilot:open-startup'))");}
+                            }
                             if (test || recovery_test || boot_attach_test)
                                 && event.event() == tauri::webview::PageLoadEvent::Finished
                                 && event.url().origin() == expected_origin
@@ -1821,19 +2039,12 @@ fn main() {
                                   const fail = () => location.replace('/__desktop_smoke_fail');
                                   const deadline = Date.now() + 25000;
                                   (async () => {
-                                    // Explicit reconnect must restore only the management
-                                    // window, never restart the manager. This runs in the
-                                    // isolated native smoke fixture, not the production UI.
-                                    const reconnectStage = sessionStorage.getItem('frp-smoke-reconnect');
+                                    // The native bridge automatically restores only the
+                                    // management session, never the running manager.
+                                    let reconnectStage = sessionStorage.getItem('frp-smoke-reconnect');
                                     if (reconnectStage === 'locked') {
-                                      while (!document.querySelector('a[href="./__native/reconnect"]') && Date.now() < deadline) {
-                                        await new Promise(resolve => setTimeout(resolve, 100));
-                                      }
-                                      const link = document.querySelector('a[href="./__native/reconnect"]');
-                                      if (!link || document.querySelector('#root .shell')) return fail();
                                       sessionStorage.setItem('frp-smoke-reconnect','recovered');
-                                      link.click();
-                                      return;
+                                      reconnectStage = 'recovered';
                                     }
                                     while (!document.querySelector('#root .shell') && Date.now() < deadline) {
                                       await new Promise(resolve => setTimeout(resolve, 200));
@@ -1967,7 +2178,7 @@ fn main() {
                             let state = h.state::<Mutex<Option<Backend>>>();
                             let backend = state.lock().unwrap().take();
                             drop(backend);
-                            let _ = startup.set_title("FRP Pilot - 界面启动失败");
+                            let _ = native_window_title(&startup, "FRP Pilot - 界面启动失败");
                             let _ = startup.show();
                             if test || recovery_test || boot_attach_test {
                                 h.exit(3);
@@ -2035,10 +2246,16 @@ mod tests {
     fn reconnect_reply_accepts_only_exact_private_protocol_frame() {
         let nonce = "a".repeat(32);
         let token = "b".repeat(64);
-        assert_eq!(reconnect_reply(&format!("FRP_PILOT_RECONNECT {nonce} {token}")), Some((nonce.clone(), token.clone())));
+        assert_eq!(
+            reconnect_reply(&format!("FRP_PILOT_RECONNECT {nonce} {token}")),
+            Some((nonce.clone(), token.clone()))
+        );
         assert!(reconnect_reply(&format!("FRP_PILOT_RECONNECT {nonce} {token} extra")).is_none());
         assert!(reconnect_reply(&format!("FRP_PILOT_RECONNECT {nonce} x")).is_none());
-        assert_eq!(reconnect_reply(&format!("FRP_PILOT_RECONNECT {nonce} ERROR")), Some((nonce.clone(), "ERROR".into())));
+        assert_eq!(
+            reconnect_reply(&format!("FRP_PILOT_RECONNECT {nonce} ERROR")),
+            Some((nonce.clone(), "ERROR".into()))
+        );
         assert!(reconnect_reply(&format!("FRP_PILOT_READY {nonce} {token}")).is_none());
     }
 

@@ -290,7 +290,7 @@ def main():
             script=Path(__file__).with_name("windows_gui_activation.ps1")
             result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",str(script),"-ProcessId",str(pid),"-Action",operation],capture_output=True,text=True,timeout=110)
             for line in result.stdout.splitlines():
-                if re.fullmatch(r"PASS actual native (startup preferences accessible|accessible control invoked: (Enable|Start|Stop|Remove) \(independent task/relay check follows\))",line) or re.fullmatch(r"HOSTED_UIA_UNAVAILABLE (window-not-accessible|no-accessibility-descendants)",line):
+                if re.fullmatch(r"PASS actual native (startup preferences accessible|accessible control invoked: (Enable|Remove) \(independent task/relay check follows\))",line) or re.fullmatch(r"HOSTED_UIA_UNAVAILABLE (window-not-accessible|no-accessibility-descendants)",line):
                     print(line,flush=True)
             if operation=="Inspect" and result.returncode==31:
                 return False
@@ -465,28 +465,23 @@ def main():
                     assert scheduler("Status")["state"]=="disabled","Manual manager unexpectedly activated task"
                     access=click_native(gui_pid,"Inspect")
                     if access:
-                        before_gui_enable=int(time.time()*1000)
                         click_native(gui_pid,"Enable")
-                        d=wait_scheduled_descriptor(service,scheduler,before_gui_enable)
+                        # The embedded toggle changes the next-boot registration
+                        # without handing off or interrupting the current manager.
+                        enabled=scheduler("Status")
+                        assert enabled["enabled"] and enabled["instances"]==0
+                        assert current_gui()==gui_pid,"Registration-only toggle restarted the current GUI"
                         eventually(forward,timeout=60)
-                        assert scheduler("Status")["state"]=="running"
-                        # The real application can restart after switching
-                        # ownership. Re-open via the ordinary user-facing route.
-                        prior_gui=gui_pid
-                        eventually(lambda: (pid if (pid:=current_gui()) and pid!=prior_gui else 0),timeout=60)
-                        gui_pid=open_settings_native()
-                        click_native(gui_pid,"Stop")
-                        eventually(task_stopped,timeout=60)
+                        quit_native()
                         eventually(lambda:not forward(),timeout=40)
                         eventually(lambda:not (service/"desktop-endpoint.json").exists(),timeout=40)
-                        assert scheduler("Status")["enabled"],"GUI stop removed next-boot intent"
-                        gui_pid=open_settings_native()
+                        # Direct scheduler stop/start was independently verified
+                        # above. Start the registered task, then use the real GUI
+                        # to attach and explicitly confirm its removal.
                         before_gui_start=int(time.time()*1000)
-                        click_native(gui_pid,"Start")
+                        scheduler("Start")
                         d=wait_scheduled_descriptor(service,scheduler,before_gui_start)
                         eventually(forward,timeout=60)
-                        prior_gui=gui_pid
-                        eventually(lambda: (pid if (pid:=current_gui()) and pid!=prior_gui else 0),timeout=60)
                         gui_pid=open_settings_native()
                         click_native(gui_pid,"Remove")
                         eventually(lambda:scheduler("Status")["state"]=="missing",timeout=60)
@@ -496,7 +491,7 @@ def main():
                         eventually(lambda: (pid if (pid:=current_gui()) and pid!=prior_gui else 0),timeout=60)
                         quit_native()
                         eventually(lambda:not forward(),timeout=40)
-                        print("PASS native GUI consent/enable manual-to-task handoff, actual relay, stop/start/remove and manual shutdown",flush=True)
+                        print("PASS native embedded GUI registration-only enable without interruption, actual task attachment, confirmed removal and manual shutdown",flush=True)
                     else:
                         # Accessibility provider unavailable on this hosted
                         # desktop. No action was invoked; direct verified task

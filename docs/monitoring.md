@@ -33,7 +33,8 @@ enablePrometheus = true
 
 - Dashboard 凭据与 frpc 的 `auth.token` 无关，不应复用。
 - 管理器与 FRPS 同设备时，可以使用 `http://127.0.0.1:7500` 或 `http://127.0.0.1:7500/metrics`。
-- 远程服务器应通过可信 HTTPS 反向代理或受保护的管理链接访问。FRP Pilot 不允许向非回环地址发送明文 HTTP Dashboard 凭据，也不会跟随重定向或关闭 HTTPS 证书校验。
+- 本机、局域网及远程 Dashboard 均支持 HTTP 和 HTTPS，例如 `http://frps.example.net:7500`。请填写 Dashboard 实际使用的协议；程序保留指定的 HTTP/HTTPS，不会自动升级协议，也不需要修改现有 Dashboard。HTTP 会以明文传输监控数据与 Dashboard 凭据，适合可信网络或已保护的管理链路；HTTPS 仍校验证书。
+- 监控请求由管理后台直接发出，因此 HTTPS 管理页面也能读取已配置的 HTTP Dashboard，不受浏览器混合内容限制。程序不跟随重定向，也不通过系统代理转发 Dashboard 凭据。
 - URL 不允许包含账号密码、查询字符串或片段；管理凭据保存在本地私有配置中，不通过设置接口回传密码。不要公开暴露 Dashboard 到互联网。
 - 单独的 Prometheus 端点如果没有 FRPS V2 Dashboard API，只能用于读取独立的原始指标，不能核实配置归属。多服务器模式要求同一受控 Dashboard origin 同时提供 `/metrics` 和 `/api/v2/proxies`。归属接口以 FRP v0.72.1 实际实现为基准；其他版本是否兼容需以实际结果为准。
 
@@ -65,6 +66,13 @@ remotePort = 18080
 - 修改监控源 URL 后，如此前存有密码，必须明确填写新凭据或清除认证，避免将旧服务器密码误发给新服务器。删除监控源之前须解绑所有配置；删除配置时会同时清除其绑定。
 
 老的全局 `/metrics` 视图仍作为单一 FRPS 的原始代理序列监控，不等于多服务器配置归属统计。
+
+### 无法获取数据时
+
+- 连接失败：核对 URL 协议、主机和端口。仅提供 HTTP 的 Dashboard 应填写 `http://`；改成 `https://` 不会使服务器自动支持 TLS。
+- HTTP 401/403：核对 Dashboard 用户名、密码和访问控制，不要填写 frpc 的 Token。
+- HTTP 404 或没有 FRP 指标：确认 `enablePrometheus = true`，且指定 origin 上的 `/metrics` 可用。登录 Dashboard 成功不等于 Prometheus 已启用。
+- 归属接口不可用：全局原始指标与配置归属是不同能力。按配置统计还需要同一 origin 上兼容的 `/api/v2/proxies`；不兼容时显示不可用，不把未知流量当作零。
 
 ## 4. 流量数值分别代表什么
 
@@ -112,6 +120,8 @@ python tests/loopback_e2e.py --pilot target/release/frp-pilot
 FRP_TEST_FRPC=/path/to/verified/frpc FRP_TEST_FRPS=/path/to/verified/frps \
   cargo test telemetry::tests::two_frps_real_isolated_deltas -- --ignored --nocapture
 ```
+
+普通 Rust 测试还使用本地 HTTP 替身验证非回环域名的 HTTP 配置、Basic 认证、协议保留、禁止重定向及响应体上限；不访问用户 Dashboard。
 
 ## 上游参考
 

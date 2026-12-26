@@ -1,0 +1,89 @@
+name: Publish qualified prerelease
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full current main commit SHA; must have successful native qualification and security audit
+        required: true
+        type: string
+      version:
+        description: Package version without v (for example 1.0.1); publishes a prerelease only
+        required: true
+        default: '1.0.1'
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: qualified-prerelease-main
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'Xinghe-0203/FrpPilot' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      bundle_id: ${{ steps.bundle.outputs.artifact-id }}
+      provenance_sha256: ${{ steps.verify.outputs.provenance_sha256 }}
+    steps:
+      - name: Validate exact current main request before checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          PACKAGE_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PACKAGE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$GITHUB_SHA" = "$EXPECTED_SHA"
+          test "$(gh api --hostname github.com "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$EXPECTED_SHA"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # official v4
+        with:
+          ref: ${{ inputs.expected_sha }}
+          persist-credentials: false
+      - name: Test release provenance boundaries
+        run: python -m unittest discover -s tests -p test_release_candidate.py
+      - name: Verify same-commit main runs and exact qualified artifact bytes
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          PACKAGE_VERSION: ${{ inputs.version }}
+        run: python packaging/release_candidate.py prepare --output release-bundle
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # official v4
+        id: bundle
+        with:
+          name: verified-prerelease-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-bundle/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # official v4
+        with:
+          ref: ${{ inputs.expected_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # official v4
+        with:
+          artifact-ids: ${{ needs.verify.outputs.bundle_id }}
+          path: release-bundle
+          merge-multiple: true
+      - name: Recheck main, verify draft uploads, and publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          PACKAGE_VERSION: ${{ inputs.version }}
+          PROVENANCE_SHA256: ${{ needs.verify.outputs.provenance_sha256 }}
+        run: python packaging/release_candidate.py publish --output release-bundle

@@ -1,5 +1,7 @@
 # Browser UI checks
 
+After building the frontend, run `CHROMIUM=/path/to/chromium python tests/browser_desktop.py` for the disposable desktop bridge contract checks: desktop private-session presentation, browser password protection, embedded startup switches, custom window controls and automatic native session recovery. This uses a test bridge and verifies no actual system startup registration.
+
 After `npm ci && npm run build`, run `CHROMIUM=/path/to/chromium python tests/browser_fixture.py` with Python Playwright installed. Contract fixture runs only in memory, tests the reverse-proxy subpath, and never talks to a real FRP host.
 
 For actual API smoke testing, create an isolated disposable FRP Pilot data directory and service bound to loopback, then set `PILOT_URL`, `PILOT_PASSWORD`, `CHROMIUM` and optionally `SCREENSHOT_DIR` before running `python tests/browser_live.py`. This creates and deletes a disposable configuration, captures actual app screenshots, and does not start the proxy. Do not point it at a production service or use personal credentials. It does not establish real forwarding.

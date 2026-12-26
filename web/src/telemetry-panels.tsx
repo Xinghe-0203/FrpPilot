@@ -141,14 +141,14 @@ function SourceEditor({
           <Field
             label="FRPS Dashboard 地址"
             full
-            help="远程监控源需要 HTTPS。仅允许您有权访问的 FRPS 统计接口。"
+            help="支持 HTTP 和 HTTPS，填写 FRPS Dashboard 实际使用的地址。"
           >
             <input
               type="url"
               required
               value={url}
               onChange={(e) => setUrl(e.target.value)}
-              placeholder="https://frps.example.com:7500"
+              placeholder="http://frps.example.com:7500"
               maxLength={2048}
             />
           </Field>
