@@ -132,28 +132,26 @@ if ($OwnerSid -ne '') {
 }
 if ($null -eq $credential) { throw 'Enrollment cancelled.' }
 $account = $credential.UserName
-$machine=[Environment]::MachineName
-if ($account -match '[\r\n\x00]' -or $account.Length -gt 256) { throw 'Invalid Windows account.' }
-$expectedSid=[Security.Principal.NTAccount]::new($account).Translate([Security.Principal.SecurityIdentifier]).Value
-if ($OwnerSid -ne '' -and $expectedSid -cne $OwnerSid) { throw 'Credentials must match the account selected in FRP Pilot.' }
-if ($expectedSid -match '-(500|501|503|504)$') { throw 'Built-in accounts cannot own this task.' }
+if ([string]::IsNullOrWhiteSpace($account) -or $account -match '[\r\n\x00]' -or $account.Length -gt 256) { throw 'Invalid Windows account.' }
 $name=$account
 $domain=$null
 if ($account.Contains('\')) {
     $parts=$account.Split('\',2)
     $domain=$parts[0]; $name=$parts[1]
+    if (-not $domain -or -not $name -or $name.Contains('\')) { throw 'Invalid Windows account.' }
 } elseif (-not $account.Contains('@')) { $domain='.' }
 $ptr = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($credential.Password)
 $token = [IntPtr]::Zero
 try {
     $script:EnrollmentPhase='interactive-token'
-    # Interactive token is used solely to authenticate identity and group
-    # membership. It does not create a desktop session or task process.
+    # Use the authenticated token's SID. LogonUser understands '.\user',
+    # whereas an NTAccount translation of that spelling can fail.
     if (-not [FrpEnrollment]::LogonUser($name,$domain,$ptr,2,0,[ref]$token)) { throw 'Windows could not authenticate this account. Use the Windows password rather than a PIN.' }
     $identity = [Security.Principal.WindowsIdentity]::new($token)
     try {
         $sid = $identity.User.Value
-        if ($sid -cne $expectedSid -or $sid -match '-(500|501|503|504)$') { throw 'The authenticated account does not match the task owner.' }
+        if ($sid -notmatch '^S-1-5-21-(\d+-){3}\d+$' -or $sid -match '-(500|501|503|504)$') { throw 'Only ordinary Windows accounts can own this task.' }
+        if ($OwnerSid -ne '' -and $sid -cne $OwnerSid) { throw 'Credentials must match the account selected in FRP Pilot.' }
     } finally { $identity.Dispose() }
     # TASK_RUNLEVEL_LUA below filters administrative membership. The daemon
     # independently rejects elevated, enabled-admin and non-medium tokens.

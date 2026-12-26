@@ -294,9 +294,14 @@ try {
         # script entry point, by substituting the interactive prompt only.
         # Production utility has no CLI password/test flag.
         $credentialObject=[PSCredential]::new(".\$name",$password.Copy())
-        Set-Item -Path Function:\Get-Credential -Value ({ param([string]$Message) return $credentialObject }.GetNewClosure())
+        $promptAccount=[Environment]::MachineName+'\'+$name
+        Set-Item -Path Function:\Get-Credential -Value ({
+            param([string]$Message,[string]$UserName)
+            if($UserName -ine $promptAccount){throw 'Enrollment did not select the explicit task owner.'}
+            return $credentialObject
+        }.GetNewClosure())
         $phase='enrollment-entry'
-        try { & $installedBroker }
+        try { & $installedBroker -OwnerSid $userSid }
         finally { Remove-Item Function:\Get-Credential; $credentialObject=$null }
         # Installed broker compiled the exact production typed ACL helper.
         # Validate strict positive and negative classes without changing ACLs.
