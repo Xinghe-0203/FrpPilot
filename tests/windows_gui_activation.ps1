@@ -56,6 +56,9 @@ if($Action -eq 'Inspect'){
 if($Action -eq 'Enable'){
     $null=Named '启动与后台运行' 45
     Invoke-Visible (Named '启用开机自启')
+    # The GUI sends the change to the native worker asynchronously. Wait for
+    # the returned registration state before the external scheduler probe.
+    $null=Named '关闭开机自启' 40
 }else{
     Invoke-Visible (Named '移除开机任务')
     $null=Named '移除开机任务？'
