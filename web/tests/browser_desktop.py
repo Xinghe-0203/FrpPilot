@@ -28,8 +28,10 @@ BRIDGE = r"""
         state.login.enabled=payload.enabled;
         if(payload.enabled)state.boot.enabled=false;
       }
+      if(action==='get-startup' && window.__fixtureSlowRead) await new Promise(resolve=>setTimeout(resolve,400));
       if(action==='set-boot-startup') {
-        state.boot={...state.boot,enabled:payload.enabled,registered:true,state:'ready',requiresElevation:false,lastResult:'0x00000000'};
+        if(window.__fixtureRejectBoot) throw new Error('Fixture registration denied');
+        state.boot={...state.boot,enabled:payload.enabled,registered:true,state:payload.enabled?'ready':'disabled',requiresElevation:false,lastResult:'0x00000000'};
         if(payload.enabled)state.login.enabled=false;
       }
       if(action==='remove-boot-startup') {
@@ -136,9 +138,23 @@ def main():
             expect(native.get_by_label("当前密码", exact=True)).to_have_count(0)
             native.get_by_role("button", name="启用登录自启", exact=True).click()
             expect(native.get_by_role("button", name="关闭登录自启", exact=True)).to_be_visible()
+            # A native focus event may immediately precede the accessibility
+            # click. A status read must not disable/consume the user's action.
+            native.evaluate("window.__fixtureSlowRead=true; window.__fixtureRejectBoot=true")
+            native.get_by_role("button", name="授权并启用开机自启", exact=True).evaluate("button => { window.dispatchEvent(new Event('focus')); button.click(); }")
+            expect(native.get_by_text("Fixture registration denied", exact=False)).to_be_visible()
+            native.wait_for_timeout(650)
+            expect(native.get_by_text("Fixture registration denied", exact=False)).to_be_visible()
+            expect(native.get_by_role("button", name="授权并启用开机自启", exact=True)).to_be_enabled()
+            native.evaluate("window.__fixtureRejectBoot=false;window.__fixtureSlowRead=false")
             native.get_by_role("button", name="授权并启用开机自启", exact=True).click()
             expect(native.get_by_role("button", name="关闭开机自启", exact=True)).to_be_visible()
             expect(native.get_by_role("button", name="启用登录自启", exact=True)).to_be_visible()
+            native.get_by_role("button", name="关闭开机自启", exact=True).click()
+            expect(native.get_by_text("已登记，未启用", exact=True)).to_be_visible()
+            expect(native.get_by_role("button", name="移除开机任务", exact=True)).to_be_visible()
+            native.get_by_role("button", name="启用开机自启", exact=True).click()
+            expect(native.get_by_role("button", name="关闭开机自启", exact=True)).to_be_visible()
             native.get_by_role("button", name="移除开机任务", exact=True).click()
             expect(native.get_by_role("dialog", name="移除开机任务？", exact=True)).to_be_visible()
             expect(native.get_by_text("连接可能短暂重连", exact=False)).to_be_visible()

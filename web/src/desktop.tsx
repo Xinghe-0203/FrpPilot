@@ -91,16 +91,19 @@ export function StartupPanel({ active }: { active: boolean }) {
   const [removeConfirm, setRemoveConfirm] = useState(false);
   const alive = useRef(true);
   const operation = useRef(false);
-  const read = useCallback(async () => {
+  const read = useCallback(async (preserveMutationError = false) => {
     const bridge = desktopBridge();
     if (!bridge || operation.current) return;
     operation.current = true;
     setPending(true);
     try {
       const value = await bridge.request<StartupState>("get-startup");
-      if (alive.current) { setState(value); setError(""); }
+      if (alive.current) { setState(value); if (!preserveMutationError) setError(""); }
     } catch (e) {
-      if (alive.current) setError(redactDiagnostic(String(e)));
+      if (alive.current) {
+        setState(null);
+        setError(previous => preserveMutationError && previous ? previous : redactDiagnostic(String(e)));
+      }
     } finally {
       operation.current = false;
       if (alive.current) setPending(false);
@@ -110,9 +113,10 @@ export function StartupPanel({ active }: { active: boolean }) {
   useEffect(() => {
     if (!active) return;
     void read();
-    const focus = () => { void read(); };
-    window.addEventListener("focus", focus);
-    return () => window.removeEventListener("focus", focus);
+    // Focusing a native window can occur immediately before its button click
+    // (including Windows accessibility invocation). Starting a status query
+    // in that gap disables the control and silently drops the action. Read on
+    // entry, explicit refresh and after mutation, not on window focus.
   }, [active, read]);
   const change = async (action: "set-login-startup" | "set-boot-startup", enabled: boolean) => {
     const bridge = desktopBridge();
@@ -128,10 +132,11 @@ export function StartupPanel({ active }: { active: boolean }) {
       if (alive.current) setError(redactDiagnostic(String(e)));
     } finally {
       operation.current = false;
-      if (alive.current) { setPending(false); void read(); }
+      if (alive.current) { setPending(false); void read(true); }
     }
   };
   const busy = pending || state?.busy === true;
+  const bootStateKnown = !!state && state.boot.state !== "unknown" && !state.boot.error;
   const windows = (state?.platform ?? desktopBridge()?.platform) === "windows";
   const removeBoot = async () => {
     const bridge=desktopBridge();
@@ -145,7 +150,7 @@ export function StartupPanel({ active }: { active: boolean }) {
       if (alive.current) { setError(redactDiagnostic(String(e)));setNotice("");setRemoveConfirm(false); }
     } finally {
       operation.current=false;
-      if(alive.current){setPending(false);void read();}
+      if(alive.current){setPending(false);void read(true);}
     }
   };
   return <div className="startup-settings" id="desktop-startup-settings">
@@ -175,10 +180,10 @@ export function StartupPanel({ active }: { active: boolean }) {
           <div><dt>最近结果</dt><dd className="mono">{state.boot.lastResult || "暂无记录"}</dd></div>
         </dl>
         {state.boot.error && <p className="banner error">{state.boot.error}</p>}
-        <div className="actions"><Button kind={state.boot.enabled ? "" : "primary"} disabled={busy}
+        <div className="actions"><Button kind={state.boot.enabled ? "" : "primary"} disabled={busy || !bootStateKnown}
           onClick={() => { void change("set-boot-startup", !state.boot.enabled); }}>
           {state.boot.enabled ? "关闭开机自启" : state.boot.requiresElevation ? "授权并启用开机自启" : "启用开机自启"}
-        </Button>{windows&&state.boot.registered&&<Button kind="danger" disabled={busy} onClick={()=>setRemoveConfirm(true)}>移除开机任务</Button>}</div>
+        </Button>{windows&&state.boot.registered&&<Button kind="danger" disabled={busy || !bootStateKnown} onClick={()=>setRemoveConfirm(true)}>移除开机任务</Button>}</div>
       </div> : state && <div className="startup-option"><h3>系统后台服务</h3><p className="small muted">Linux 桌面使用登录自启；服务器或 NAS 请安装对应 Web 发行包，由 systemd、OpenRC 或 NAS 套件管理后台和开机启动。</p></div>}
       <p className="small muted startup-footer">登录后自启与登录前自启互斥；启用或关闭登记不会中断当前 FRP 连接。移除任务会停止独立系统后台。请在重启后核对实际连接状态。</p>
       <div className="actions startup-storage"><Button onClick={() => {

@@ -294,7 +294,20 @@ def main():
                     print(line,flush=True)
             if operation=="Inspect" and result.returncode==31:
                 return False
-            if result.returncode!=0:raise RuntimeError(f"Actual native GUI action failed: {operation} (exit={result.returncode})")
+            if result.returncode!=0:
+                # Report only known bridge events and booleans, never raw files,
+                # paths, account names, configuration, or arbitrary error text.
+                diagnostics=fixture/"desktop-diagnostics.jsonl"
+                try:
+                    if diagnostics.is_file() and not diagnostics.is_symlink() and diagnostics.stat().st_size<=260*1024:
+                        for entry in diagnostics.read_text(encoding="utf-8").splitlines()[-20:]:
+                            try: record=json.loads(entry)
+                            except (ValueError,TypeError):continue
+                            if isinstance(record,dict) and record.get("event") in ("launch","get-startup","set-login-startup","set-boot-startup","remove-boot-startup","boot-registration-received","boot-registration-lookup","boot-registration-status","boot-registration-login-read","boot-registration-login-disabled","boot-registration-enable") and type(record.get("success")) is bool:
+                                print(f"BOOT_GUI_BRIDGE event={record['event']} success={str(record['success']).lower()}",flush=True)
+                except OSError:
+                    print("BOOT_GUI_BRIDGE diagnostics-unavailable",flush=True)
+                raise RuntimeError(f"Actual native GUI action failed: {operation} (exit={result.returncode})")
             return True
     else:
         if args.scheduler_script or args.desktop or args.migration_backup:p.error("Windows native flags not supported on Linux")
