@@ -390,6 +390,8 @@ try {
             Write-Output $line
         } elseif($line -match '^(BOOT_TASK_STATUS (unavailable|phase=(register|start|waiting|failed) state=(missing|disabled|ready|queued|running) enabled=(true|false) instances=[0-9]{1,3} result=0x[0-9A-F]{8})|BOOT_STARTUP_STATUS (unavailable|stale|phase=[a-z-]{1,32} state=(starting|ready|failed|stopped) reason=[a-z][a-z0-9-]{0,47} os_code=-?[0-9]{1,11})|BOOT_DAEMON_PROCESS (unavailable|matches=[0-9]{1,5} session0=[0-9]{1,5} sid_match=[0-9]{1,5} sid_unknown=[0-9]{1,5})|BOOT_TASK_EVENT id=[0-9]{1,5} result=(none|0x[0-9a-fA-F]{1,8}|-?[0-9]{1,10})|BOOT_TASK_EVENTS (unavailable|none|disabled))$'){
             Write-Output $line
+        } elseif($line -match '^BOOT_GUI_BRIDGE (diagnostics-unavailable|event=(launch|get-startup|set-login-startup|set-boot-startup|remove-boot-startup|boot-registration-received|boot-registration-lookup|boot-registration-status|boot-registration-login-read|boot-registration-login-disabled|boot-registration-enable) success=(true|false))$'){
+            Write-Output $line
         } elseif($line -match '^UIA_(PHASE action=(Inspect|Enable|Remove) phase=(window|panel|ready|invoke|post-state)|STATE action=(Inspect|Enable|Remove) found=(true|false|unknown) enabled=(true|false|unknown) offscreen=(true|false|unknown) invoke=(true|false|unknown)|FAILURE action=(Inspect|Enable|Remove) phase=(preflight|identity|window|panel|ready|scroll|invoke|post-state) hresult=-?[0-9]+)$'){
             Write-Output $line
         } elseif($line -match '^(RuntimeError|AssertionError):'){

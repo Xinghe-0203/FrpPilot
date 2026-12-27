@@ -125,6 +125,9 @@ pub fn navigate<R: tauri::Runtime>(
     let action = action.to_owned();
     let expected = expected.clone();
     thread::spawn(move || {
+        if action == "set-boot-startup" {
+            super::write_desktop_diagnostic(&app, "boot-registration-received", true);
+        }
         let result = (|| -> Result<Value, &'static str> {
             if !owned_daemon_running(&app) {
                 return Err("本机服务已停止，请重新连接");
@@ -286,31 +289,54 @@ fn set_boot_registration<R: tauri::Runtime>(
         .app_local_data_dir()
         .map_err(|_| "无法定位数据目录")?
         .join("service");
-    let exists = windows_boot_task::normal_task_exists()?;
+    let exists = windows_boot_task::normal_task_exists();
+    super::write_desktop_diagnostic(app, "boot-registration-lookup", exists.is_ok());
+    let exists = exists?;
     if desired && !exists {
         windows_boot_task::enroll(&exe)?;
     }
     if !exists && !desired {
         return Ok(());
     }
-    let prior = call(Operation::Status, &exe, &root, "", false)?;
+    let prior = call(Operation::Status, &exe, &root, "", false);
+    super::write_desktop_diagnostic(app, "boot-registration-status", prior.is_ok());
+    prior?;
     if desired {
-        let old_login = startup_enabled(app)?;
-        if !set_autostart(app, false) {
+        let old_login = startup_enabled(app);
+        super::write_desktop_diagnostic(app, "boot-registration-login-read", old_login.is_ok());
+        let old_login = old_login?;
+        let login_disabled = set_autostart(app, false);
+        super::write_desktop_diagnostic(app, "boot-registration-login-disabled", login_disabled);
+        if !login_disabled {
             return Err("无法关闭登录自启，未启用开机任务");
         }
-        if let Err(error) = call(Operation::Enable, &exe, &root, "", false) {
-            if old_login {
-                let _ = set_autostart(app, true);
+        let enabled = call(Operation::Enable, &exe, &root, "", false);
+        super::write_desktop_diagnostic(
+            app,
+            "boot-registration-enable",
+            enabled.as_ref().is_ok_and(|state| state.enabled && !state.missing()),
+        );
+        match enabled {
+            Ok(state) if state.enabled && !state.missing() => {}
+            Ok(_) => {
+                if old_login {
+                    let _ = set_autostart(app, true);
+                }
+                return Err("启用开机任务未确认，请刷新核对系统登记");
             }
-            return Err(error);
+            Err(error) => {
+                if old_login {
+                    let _ = set_autostart(app, true);
+                }
+                return Err(error);
+            }
         }
     } else {
         // Preserve an already running manager and its connections. This only
         // changes the next boot; the user may stop connections in the main UI.
-        call(Operation::Disable, &exe, &root, "", false)?;
-        if !prior.active() {
-            call(Operation::Remove, &exe, &root, "", false)?;
+        let disabled = call(Operation::Disable, &exe, &root, "", false)?;
+        if disabled.enabled || disabled.missing() {
+            return Err("关闭开机任务未确认，请刷新核对系统登记");
         }
     }
     refresh_startup_tray(app);
