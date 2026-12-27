@@ -290,7 +290,7 @@ def main():
             script=Path(__file__).with_name("windows_gui_activation.ps1")
             result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",str(script),"-ProcessId",str(pid),"-Action",operation],capture_output=True,text=True,timeout=110)
             for line in result.stdout.splitlines():
-                if re.fullmatch(r"PASS actual native (startup preferences accessible|accessible control invoked: (Enable|Remove) \(independent task/relay check follows\))",line) or re.fullmatch(r"HOSTED_UIA_UNAVAILABLE (window-not-accessible|no-accessibility-descendants)",line):
+                if re.fullmatch(r"PASS actual native (startup preferences accessible|accessible control invoked: (Enable|Remove) \(independent task/relay check follows\))",line) or re.fullmatch(r"HOSTED_UIA_UNAVAILABLE (window-not-accessible|no-accessibility-descendants)",line) or re.fullmatch(r"UIA_(PHASE action=(Inspect|Enable|Remove) phase=(window|panel|ready|invoke|post-state)|STATE action=(Inspect|Enable|Remove) found=(true|false|unknown) enabled=(true|false|unknown) offscreen=(true|false|unknown) invoke=(true|false|unknown)|FAILURE action=(Inspect|Enable|Remove) phase=(preflight|identity|window|panel|ready|scroll|invoke|post-state) hresult=-?[0-9]+)",line):
                     print(line,flush=True)
             if operation=="Inspect" and result.returncode==31:
                 return False
