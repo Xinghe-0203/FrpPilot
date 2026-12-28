@@ -265,7 +265,7 @@ export function ProfileEditor({
                 </Field>
                 <Field
                   label="FRP 客户端标识 (clientID)"
-                  help="按连接流量需要唯一、稳定且显式设置的 clientID；不要与其他客户端共用。"
+                  help="可选。监控默认尝试匹配当前登录会话。若指定 clientID，请保持稳定且不要与其他客户端共用。"
                 >
                   <input
                     value={config.clientID ?? ""}

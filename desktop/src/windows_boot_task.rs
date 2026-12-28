@@ -74,6 +74,7 @@ mod tests {
     fn verify_command_fits_and_only_fresh_acknowledgements_count() {
         let root = std::env::temp_dir().join(format!("pilot-probe-{}", rand::random::<u64>()));
         super::super::windows_privacy::create_directory(&root).unwrap();
+        super::super::windows_privacy::own_fixture(&root, true).unwrap();
         let check = root.join("desktop-boot-check");
         let reply = root.join("desktop-boot-reply");
         let exe = Path::new(r"C:\Program Files\FRP Pilot\frp-pilot.exe");
@@ -81,9 +82,11 @@ mod tests {
         assert!(command(Operation::Verify, exe, &long_path, "").is_ok());
         {
             let probe = IdentityProbe::new(&root).unwrap();
+            super::super::windows_privacy::own_fixture(&check, false).unwrap();
             assert!(IdentityProbe::new(&root).is_err());
             assert!(!probe.answered());
             std::fs::write(&reply, "0".repeat(32)).unwrap();
+            super::super::windows_privacy::own_fixture(&reply, false).unwrap();
             assert!(!probe.answered());
             let nonce = super::super::windows_privacy::read_private_file(&check, 32).unwrap();
             std::fs::write(&reply, nonce).unwrap();

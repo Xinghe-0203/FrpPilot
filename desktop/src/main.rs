@@ -115,14 +115,21 @@ fn request_shutdown<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     request_shutdown_with_code(app, 0);
 }
 
-// Give the native close button and Alt+F4 the same graceful shutdown path as
-// the integrated Windows title bar and the tray's explicit Quit command.
-fn close_exits_desktop<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+// A normal close keeps the window on the taskbar and the manager alive.
+// Only the explicit Quit command (or closing the error screen) stops it.
+fn handle_window_close<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     let app = window.app_handle().clone();
+    let dashboard = window.label() == "main";
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
-            request_shutdown(&app);
+            if dashboard {
+                if let Some(main) = app.get_webview_window("main") {
+                    let _ = main.minimize();
+                }
+            } else {
+                request_shutdown(&app);
+            }
         }
     });
 }
@@ -679,7 +686,7 @@ fn monitor_daemon<R: tauri::Runtime>(
             .build();
             lifecycle.recovering.store(false, Ordering::Release);
             if let Ok(w) = recovery {
-                close_exits_desktop(&w);
+                handle_window_close(&w);
             } else {
                 // Never restore the stale WebView on recovery creation failure.
                 request_shutdown_with_code(&app, 9);
@@ -1115,6 +1122,7 @@ impl Drop for OpeningGuard<'_> {
 fn open_startup_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
+        let _ = w.unminimize();
         let _ = w.set_focus();
         let _ = w.eval("window.__FRP_PILOT_PENDING_STARTUP__=true;window.dispatchEvent(new CustomEvent('frp-pilot:open-startup'))");
     }
@@ -1155,8 +1163,8 @@ fn run_integrated_ui_smoke<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
-// A successful smoke run must exit through the same control the user sees.
-// This fails if the close button only hides the window or never reaches Rust.
+// Check the actual close button before requesting explicit shutdown. Headless
+// Xvfb has no window manager to implement minimize.
 fn run_close_smoke<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let app = app.clone();
     thread::spawn(move || {
@@ -1172,11 +1180,21 @@ fn run_close_smoke<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         let until = Instant::now() + Duration::from_secs(12);
         while result.is_ok() && Instant::now() < until {
             if app.state::<ShutdownState>().phase.load(Ordering::Acquire) != 0 {
+                eprintln!("Main window close unexpectedly stopped the service");
+                app.exit(7);
+                return;
+            }
+            if (!cfg!(windows) || w.is_minimized().unwrap_or(false))
+                && w.is_visible().unwrap_or(false)
+                && owned_daemon_running(&app)
+            {
+                eprintln!("Main window close preserved managed connections");
+                request_shutdown(&app);
                 return;
             }
             thread::sleep(Duration::from_millis(50));
         }
-        eprintln!("Main window close failed to request a graceful shutdown");
+        eprintln!("Main window close failed to preserve a taskbar window");
         request_shutdown_with_code(&app, 7);
     });
 }
@@ -2217,7 +2235,7 @@ fn main() {
                                       } while (Date.now() < end);
                                       return false;
                                     };
-                                    const create = document.querySelector('.sidebar-shortcuts button');
+                                    const create = document.querySelector('[data-action="create-profile"]');
                                     if (!create || create.disabled || !create.getClientRects().length) return fail();
                                     create.focus();
                                     create.click();
@@ -2282,7 +2300,7 @@ fn main() {
                         .build();
                     match result {
                         Ok(w) => {
-                            close_exits_desktop(&w);
+                            handle_window_close(&w);
                             let _ = startup.close();
                             // The dashboard replaced an already-focused
                             // startup window; explicitly restore keyboard

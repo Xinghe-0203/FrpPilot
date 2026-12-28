@@ -12,7 +12,14 @@ test('network rates use actual intervals, stay on one adapter and reset on disco
  assert.equal(pickInterface(all,'','nic-a').id,'nic-a');
  assert.equal(pickInterface(all,'missing'),undefined);
 });
-import {classifyConnection,connectionCounts,filterConnections,redactDiagnostic,safeLogText} from '../src/operations.ts';
+import {dailyProxyTotals,dashboardAddress,logSeverity,classifyConnection,connectionCounts,filterConnections,redactDiagnostic,safeLogText} from '../src/operations.ts';
+test('Dashboard daily summary needs every proxy verified and counted, including zero',()=>{
+ const row={attribution:'verified_current_owner',server_series_in_bytes:1024,server_series_out_bytes:0};
+ assert.deepEqual(dailyProxyTotals([row,row],2),{input:2048,output:0,coverage:2});
+ for(const invalid of [{...row,attribution:'ambiguous'},{...row,server_series_out_bytes:null},null])
+   assert.deepEqual(dailyProxyTotals(invalid?[row,invalid]:[row],2),{input:null,output:null,coverage:1});
+ assert.deepEqual(dailyProxyTotals([],0),{input:null,output:null,coverage:0});
+});
 const profiles=[
  {id:'a',name:'家里 NAS',version:'0.72.1',enabled:true,auto_start:false},
  {id:'b',name:'远程服务',version:'0.71.0',enabled:true,auto_start:true},
@@ -40,4 +47,23 @@ test('log export sanitizes common credentials without suppressing diagnosis',()=
  for(const [source,secret] of samples){const out=redactDiagnostic(source);assert(!out.includes(secret),out);assert(out.includes('[REDACTED]'),out)}
  assert.equal(redactDiagnostic('2026 tcp proxy online'),'2026 tcp proxy online');
  assert(safeLogText([{timestamp:Date.now(),level:'INFO',message:'token=VALUE'}]).includes('[REDACTED]'));
+});
+
+test('Dashboard accepts HTTP, HTTPS and explicit host:port without downgrading HTTPS',()=>{
+ for(const value of ['example.org:7500','localhost:1234/metrics','[::1]:7500','192.0.2.1:7500/'])
+   assert.equal(dashboardAddress(' '+value+' '),'http://'+value);
+ for(const value of ['http://example.org','https://example.org:7500/metrics'])
+   assert.equal(dashboardAddress(value),value);
+ for(const value of ['', 'abc', 'https://', 'http://u:p@example.org', 'example.org:65536', 'example.org:0',
+   'ftp://example.org:7500', 'https://example.org/private', 'https://example.org/?token=secret', 'http://example.org#secret'])
+   assert.equal(dashboardAddress(value),null,value);
+});
+test('old FRP stdout/stderr headers are recognized without reclassifying arbitrary message text',()=>{
+ for(const [tag,kind] of Object.entries({T:'trace',D:'debug',I:'info',W:'warn',E:'error',F:'fatal'}))
+   assert.equal(logSeverity({level:'INFO',message:'2026-04-01 01:02:03.245 ['+tag+'] [client/service.go:42] example'}),kind);
+ assert.equal(logSeverity({level:'WARNING', message:'warn'}),'warn');
+ assert.equal(logSeverity({level:'stderr',message:'[W] [client/service.go:42] test'}),'warn');
+ assert.equal(logSeverity({level:'stderr',message:'diagnostic'}),'stderr');
+ assert.equal(logSeverity({level:'error',message:'[I] [client/service.go:42] test'}),'error');
+ assert.equal(logSeverity({level:'info',message:'proxy [E] [client/service.go:42] test'}),'info');
 });

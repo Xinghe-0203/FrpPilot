@@ -234,7 +234,6 @@ def main():
                     eventually(lambda: any(x["version"] == VERSION for x in api("GET", "/versions/installed")), timeout=180)
                 config = f'''serverAddr = "127.0.0.1"
 serverPort = {server_port}
-clientID = "frp-pilot-e2e-client"
 auth.token = "{token}"
 transport.tls.enable = true
 [[proxies]]
@@ -360,9 +359,22 @@ transport.useEncryption = true
                 api("PUT", "/metrics/settings", {"server_url": f"http://127.0.0.1:{metrics_port}", "username":"monitor", "password":dashboard_password})
                 def dashboard_totals():
                     stats = api("GET", "/metrics")
-                    return (stats["source"] == "frps_dashboard" and not stats["proxies"]
+                    return (stats["source"] == "frps_dashboard"
+                            and any(p["name"] == "echo" and p["status"] == "online"
+                                    and (p["traffic_in_bytes"] or 0) > 0
+                                    and (p["traffic_out_bytes"] or 0) > 0 for p in stats["proxies"])
                             and stats["totals"]["traffic_in_bytes"] > 0 and stats["totals"]["traffic_out_bytes"] > 0)
                 eventually(dashboard_totals, timeout=20)
+                # No explicit clientID or Prometheus. Verify ownership with the
+                # live control session and never turn daily counters into deltas.
+                source_id = api("POST", "/telemetry/sources", source_payload)["id"]
+                api("PUT", f"/telemetry/bindings/{pid}", {"source_id":source_id})
+                daily = eventually(verified_baseline, timeout=30)
+                assert daily["server_series_in_bytes"] > 0 and daily["server_series_out_bytes"] > 0
+                assert daily["observed_delta_in_bytes"] is None and daily["observed_delta_out_bytes"] is None
+                assert api("GET", "/telemetry")["sources"][0]["counter_scope"] == "dashboard_daily"
+                api("PUT", f"/telemetry/bindings/{pid}", {"source_id":None})
+                api("DELETE", f"/telemetry/sources/{source_id}")
                 api("POST", f"/profiles/{pid}/stop")
                 eventually(stopped)
                 print("PASS: authenticated local process/network samples, real HTTP Dashboard totals without Prometheus")

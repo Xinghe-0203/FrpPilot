@@ -321,6 +321,28 @@ pub(crate) fn current_sid_string() -> Result<String> {
     CurrentSid::new()?.string()
 }
 
+// Elevated build runners can assign a new file to Administrators by
+// default. Model the ordinary account's ownership on test fixtures only.
+#[cfg(test)]
+pub(crate) fn own_fixture(path: &Path, directory: bool) -> Result<()> {
+    use windows_sys::Win32::{
+        Security::Authorization::SetSecurityInfo, Storage::FileSystem::WRITE_OWNER,
+    };
+    let current = CurrentSid::new()?;
+    let handle = open_security(path, directory, WRITE_OWNER)?;
+    win_result(unsafe {
+        SetSecurityInfo(
+            handle.0,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            current.sid(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

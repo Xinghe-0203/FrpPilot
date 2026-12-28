@@ -29,11 +29,12 @@ import {
   Card,
   Empty,
   Field,
+  DashboardField,
   Modal,
   monitorNote,
   type Notice,
 } from "./components";
-import { redactDiagnostic } from "./operations";
+import { dailyProxyTotals, dashboardAddress, redactDiagnostic } from "./operations";
 
 type Props = {
   settings: TelemetrySettings | null;
@@ -47,7 +48,7 @@ function telemetryNote(text: string | null | undefined) {
     "Multiple configured profiles claim this source proxy name or client identity":
       "多个配置使用相同代理名称或客户端标识，归属存在冲突。",
     "Set an explicit unique FRP clientID to verify ownership":
-      "请在配置中设置稳定且唯一的 FRP clientID，才能核实归属。",
+      "尚未获取登录会话标识。请确认连接已登录，或设置稳定且唯一的 FRP clientID。",
     "Managed client registration is not verified":
       "尚未核实本地客户端代理注册状态。",
     "FRPS current proxy ownership not verified": "尚未核实 FRPS 当前代理归属。",
@@ -62,7 +63,7 @@ function telemetryNote(text: string | null | undefined) {
       "采样期间配置发生变化，请等待重新采样。",
   };
   if (text.startsWith("Server series may include older owners"))
-    return "服务器累计值可能包含以前的使用者；只有连续且归属已验证的采样才计算观测期间增量，并非配置生命周期总量或物理网卡流量。TCP/HTTP 可能在连接关闭后记账；XTCP 直连未知。不同源可能是同一服务器的别名，不做全局合并。";
+    return "Dashboard 代理读数为今日统计，Prometheus 为累计值，可能包含以前的使用者。只有连续且归属已验证的采样才计算观测期间增量，并非配置生命周期总量或物理网卡流量。TCP/HTTP 可能在连接关闭后记账；XTCP 直连未知。不同源可能是同一服务器的别名，不做全局合并。";
   return known[text] ?? monitorNote(redactDiagnostic(text));
 }
 function Attribution({ value }: { value: string }) {
@@ -71,7 +72,7 @@ function Attribution({ value }: { value: string }) {
     unconfigured: ["neutral", "未绑定"],
     unsupported_direct: ["neutral", "直连不可统计"],
     ambiguous: ["warn", "归属冲突"],
-    client_id_missing: ["warn", "缺少 clientID"],
+    client_id_missing: ["warn", "等待客户端标识"],
     unavailable: ["warn", "统计不可用"],
     client_unverified: ["warn", "本地注册未核实"],
     owner_unverified: ["warn", "服务器归属未核实"],
@@ -97,12 +98,14 @@ function SourceEditor({
     [error, setError] = useState("");
   async function save(e: React.FormEvent) {
     e.preventDefault();
+    const address = dashboardAddress(url);
+    if (!address) return;
     setBusy(true);
     setError("");
     try {
       const input: TelemetrySourceInput = {
         name: name.trim(),
-        server_url: url.trim(),
+        server_url: address,
         clear_password: clear,
       };
       if (!clear) {
@@ -139,20 +142,7 @@ function SourceEditor({
               placeholder="例如 家用 FRPS"
             />
           </Field>
-          <Field
-            label="FRPS Dashboard 地址"
-            full
-            help="支持 HTTP 和 HTTPS，填写 FRPS Dashboard 实际使用的地址。"
-          >
-            <input
-              type="url"
-              required
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              placeholder="http://frps.example.com:7500"
-              maxLength={2048}
-            />
-          </Field>
+          <DashboardField label="FRPS Dashboard 地址" value={url} onChange={setUrl} disabled={busy} />
           <Field label="监控源用户名">
             <input
               value={username}
@@ -199,7 +189,7 @@ function SourceEditor({
           <Button
             kind="primary"
             type="submit"
-            disabled={busy || !name.trim() || !url.trim()}
+            disabled={busy || !name.trim() || !dashboardAddress(url)}
           >
             <Check size={15} />
             {busy ? "保存中…" : "保存监控源"}
@@ -259,7 +249,7 @@ export function TelemetrySourcesPanel({
   return (
     <Card
       title="按连接监控 · 数据源"
-      subtitle="为每个客户端明确关联独立的 FRPS 监控源；不会根据服务器地址自动推断归属。"
+      subtitle="在「连接与隧道 → 流量」中关联客户端。优先使用明确的 clientID，未填写时尝试匹配登录会话。仅归属核验通过才显示按连接数据。监控源与全局统计相互独立。"
       action={
         <Button
           kind="primary"
@@ -490,6 +480,11 @@ export function ProfileTelemetryPanel({
   const validSnapshot =
     !!snapshot &&
     snapshot.counter_scope === "frps_series_and_verified_observed_deltas";
+  const daily = validSnapshot && status?.counter_scope === "dashboard_daily"
+    ? dailyProxyTotals(rows, profile?.expected_proxies ?? 0) : null;
+  const coverage = daily?.coverage ?? profile?.delta_coverage ?? 0;
+  const inbound = daily ? "代理今日入站" : "观测期间入站增量";
+  const outbound = daily ? "代理今日出站" : "观测期间出站增量";
   return (
     <section ref={ref} className="profile-telemetry" aria-label="连接使用流量">
       <div className="card-top">
@@ -546,7 +541,7 @@ export function ProfileTelemetryPanel({
       )}
       {!bound ? (
         <p className="small muted">
-          先关联您拥有权限的监控源，并在配置中填写唯一、稳定的 FRP clientID。
+          先关联您拥有权限的监控源。未指定 clientID 时，将尝试用当前登录会话核实归属。
         </p>
       ) : !source ? (
         <p className="small muted">关联源未找到，请重新设置。</p>
@@ -589,22 +584,22 @@ export function ProfileTelemetryPanel({
                 <div>
                   <span>
                     <ArrowDown size={13} />
-                    观测期间入站增量
+                    {inbound}
                   </span>
-                  <strong aria-label="观测期间入站增量数值">
+                  <strong aria-label={inbound + "数值"}>
                     {validSnapshot
-                      ? size(profile?.observed_delta_in_bytes)
+                      ? size(daily ? daily.input : profile?.observed_delta_in_bytes)
                       : "—"}
                   </strong>
                 </div>
                 <div>
                   <span>
                     <ArrowUp size={13} />
-                    观测期间出站增量
+                    {outbound}
                   </span>
-                  <strong aria-label="观测期间出站增量数值">
+                  <strong aria-label={outbound + "数值"}>
                     {validSnapshot
-                      ? size(profile?.observed_delta_out_bytes)
+                      ? size(daily ? daily.output : profile?.observed_delta_out_bytes)
                       : "—"}
                   </strong>
                 </div>
@@ -619,10 +614,10 @@ export function ProfileTelemetryPanel({
                   </strong>
                 </div>
                 <div>
-                  <span>增量采样覆盖</span>
+                  <span>{daily ? "今日读数覆盖" : "增量采样覆盖"}</span>
                   <strong>
                     {validSnapshot && profile
-                      ? profile.delta_coverage +
+                      ? coverage +
                         " / " +
                         profile.expected_proxies
                       : "—"}
@@ -635,8 +630,8 @@ export function ProfileTelemetryPanel({
                   : "等待连续有效采样。"}{" "}
                 {validSnapshot &&
                 profile &&
-                profile.delta_coverage < profile.expected_proxies
-                  ? "未覆盖全部代理时，配置总增量未知。"
+                coverage < profile.expected_proxies
+                  ? "未覆盖全部代理，仅列出可核实的读数。"
                   : ""}
               </p>
               {validSnapshot && rows.length > 0 && (
@@ -645,8 +640,8 @@ export function ProfileTelemetryPanel({
                     <thead>
                       <tr>
                         <th>代理 / 归属</th>
-                        <th>观测增量（入 / 出）</th>
-                        <th>服务器累计（入 / 出）</th>
+                        {!daily && <th>观测增量（入 / 出）</th>}
+                        <th>{daily ? "今日流量（入 / 出）" : "服务器读数（入 / 出）"}</th>
                         <th>活动连接</th>
                       </tr>
                     </thead>
@@ -668,7 +663,7 @@ export function ProfileTelemetryPanel({
                               </small>
                             )}
                           </td>
-                          <td>
+                          {!daily && <td>
                             <strong>
                               {size(r.observed_delta_in_bytes)} /{" "}
                               {size(r.observed_delta_out_bytes)}
@@ -680,7 +675,7 @@ export function ProfileTelemetryPanel({
                                   date(r.sampled_at)
                                 : "连续有效采样待确认"}
                             </small>
-                          </td>
+                          </td>}
                           <td>
                             {size(r.server_series_in_bytes)} /{" "}
                             {size(r.server_series_out_bytes)}
@@ -694,8 +689,8 @@ export function ProfileTelemetryPanel({
               )}
               <p className="small muted telemetry-note">
                 <Info size={12} />
-                {telemetryNote(snapshot?.warning) ||
-                  "服务器累计可能含以前使用者；观测增量不是配置生命周期总量，XTCP 直连未知。"}
+                {daily ? "Dashboard 按服务器日期统计，跨日重置。今日流量可能包含同名代理先前使用者的流量。XTCP 直连不经过服务器。" : telemetryNote(snapshot?.warning) ||
+                  "Dashboard 代理读数为今日统计，Prometheus 为累计值。观测增量不是配置生命周期总量，XTCP 直连未知。"}
               </p>
             </>
           )}

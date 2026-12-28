@@ -3,7 +3,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Activity, Network, Search, X } from "lucide-react";
 import { api, enc, date, size, type Runtime, type Metrics } from "./api";
-import { connectionFilterOptions, type ConnectionFilter } from "./operations";
+import { connectionFilterOptions, dashboardAddress, type ConnectionFilter } from "./operations";
 export type Notice = { kind: "error" | "success"; text: string };
 export type Sample = { t: number; input: number; output: number };
 export function Badge({
@@ -26,16 +26,19 @@ export function Button({
   kind = "",
   disabled = false,
   type = "button",
+  "data-action": action,
 }: {
   children: React.ReactNode;
   onClick?: () => void;
   kind?: string;
   disabled?: boolean;
   type?: "button" | "submit";
+  "data-action"?: string;
 }) {
   return (
     <button
       type={type}
+      data-action={action}
       disabled={disabled}
       onClick={onClick}
       className={"btn " + kind}
@@ -198,6 +201,41 @@ export function Pagination({
     </div>
   );
 }
+export function DashboardField({ label, value, onChange, disabled = false }: {
+  label: string;
+  value: string;
+  onChange: (address: string) => void;
+  disabled?: boolean;
+}) {
+  const address = dashboardAddress(value);
+  const id = React.useId();
+  const invalid = !!value.trim() && !address;
+  return <Field label={label} full>
+    <input
+      type="text"
+      inputMode="url"
+      aria-label={label}
+      required
+      autoCapitalize="off"
+      autoComplete="off"
+      spellCheck={false}
+      maxLength={2048}
+      disabled={disabled}
+      value={value}
+      aria-invalid={invalid}
+      aria-describedby={id}
+      onChange={e => onChange(e.target.value)}
+      placeholder="frps.example.com:7500"
+    />
+    <span id={id} className={"small dashboard-hint" + (invalid ? " invalid" : "")}>
+      {invalid ? "请填写主机名和端口或完整的 HTTP(S) 地址。仅支持根路径和 /metrics，请单独填写账号密码。" :
+        address?.toLowerCase().startsWith("http://") ?
+          <>{address !== value.trim() && "未填协议，将使用 http://。"}HTTP 会明文传输账号和密码，请仅在可信网络或受保护的隧道内使用。</> :
+          "支持 HTTP 和 HTTPS。只填写主机名和端口时，默认使用 http://。"}
+    </span>
+  </Field>;
+}
+
 export function Field({
   label,
   children,
@@ -552,6 +590,8 @@ export const TrafficChart=React.memo(function TrafficChart({ samples, rate = fal
     h - bottom - (s[k] / max) * (h - top - bottom);
   const series = (k: "input" | "output") =>
     samples.map((s, i) => x(s, i) + "," + y(s, k)).join(" ");
+  const inputPoints = series("input");
+  const outputPoints = series("output");
   return (
     <>
       <svg
@@ -579,11 +619,11 @@ export const TrafficChart=React.memo(function TrafficChart({ samples, rate = fal
         })}
         <polygon
           className="area-in"
-          points={`${x(samples[0], 0)},${h - bottom} ${series("input")} ${x(samples.at(-1)!, samples.length - 1)},${h - bottom}`}
+          points={`${x(samples[0], 0)},${h - bottom} ${inputPoints} ${x(samples.at(-1)!, samples.length - 1)},${h - bottom}`}
         />
         <polyline
           className="line-in"
-          points={series("input")}
+          points={inputPoints}
           strokeWidth="2.7"
           strokeLinejoin="round"
           strokeLinecap="round"
@@ -591,7 +631,7 @@ export const TrafficChart=React.memo(function TrafficChart({ samples, rate = fal
         />
         <polyline
           className="line-out"
-          points={series("output")}
+          points={outputPoints}
           strokeWidth="2"
           strokeLinejoin="round"
           strokeLinecap="round"

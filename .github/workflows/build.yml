@@ -79,7 +79,9 @@ jobs:
       - name: Exercise isolated pre-install repair checks and cancellation
         if: matrix.runner == 'windows-2022'
         shell: powershell
-        run: tests/windows_orphan_repair.ps1
+        run: |
+          tests/windows_orphan_repair.ps1
+          tests/windows_maintenance.ps1
       - name: Inspect actual dedicated standard-user medium token and profile
         shell: powershell
         run: tests/windows_boot_user_fixture.ps1 -DiagnosticOnly

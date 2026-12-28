@@ -23,15 +23,21 @@ use windows_sys::Win32::{
             SetInformationJobObject,
         },
         Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW},
+        StationsAndDesktops::{
+            CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
+            GetProcessWindowStation, GetThreadDesktop, HDESK, HWINSTA, SetProcessWindowStation,
+            SetThreadDesktop,
+        },
         SystemServices::SE_GROUP_INTEGRITY,
         Threading::{
             CREATE_NO_WINDOW, CreateProcessAsUserW, DeleteProcThreadAttributeList,
-            EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+            EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId, GetExitCodeProcess, INFINITE,
             InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
             PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTUPINFOEXW,
             UpdateProcThreadAttribute, WaitForSingleObject,
         },
     },
+    UI::WindowsAndMessaging::CWF_CREATE_ONLY,
 };
 
 type Failure = (i32, &'static str);
@@ -77,7 +83,8 @@ pub(in crate::store) fn preflight(child: bool) -> Result<Option<i32>, Failure> {
     may_relaunch(refusal, child, session_id(&token).map_err(|_| QUERY)?)?;
     let (exe, command) = installed_command(&token).map_err(|_| ELEVATED)?;
     let limited = reduced_token(&token).map_err(|_| (48, "token-restriction-failed"))?;
-    run_child(&limited, &exe, &command)
+    let mut desktop = PrivateDesktop::new(&limited).map_err(|_| (50, "private-desktop-failed"))?;
+    run_child(&limited, &exe, &command, &mut desktop.path)
         .map(Some)
         .map_err(|_| (49, "restricted-child-launch-failed"))
 }
@@ -322,7 +329,138 @@ impl Drop for Attributes {
     }
 }
 
-fn run_child(token: &Handle, exe: &Path, command: &str) -> Result<i32> {
+struct Station(HWINSTA);
+impl Drop for Station {
+    fn drop(&mut self) {
+        unsafe { CloseWindowStation(self.0) };
+    }
+}
+
+struct Desktop(HDESK);
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        unsafe { CloseDesktop(self.0) };
+    }
+}
+
+// Both handles are borrowed, so never close them. SetProcessWindowStation
+// affects the process, not just the calling thread. Only use this in the
+// single-threaded bootstrap before creating the runtime or any windows.
+struct OriginalDesktop {
+    station: HWINSTA,
+    desktop: HDESK,
+    restored: bool,
+}
+
+impl OriginalDesktop {
+    fn enter(station: &Station) -> Result<Self> {
+        let old = unsafe { GetProcessWindowStation() };
+        let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        if old.is_null() || desktop.is_null() || unsafe { SetProcessWindowStation(station.0) } == 0
+        {
+            return Err(last_error());
+        }
+        Ok(Self {
+            station: old,
+            desktop,
+            restored: false,
+        })
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        if !self.restored {
+            // A thread desktop must belong to its process's current station.
+            if unsafe { SetProcessWindowStation(self.station) } == 0
+                || unsafe { SetThreadDesktop(self.desktop) } == 0
+            {
+                return Err(last_error());
+            }
+            self.restored = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OriginalDesktop {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+// A null STARTUPINFO.lpDesktop makes CreateProcessAsUserW inherit the
+// scheduler's desktop. A restricted token may have no access, and USER32
+// can then fail initialization (0xC0000142) before child main() runs.
+// https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw
+// Use two private, noninteractive objects for this single launch only. Keep
+// their handles alive for the entire job, closing the desktop first.
+struct PrivateDesktop {
+    _desktop: Desktop,
+    _station: Station,
+    path: Vec<u16>,
+}
+
+impl PrivateDesktop {
+    fn new(token: &Handle) -> Result<Self> {
+        if session_id(token)? != 0 {
+            bail!("only a Session 0 task may create the boot desktop");
+        }
+        Self::create(token)
+    }
+
+    fn create(token: &Handle) -> Result<Self> {
+        let user = CurrentSid::from_token(token)?.string()?;
+        // A DACL alone is insufficient. An object created by a high-integrity
+        // launcher may otherwise be unwritable by its medium-integrity child.
+        // No existing station, desktop or application ACL is changed.
+        let descriptor =
+            new_descriptor(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{user})S:(ML;;NW;;;ME)"))?;
+        let security = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        let name = format!("FrpPilot-{}", uuid::Uuid::new_v4().simple());
+        let raw = unsafe {
+            CreateWindowStationW(
+                wide_str(&name).as_ptr(),
+                CWF_CREATE_ONLY,
+                GENERIC_ALL,
+                &security,
+            )
+        };
+        if raw.is_null() {
+            return Err(last_error().context("create boot station"));
+        }
+        let station = Station(raw);
+        let mut original = OriginalDesktop::enter(&station)?;
+        let raw = unsafe {
+            CreateDesktopW(
+                windows_sys::core::w!("Default"),
+                null(),
+                null(),
+                0,
+                GENERIC_ALL,
+                &security,
+            )
+        };
+        let desktop = if raw.is_null() {
+            Err(last_error().context("create boot desktop"))
+        } else {
+            Ok(Desktop(raw))
+        };
+        original.restore()?;
+        Ok(Self {
+            _desktop: desktop?,
+            _station: station,
+            path: wide_str(&format!(r"{name}\Default")),
+        })
+    }
+}
+
+fn run_child(token: &Handle, exe: &Path, command: &str, desktop: &mut [u16]) -> Result<i32> {
+    if desktop.last() != Some(&0) {
+        bail!("invalid desktop name");
+    }
     // Assign at creation, so even an abrupt Task Scheduler stop cannot
     // leave a child between CreateProcess and AssignProcessToJobObject.
     let raw = unsafe { CreateJobObjectW(null(), null()) };
@@ -370,6 +508,7 @@ fn run_child(token: &Handle, exe: &Path, command: &str) -> Result<i32> {
     }
     let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
     startup.lpAttributeList = attrs.0;
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let mut command = wide_str(command);
@@ -406,6 +545,107 @@ fn run_child(token: &Handle, exe: &Path, command: &str) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::StationsAndDesktops::{GetUserObjectInformationW, UOI_NAME};
+
+    fn object_name(handle: HANDLE) -> String {
+        let mut name = [0u16; 512];
+        let mut bytes = 0;
+        assert_ne!(
+            unsafe {
+                GetUserObjectInformationW(
+                    handle,
+                    UOI_NAME,
+                    name.as_mut_ptr().cast(),
+                    size_of::<[u16; 512]>() as u32,
+                    &mut bytes,
+                )
+            },
+            0
+        );
+        let end = name.iter().position(|v| *v == 0).unwrap();
+        String::from_utf16(&name[..end]).unwrap()
+    }
+
+    fn desktop_name() -> String {
+        let station = object_name(unsafe { GetProcessWindowStation() });
+        let desktop = object_name(unsafe { GetThreadDesktop(GetCurrentThreadId()) });
+        format!(r"{station}\{desktop}")
+    }
+
+    #[test]
+    fn private_desktop_selection_restores_broker_and_preserves_child_security() {
+        // Station selection is process-global. Keep the test runner and
+        // unrelated tests on their original desktop.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "{}::desktop_worker",
+                    module_path!().split_once("::").unwrap().1
+                ),
+                "--ignored",
+                "--nocapture",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    #[ignore = "only run in an isolated bootstrap process"]
+    fn desktop_worker() {
+        if !std::env::args_os().any(|s| s == "--exact") {
+            return;
+        }
+        let original = process_token(TOKEN_QUERY).unwrap();
+        if matches!(
+            verify_background_token(&original),
+            Err(TokenRefusal::Account)
+        ) {
+            return;
+        }
+        let before = desktop_name();
+        let limited = reduced_token(&original).unwrap();
+        if session_id(&limited).unwrap() != 0 {
+            assert!(PrivateDesktop::new(&limited).is_err());
+        }
+        // Exercise the exact creation code in the worker, including in a
+        // dedicated CI test process outside of the scheduler's Session 0.
+        let mut private = match PrivateDesktop::create(&limited) {
+            Ok(value) => value,
+            // Only administrators may specify a station name. The normal
+            // desktop is deliberately not used as a fallback. An elevated
+            // CI worker must exercise the full path below.
+            // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-createwindowstationw
+            Err(e)
+                if verify_background_token(&original).is_ok()
+                    && e.to_string() == "create boot station"
+                    && e.downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::raw_os_error)
+                        == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32) =>
+            {
+                assert_eq!(desktop_name(), before);
+                eprintln!("Named private station correctly refused for an ordinary user");
+                return;
+            }
+            Err(e) => panic!("private station creation failed: {e:?}"),
+        };
+        assert_eq!(desktop_name(), before);
+        let name = String::from_utf16(&private.path[..private.path.len() - 1]).unwrap();
+        assert!(name.starts_with("FrpPilot-") && name.ends_with(r"\Default"));
+        let exe = std::env::current_exe().unwrap();
+        let command = format!(
+            "\"{}\" --exact {}::restricted_child_probe --ignored --nocapture",
+            exe.display(),
+            module_path!().split_once("::").unwrap().1
+        );
+        assert_eq!(
+            run_child(&limited, &exe, &command, &mut private.path).unwrap(),
+            27
+        );
+        drop(private);
+        assert_eq!(desktop_name(), before);
+    }
 
     #[test]
     #[ignore = "read-only check of this Windows account and host installation ACLs"]
@@ -505,7 +745,7 @@ mod tests {
             exe.display(),
             module_path!().split_once("::").unwrap().1,
         );
-        assert_eq!(run_child(&limited, &exe, &command).unwrap(), 27);
+        assert_eq!(run_child(&limited, &exe, &command, &mut [0]).unwrap(), 27);
     }
 
     #[test]
@@ -522,6 +762,10 @@ mod tests {
         );
         assert_ne!(in_job, 0);
         assert_eq!(preflight(true), Ok(None));
+        if std::env::args_os().any(|s| s == "--nocapture") {
+            let name = desktop_name();
+            assert!(name.starts_with("FrpPilot-") && name.ends_with(r"\Default"));
+        }
         std::process::exit(27);
     }
 }

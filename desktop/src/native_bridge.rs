@@ -93,9 +93,12 @@ pub fn navigate<R: tauri::Runtime>(
         None => None,
     };
     // Only presentation actions skip the daemon probe. In particular dragging
-    // must begin before pointerup. Close can stop an owned manager and goes
-    // through the authenticated worker below, like the other service actions.
-    if matches!(action, "start-drag" | "minimize" | "toggle-maximize") && payload.is_none() {
+    // must begin before pointerup. Closing the window is a minimize action.
+    if matches!(
+        action,
+        "start-drag" | "minimize" | "close" | "toggle-maximize"
+    ) && payload.is_none()
+    {
         let lifecycle = app.state::<ShutdownState>();
         if lifecycle.phase.load(Ordering::Acquire) == 0
             && !lifecycle.daemon_failed.load(Ordering::Acquire)
@@ -103,7 +106,7 @@ pub fn navigate<R: tauri::Runtime>(
             if let Some(w) = app.get_webview_window("main") {
                 let result = match action {
                     "start-drag" => w.start_dragging(),
-                    "minimize" => w.minimize(),
+                    "minimize" | "close" => w.minimize(),
                     "toggle-maximize" => w.is_maximized().and_then(|maximized| {
                         if maximized {
                             w.unmaximize()
@@ -243,7 +246,6 @@ pub fn navigate<R: tauri::Runtime>(
                 }
                 "open-data-dir" => open_data_dir(&app),
                 "hide-to-tray" if payload.is_none() => w.hide().map_err(|_| "无法隐藏到托盘")?,
-                "close" if payload.is_none() => request_shutdown(&app),
                 "reconnect" => {
                     reconnect_window(&app, next_origin_url(&expected)?);
                 }

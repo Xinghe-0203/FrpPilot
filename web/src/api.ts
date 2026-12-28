@@ -185,12 +185,17 @@ export async function api<T>(
   }
 }
 export const enc = encodeURIComponent;
+// Creating one formatter per row is expensive when opening a full log buffer.
+const dateTime = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "numeric", day: "numeric",
+  hour: "numeric", minute: "2-digit", second: "2-digit", hour12: false,
+});
 export function date(v: number | string | null | undefined) {
   if (v === null || v === undefined) return "—";
   const d = new Date(typeof v === "number" && v < 100000000000 ? v * 1000 : v);
   return Number.isNaN(d.valueOf())
     ? "—"
-    : d.toLocaleString("zh-CN", { hour12: false });
+    : dateTime.format(d);
 }
 export function size(v: number | null | undefined) {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
@@ -254,6 +259,7 @@ export type TelemetrySourceStatus = {
   source_id: string;
   name: string;
   status: string;
+  counter_scope?: string | null;
   sampled_at: number | null;
   server_started_at: number | null;
   warning: string | null;

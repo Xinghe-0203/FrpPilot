@@ -19,18 +19,19 @@ def main():
         page.on("pageerror", lambda e:errors.append(str(e)))
         page.goto(f"http://127.0.0.1:{server.server_port}/")
         expect(page.get_by_text("服务已连接", exact=True)).to_be_visible()
-        # At a compact desktop viewport, the quick-create shortcut used to
-        # render inside the inert main area while the menu remained open.
+        # The compact menu contains navigation only. Leave it before opening an editor.
         page.set_viewport_size({"width": 690,"height":800})
         page.get_by_role("button",name="打开菜单").click()
-        page.get_by_role("button",name="快速新建配置").click()
+        expect(page.locator('.sidebar-shortcuts, #quick-profile')).to_have_count(0)
+        page.get_by_role("button",name="总览",exact=True).click()
+        page.locator('[data-action="create-profile"]').click()
         compact_dialog=page.locator('[role="dialog"][aria-label="连接配置"]')
         expect(compact_dialog).to_be_visible()
         compact_name=compact_dialog.get_by_label("配置名称")
         compact_name.evaluate("(e)=>e.focus()")
         page.keyboard.insert_text("compact-中文")
         if compact_name.input_value()!="compact-中文":
-            failures.append("mobile sidebar quick-create mounted an inert/unfocusable editor")
+            failures.append("mobile create mounted an inert/unfocusable editor")
             page.keyboard.press("Escape")
             # Reset the narrow menu without affecting ordinary desktop flow.
             page.reload()
@@ -38,8 +39,8 @@ def main():
         else:
             compact_dialog.get_by_role("button",name="取消",exact=True).click()
         page.set_viewport_size({"width":1280,"height":800})
-        # Desktop defaults reduced compositing, and manual selection persists.
-        expect(page.locator("html")).to_have_attribute("data-effects","reduced")
+        # Full effects by default, with an explicit reduced setting persisted.
+        expect(page.locator("html")).to_have_attribute("data-effects","full")
         page.get_by_role("button",name="设置 / 关于").click()
         effects=page.get_by_label("视觉效果")
         effects.select_option("full")

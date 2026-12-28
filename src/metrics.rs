@@ -60,7 +60,7 @@ pub struct DashboardTotals {
 }
 
 #[derive(Debug)]
-struct MissingEndpoint;
+pub(crate) struct MissingEndpoint;
 
 impl std::fmt::Display for MissingEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -222,7 +222,8 @@ pub async fn sample(config: &MetricsConfig) -> Result<MetricsSnapshot> {
     }
     // FRPS exposes /api/serverinfo even with enablePrometheus=false. Reuse
     // only this dashboard's origin and never retry an auth or redirect error.
-    // Per-profile matching still requires the original Prometheus series.
+    // Dashboard v2 may also expose daily proxy counters independently of
+    // Prometheus. Older servers can still supply totals without v2.
     let mut url = endpoint(&config.server_url, "/metrics", false)?;
     url.set_path("/api/serverinfo");
     let body = fetch(
@@ -234,12 +235,24 @@ pub async fn sample(config: &MetricsConfig) -> Result<MetricsSnapshot> {
     .await?;
     let totals = serde_json::from_slice::<DashboardTotals>(&body)
         .map_err(|_| anyhow!("invalid FRPS Dashboard statistics"))?;
+    let (proxies, warning) = match tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::telemetry::dashboard_rows(config, &client),
+    )
+    .await
+    {
+        Ok(Ok(rows)) => (rows, None),
+        _ => (
+            Vec::new(),
+            Some("Dashboard 汇总正常，代理明细暂不可用，请核对 V2 接口和读取权限。".into()),
+        ),
+    };
     Ok(MetricsSnapshot {
         source: "frps_dashboard",
         sampled_at: now_ms(),
-        proxies: Vec::new(),
+        proxies,
         totals: Some(totals),
-        warning: None,
+        warning,
         counter_scope: "dashboard_server_totals_may_reset",
         server_started_at: None,
     })

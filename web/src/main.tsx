@@ -62,6 +62,8 @@ import {
   connectionFilterOptions,
   filterConnections,
   redactDiagnostic,
+  dashboardAddress,
+  logSeverity,
   safeLogText,
   type ConnectionFilter,
 } from "./operations";
@@ -74,6 +76,7 @@ import {
   ConnectionTools,
   Pagination,
   Field,
+  DashboardField,
   Status,
   ProcessStatus,
   Modal,
@@ -129,15 +132,20 @@ type EditorSelection={id?:string;input:Input;focusProxy?:string;revision?:string
 const StableProfileEditor=React.memo(ProfileEditor);
 const LogLine=React.memo(function LogLine({timestamp,level,message}:Log){
   return (
-    <div className={"log-line log-"+level.toLowerCase().replace(/[^a-z]/g,"")}>
-      <span className="muted">{date(timestamp)}</span> [{level}] {redactDiagnostic(message)}
+    <div className={"log-line log-" + level}>
+      <time className="log-time">{date(timestamp)}</time>
+      <span className="log-level">{level.toUpperCase()}</span>
+      <span className="log-message">{redactDiagnostic(message)}</span>
     </div>
   );
 });
 function App() {
   const foreground=usePageVisible();
   const desktopReconnect=useRef(false);
-  const [effects,setEffects]=useState(()=>localStorage.getItem("visualEffects")??"auto");
+  const [effects,setEffects]=useState(()=>localStorage.getItem("visualEffects")==="reduced"?"reduced":"full");
+  const [refreshing,setRefreshing]=useState(false);
+  const manualRefresh = useRef(0);
+  const initialHealth=useRef<Promise<Health>|null>(null);
   const refreshSequence=useRef(0),authEpoch=useRef(0),actionLock=useRef(false);
   const metricDraftVersion=useRef(0);
   const refreshFlight=useRef<{controller:AbortController;run:Promise<void>}|null>(null);
@@ -222,7 +230,7 @@ function App() {
       new_password: "",
       confirmation: "",
     });
-  const media = useRef(window.matchMedia("(prefers-color-scheme: dark)"));
+  const media = useMemo(() => window.matchMedia("(prefers-color-scheme: dark)"), []);
   const [view, setView] = useState<"local" | "remote" | null>(null);
   const local = useLocalMonitor(!!session?.authenticated && foreground && (
     page === "overview" || (page === "settings" && settingsTab === "monitor") ||
@@ -266,21 +274,27 @@ function App() {
   useEffect(() => {
     if (session?.desktop_session && settingsTab==="security") setSettingsTab("general");
   }, [session?.desktop_session, settingsTab]);
-  useEffect(()=>{
-    localStorage.setItem("visualEffects",effects);
-    document.documentElement.dataset.effects=(effects==="reduced"||(effects==="auto"&&health?.mode==="desktop"))?"reduced":"full";
-  },[effects,health?.mode]);
+  React.useLayoutEffect(() => {
+    localStorage.setItem("visualEffects", effects);
+    document.documentElement.dataset.effects = effects === "reduced" ? "reduced" : "full";
+  }, [effects]);
   const getSession = useCallback(async () => {
     // /health is read-only and public, even when the session has expired.
     // Discover mode independently so an invalid desktop session never looks
     // like an ordinary remote Web login. Mode is presentation only.
     setModeError("");
-    void api<Health>("/health").then(h=>{
-      if(mounted.current){setServiceMode(h.mode??"web");setModeError("");}
-    }).catch(()=>{if(mounted.current)setModeError("无法识别管理服务，请重试连接。");});
+    const healthRead = api<Health>("/health");
+    initialHealth.current = healthRead;
+    void healthRead.then(h=>{
+      if (mounted.current) { setServiceMode(h.mode ?? "web"); setModeError(""); }
+    }).catch(() => {
+      if (initialHealth.current === healthRead) initialHealth.current = null;
+      if (mounted.current) setModeError("无法识别管理服务，请重试连接。");
+    });
     try {
       const s = await api<Session>("/session");
       if (!mounted.current) return;
+      if (!s.authenticated) initialHealth.current = null;
       setToken(s.csrf_token);
       setSession(s);
       setAuthError("");
@@ -295,20 +309,20 @@ function App() {
       mounted.current = false;
     };
   }, [getSession]);
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     const apply = () =>
       (document.documentElement.dataset.theme =
         theme === "system"
-          ? media.current.matches
+          ? media.matches
             ? "dark"
             : "light"
           : theme);
     apply();
     localStorage.setItem("theme", theme);
-    const m = media.current;
+    const m = media;
     m.addEventListener("change", apply);
     return () => m.removeEventListener("change", apply);
-  }, [theme]);
+  }, [theme, media]);
   useEffect(() => {
     if (notice?.kind !== "success") return;
     const timer = setTimeout(
@@ -319,6 +333,7 @@ function App() {
   }, [notice]);
   const resetSession = () => {
     authEpoch.current++;refreshSequence.current++;refreshFlight.current?.controller.abort();statusFlight.current?.abort();actionLock.current=false;batchLock.current=false;setWorking("");setBatchPending(null);
+    initialHealth.current = null;
     setToken();setSession({authenticated:false,setup_required:false});
     setProfiles([]);setRuntime([]);setInstalled([]);setCatalogLoaded(false);
     setCatalogError("");setHealth(null);lastVersionStatus.current="";setVersionProblems(null);setProblemError("");setProblemBusy(false);
@@ -384,13 +399,16 @@ function App() {
       const epoch=authEpoch.current;
       const run = (async () => {
         try {
+          // Reuse the public mode lookup only for this first catalog read.
+          const sessionHealth = initialHealth.current;
+          initialHealth.current = null;
           const [v, h] = await Promise.all([
             api<Version[]>("/versions/installed", "GET", undefined, signal),
-            api<Health>("/health", "GET", undefined, signal),
+            sessionHealth ?? api<Health>("/health", "GET", undefined, signal),
           ]);
           if (signal?.aborted||epoch!==authEpoch.current) return;
           setInstalled(x=>sameSnapshot(x,v));
-          setHealth(h);setServiceMode(h.mode??"web");
+          setHealth(old=>sameSnapshot(old,h));setServiceMode(h.mode??"web");
           setCatalogLoaded(true);
           setCatalogError("");
         } catch (e) {
@@ -601,7 +619,12 @@ function App() {
           ctrl.signal,
         );
         if (!ctrl.signal.aborted) {
-          setLogs(old=>sameSnapshot(old,v.slice(-300)));
+          const next = v.slice(-300).map(line => ({ ...line, level: logSeverity(line) }));
+          // Compare bounded fields directly instead of allocating and comparing
+          // two copies of the full log buffer on every poll.
+          setLogs(old => old.length === next.length && old.every((line, i) =>
+            line.timestamp === next[i].timestamp && line.level === next[i].level &&
+            line.message === next[i].message) ? old : next);
           setLogError("");
         }
       } catch (e) {
@@ -842,14 +865,16 @@ function App() {
   const [profileRevision,setProfileRevision]=useState(0);
   const selectedProfile=workspaceProfile;
   const detailOutsidePage=!!selectedProfile&&!visibleProfiles.some(p=>p.id===selectedProfile.id);
-  const visibleLogs = useMemo(()=>logs.filter(
-    (l) =>
-      (logLevel === "all" || l.level.toLowerCase() === logLevel) &&
-      (l.message + " " + l.level)
-        .toLowerCase()
-        .includes(logSearch.trim().toLowerCase()),
-  ),[logs,logLevel,logSearch]);
-  const availableLevels=useMemo(()=>[...new Set(logs.map(l=>l.level.toLowerCase()))].sort(),[logs]);
+  const visibleLogs = useMemo(() => {
+    const search = logSearch.trim().toLowerCase();
+    return logs.filter(l => (logLevel === "all" || l.level === logLevel) &&
+      (!search || l.level.includes(search) || l.message.toLowerCase().includes(search)));
+  }, [logs, logLevel, logSearch]);
+  const availableLevels = useMemo(() => {
+    const levels = new Set(logs.map(l => l.level));
+    if (logLevel !== "all") levels.add(logLevel);
+    return [...levels].sort();
+  }, [logs, logLevel]);
   // Preserve React element identity across independent process polls and
   // input edits. Only redraw/redact logs when their visible snapshot changes.
   const logRows=useMemo(()=>{
@@ -917,6 +942,7 @@ function App() {
   };
   function go(p: Page) {
     setPage(p);
+    if (p !== page) window.scrollTo(0, 0);
     setMenu(false);
     setNotice(null);
   }
@@ -936,7 +962,8 @@ function App() {
         }}
       >
         <div
-          className="card"
+          className="card session-card"
+          aria-busy={!session || (!serviceMode && !modeError)}
           style={{ maxWidth: 420, width: "100%", padding: 30 }}
         >
           <div className="brand" style={{ marginBottom: 18, padding: 0 }}>
@@ -1017,28 +1044,6 @@ function App() {
             <X size={16} />
           </button>
         </div>
-        {page !== "settings" && profiles.length > 0 && (
-          <div className="sidebar-profile">
-            <label htmlFor="quick-profile">快速定位配置</label>
-            <select
-              id="quick-profile"
-              value={workspaceProfile?.id ?? ""}
-              onChange={(e) => {
-                const target = e.target.value;
-                if (!target) return;
-                setSelectedProfileId(target);
-                setQuery(target);
-                setFilter("all");
-                setInspectorTab("overview");
-                if(page!=="proxies"&&page!=="config")go("profiles");
-              }}
-            >
-              <option value="">选择配置</option>
-              {profileOptions}
-            </select>
-          </div>
-        )}
-        {page !== "settings" && <div className="sidebar-shortcuts"><Button onClick={create}><Plus size={14}/>快速新建配置</Button>{desktopSession&&desktopBridge()&&<Button onClick={openStartupSettings}><Settings size={14}/>启动设置</Button>}</div>}
         <div>
           <div className="nav-label">管理</div>
           <nav id="main-navigation" className="nav" aria-label="主导航">
@@ -1072,7 +1077,7 @@ function App() {
         </div>
       </aside>
       <main className="main" inert={menu}>
-        <header className="topbar">
+        <header className="topbar" aria-busy={loading || refreshing || !!working}>
           <div className="breadcrumb">
             <button
               ref={navToggle}
@@ -1096,10 +1101,15 @@ function App() {
               <button
                 className="icon-btn"
                 aria-label="刷新状态"
+                aria-busy={refreshing}
                 disabled={!!working}
                 onClick={() => {
-                  void refresh();
-                  void refreshCatalog(undefined, true);
+                  setRefreshing(true);
+                  const request = refresh();
+                  const sequence = ++manualRefresh.current;
+                  void Promise.allSettled([request, refreshCatalog(undefined, true)]).then(() => {
+                    if (mounted.current && sequence === manualRefresh.current) setRefreshing(false);
+                  });
                 }}
               >
                 <RefreshCw size={17} />
@@ -1166,7 +1176,7 @@ function App() {
               title="连接总览"
               detail="查看客户端状态、本机网速和服务器流量。"
               action={
-                <Button kind="primary" onClick={create}>
+                <Button kind="primary" data-action="create-profile" onClick={create}>
                   <Plus size={17} />
                   新建连接
                 </Button>
@@ -1219,7 +1229,7 @@ function App() {
                     size={12}
                     style={{ verticalAlign: "-2px", marginRight: 4 }}
                   />
-                  {dashboardTotals ? "来自 Dashboard 的全服务器汇总。单个代理的读数需要启用 Prometheus。" : metrics?.warning
+                  {dashboardTotals ? "Dashboard 显示全服务器累计流量。各代理的入站和出站为今日统计。" : metrics?.warning
                     ? monitorNote(metrics.warning)
                     : "FRPS 累计读数，可能随重启归零。未接入数据保持 —。"}
                 </p></>}
@@ -1377,7 +1387,7 @@ function App() {
               </Card>
               {localView ? <LocalProcesses local={local} profiles={profiles}/> : <Card
                 title="服务器代理信息"
-                subtitle="FRPS 全局统计，与本地配置独立。"
+                subtitle={dashboardTotals ? "Dashboard 提供各代理今日流量，与服务器累计值分开统计。" : "FRPS 全局代理统计，与本地配置独立。"}
               >
                 {metrics?.proxies?.length ? (
                   <>
@@ -1388,8 +1398,8 @@ function App() {
                         <tr>
                           <th>代理名称</th>
                           <th>状态</th>
-                          <th>入站</th>
-                          <th>出站</th>
+                          <th>{dashboardTotals ? "今日入站" : "入站"}</th>
+                          <th>{dashboardTotals ? "今日出站" : "出站"}</th>
                           <th>活动连接</th>
                         </tr>
                       </thead>
@@ -1434,7 +1444,7 @@ function App() {
                   <Empty
                     icon={Globe}
                     title="无服务器代理读数"
-                    detail={dashboardTotals ? "当前 Dashboard 仅提供全局汇总。按代理查看需启用 Prometheus。" : "在设置中连接已启用 Prometheus 的 FRPS。"}
+                    detail={dashboardTotals ? "Dashboard 已提供全局累计，暂未返回代理读数。请检查代理状态与接口权限。" : "请在设置中填写 FRPS Dashboard 地址并检测连接。"}
                     action={
                       <Button
                         kind="ghost"
@@ -2224,7 +2234,7 @@ function App() {
                   ))}
                 </div>
               </Card>
-              <div style={{marginTop:16}}><Card title="界面性能" subtitle="减少额外阴影与渐变，适合虚拟机、远程桌面及低性能显卡；不影响后台连接。"><Field label="视觉效果"><select value={effects} onChange={e=>setEffects(e.target.value)}><option value="auto">自动（桌面减少效果）</option><option value="reduced">减少效果</option><option value="full">完整玻璃效果</option></select></Field></Card></div>
+              <div style={{marginTop:16}}><Card title="界面性能" subtitle="默认保留完整动效。远程桌面或低性能设备可选择减少效果，不影响后台连接。"><Field label="视觉效果"><select value={effects} onChange={e=>setEffects(e.target.value)}><option value="full">完整玻璃效果</option><option value="reduced">减少效果</option></select></Field></Card></div>
               {nativeDesktop && <StartupPanel active={page==="settings" && settingsTab==="general"}
                 profiles={profiles} saving={!!working} onAutoStart={(p, enabled) => {
                   const epoch = authEpoch.current;
@@ -2248,21 +2258,25 @@ function App() {
               <LocalSettings local={local} interval={sampling} onInterval={setSampling}/>
               <Card
                 title="FRPS 全局统计 · 概览"
-                subtitle="可选。优先读取 Prometheus，缺少代理指标时尝试同一 Dashboard 的全局统计。与下方按连接的监控源独立。"
+                subtitle="在总览的「FRPS」中查看全局累计流量。未启用 Prometheus 时自动读取 Dashboard，代理流量为今日统计。下方按连接监控需单独关联。"
               >
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
+                    const url = dashboardAddress(metricConfig.server_url);
+                    if (!url) return;
+                    setMetricErr("");
                     void action(
                       "metrics",
                       async () => {
                         await api("/metrics/settings", "PUT", {
-                          server_url: metricConfig.server_url,
+                          server_url: url,
                           username: metricConfig.username || undefined,
                           password: metricConfig.password || undefined,
                         });
                         setMetricConfig((m) => ({
                           ...m,
+                          server_url: url,
                           has_password: !!m.password,
                           password: undefined,
                         }));
@@ -2271,28 +2285,21 @@ function App() {
                         setView(null);
                         setMetricCheck(null);
                       },
-                      "监控数据源已保存",
+                      "全局 Dashboard 已保存，可在总览切换至 FRPS 查看流量",
                     );
                   }}
                 >
                   <div className="form-grid">
-                    <Field
+                    <DashboardField
                       label="Dashboard URL"
-                      full
-                      help="支持 HTTP 和 HTTPS，请填写实际 Dashboard 地址；默认 HTTP 可直接使用。"
-                    >
-                      <input
-                        type="url"
-                        placeholder="http://frps.example.com:7500"
-                        value={metricConfig.server_url}
-                        onChange={(e) => {metricDraftVersion.current++;
-                          setMetricConfig({
-                            ...metricConfig,
-                            server_url: e.target.value,
-                          });}
-                        }
-                      />
-                    </Field>
+                      value={metricConfig.server_url}
+                      disabled={!!working}
+                      onChange={server_url => {
+                        metricDraftVersion.current++;
+                        setMetricConfig(m => ({ ...m, server_url }));
+                        setMetricCheck(null);
+                      }}
+                    />
                     <Field label="用户名">
                       <input
                         value={metricConfig.username}
@@ -2332,7 +2339,7 @@ function App() {
                       type="submit"
                       disabled={
                         !!working ||
-                        !metricConfig.server_url ||
+                        !dashboardAddress(metricConfig.server_url) ||
                         !!metricConfig.username !== !!metricConfig.password ||
                         (!!metricConfig.has_password && !metricConfig.password)
                       }

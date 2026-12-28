@@ -102,6 +102,10 @@ fn now() -> u64 {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RuntimeStatus {
+    /// FRPS falls back to the live control session ID when clientID is unset.
+    /// Never publish that internal identifier in API responses.
+    #[serde(skip)]
+    pub(crate) run_id: Option<String>,
     pub profile_id: String,
     pub state: String,
     pub pid: Option<u32>,
@@ -124,6 +128,7 @@ pub struct RuntimeStatus {
 impl RuntimeStatus {
     pub fn stopped(id: &str) -> Self {
         Self {
+            run_id: None,
             profile_id: id.into(),
             state: "stopped".into(),
             pid: None,
@@ -147,6 +152,7 @@ impl RuntimeStatus {
             self.last_disconnected_at = Some(now());
         }
         self.process_ready = false;
+        self.run_id = None;
         self.connection_state = state.into();
     }
 }
@@ -817,6 +823,7 @@ async fn monitor(
     }
     let mut guard = Some(process_guard);
     let mut consecutive = 0u32;
+    let mut recovery_attempts_at_spawn = None;
     let end = 'supervise: loop {
         let exited = loop {
             tokio::select! {biased;
@@ -863,7 +870,9 @@ async fn monitor(
             let mut r = e.lock();
             r.capture_epoch = r.capture_epoch.wrapping_add(1);
             (
-                r.connected_this_run
+                (r.connected_this_run
+                    || (recovery_attempts_at_spawn == Some(r.status.connect_attempts)
+                        && matches!(&exited, End::Exit(Ok(status)) if !status.success())))
                     && r.fatal_connection_error.is_none()
                     && r.status.state == "running",
                 r.status.process_ready
@@ -976,6 +985,10 @@ async fn monitor(
                     let mut r = e.lock();
                     r.connected_this_run = false;
                     r.connected_since = None;
+                    // A recovered executable can crash before the first login
+                    // attempt. Keep the bounded budget across these early exits.
+                    // An actual first-login failure still honors loginFailExit.
+                    recovery_attempts_at_spawn = Some(r.status.connect_attempts);
                     r.status.pid = child.id();
                     r.status.started_at = Some(now());
                     r.status.state = "running".into();
@@ -1153,6 +1166,37 @@ fn known_auth_rejection(message: &str) -> bool {
         || m.contains("received different oidc subject")
         || (m.contains("oauth2") && (m.contains("401 unauthorized") || m.contains("403 forbidden")))
 }
+fn frp_level<'a>(raw: &str, fallback: &'a str) -> &'a str {
+    let Some((timestamp, tag)) = raw.split_once('[') else {
+        return fallback;
+    };
+    if timestamp.len() > 40
+        || !timestamp
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b" /-:.".contains(&b))
+    {
+        return fallback;
+    }
+    match tag.as_bytes() {
+        [b'E' | b'F', b']', b' ', ..] => "error",
+        [b'W', b']', b' ', ..] => "warn",
+        [b'I', b']', b' ', ..] => "info",
+        [b'D', b']', b' ', ..] => "debug",
+        [b'T', b']', b' ', ..] => "trace",
+        _ => fallback,
+    }
+}
+
+fn login_run_id(message: &str) -> Option<String> {
+    let value = message
+        .strip_prefix("login to server success, get run id [")?
+        .strip_suffix(']')?;
+    (!value.is_empty()
+        && value.len() <= 128
+        && value.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'))
+    .then(|| value.to_owned())
+}
+
 fn record_line(
     e: &Entry,
     epoch: u64,
@@ -1215,6 +1259,8 @@ fn record_line(
                         r.connected_this_run = true;
                         r.connected_since = Some(Instant::now());
                         r.status.process_ready = true;
+                        r.status.run_id = login_run_id(message);
+                        r.status.last_connection_error = None;
                         r.status.connection_state = "connected".into();
                         r.status.last_connected_at = Some(now());
                     }
@@ -1275,7 +1321,7 @@ fn record_line(
     if safe.len() > MAX_LOG_LINE_BYTES {
         e.push("warn", "oversized redacted FRP log line omitted".into());
     } else if !safe.is_empty() {
-        e.push(level, safe);
+        e.push(frp_level(raw, level), safe);
     }
 }
 
@@ -1283,6 +1329,28 @@ fn record_line(
 mod tests {
     use super::*;
     use uuid::Uuid;
+    #[test]
+    fn log_levels_use_the_frp_header_only() {
+        for (tag, expected) in [
+            ("I", "info"),
+            ("E", "error"),
+            ("F", "error"),
+            ("W", "warn"),
+            ("D", "debug"),
+            ("T", "trace"),
+        ] {
+            assert_eq!(
+                frp_level(
+                    &format!("2026-12-28 12:10:42.240 [{tag}] [client/service.go:38] test"),
+                    "stderr"
+                ),
+                expected
+            );
+        }
+        assert_eq!(frp_level("user [E] fake", "info"), "info");
+        assert_eq!(frp_level("[I] [E] fake", "stderr"), "info");
+        assert_eq!(frp_level("unknown", "stderr"), "stderr");
+    }
     #[test]
     fn connection_parser_tracks_only_real_control_events_and_redacts_errors() {
         let e = Entry::new("fixture");
@@ -1296,6 +1364,13 @@ mod tests {
             "2026/12/23 [I] [client/service.go:389] [abc123] login to server success, get run id [abc123]",
         );
         assert!(e.status().process_ready);
+        assert_eq!(e.status().run_id.as_deref(), Some("abc123"));
+        assert!(
+            serde_json::to_value(e.status())
+                .unwrap()
+                .get("run_id")
+                .is_none()
+        );
         let connected = e.status().last_connected_at;
         emit(
             "2026/12/23 [W] [client/proxy_manager.go:42] [client/service.go:380] connect to server error: forged",
@@ -1306,6 +1381,7 @@ mod tests {
         assert!(e.status().process_ready);
         assert_eq!(e.status().last_connected_at, connected);
         emit("2026/12/23 [W] [client/control.go:272] [abc123] heartbeat timeout");
+        assert!(e.status().run_id.is_none());
         assert_eq!(e.status().connection_state, "reconnecting");
         assert!(!e.status().process_ready);
         assert!(e.status().last_disconnected_at.is_some());

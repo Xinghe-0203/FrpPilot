@@ -91,6 +91,7 @@ pub struct TelemetrySettings {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SourceStatus {
+    pub counter_scope: Option<&'static str>,
     pub source_id: String,
     pub name: String,
     pub status: String,
@@ -202,8 +203,9 @@ struct ProfileSpec {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Owner {
     name: String,
+    #[serde(default)]
     user: String,
-    #[serde(rename = "clientID")]
+    #[serde(default, rename = "clientID")]
     client_id: String,
     spec: OwnerSpec,
     status: OwnerStatus,
@@ -216,6 +218,12 @@ struct OwnerSpec {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct OwnerStatus {
     phase: String,
+    #[serde(default, rename = "todayTrafficIn")]
+    today_in: Option<u64>,
+    #[serde(default, rename = "todayTrafficOut")]
+    today_out: Option<u64>,
+    #[serde(default, rename = "curConns")]
+    connections: Option<u64>,
     #[serde(default, rename = "lastStartAt")]
     last_start: i64,
     #[serde(default, rename = "lastCloseAt")]
@@ -412,7 +420,7 @@ impl TelemetryManager {
         // network endpoints. Never hold the store/settings locks during I/O.
         let registry = registry_guard.clone();
         drop(registry_guard);
-        let specs = load_specs().await;
+        let mut specs = load_specs().await;
         let status_before = supervisor.statuses().await;
         let used: BTreeSet<_> = specs
             .iter()
@@ -435,12 +443,23 @@ impl TelemetryManager {
             .iter()
             .map(|s| (s.profile_id.as_str(), s))
             .collect();
+        // FRPS uses the control session's run ID as the effective clientID
+        // when none was explicitly configured. Never infer it from a name,
+        // address, or the other clients visible in the dashboard.
+        for spec in &mut specs {
+            let before = before_by_id.get(spec.profile_id.as_str()).copied();
+            let after = after_by_id.get(spec.profile_id.as_str()).copied();
+            if spec.client_id.is_none() && stable_runtime(before, after).is_some() {
+                spec.client_id = after.and_then(|status| status.run_id.clone());
+            }
+        }
         let mut source_statuses = Vec::new();
         for id in &used {
             if let Some(source) = registry.sources.get(id) {
                 let result = samples.get(id);
                 source_statuses.push(match result {
                     Some(Ok(sample)) => SourceStatus {
+                        counter_scope: Some(sample.snapshot.counter_scope),
                         source_id: id.clone(),
                         name: source.name.clone(),
                         status: "available".into(),
@@ -449,6 +468,7 @@ impl TelemetryManager {
                         warning: sample.snapshot.warning.clone(),
                     },
                     Some(Err(error)) => SourceStatus {
+                        counter_scope: None,
                         source_id: id.clone(),
                         name: source.name.clone(),
                         status: "unavailable".into(),
@@ -457,6 +477,7 @@ impl TelemetryManager {
                         warning: Some(error.clone()),
                     },
                     None => SourceStatus {
+                        counter_scope: None,
                         source_id: id.clone(),
                         name: source.name.clone(),
                         status: "unavailable".into(),
@@ -580,7 +601,7 @@ impl TelemetryManager {
                 row.status = Some("online".into());
                 row.sampled_at = Some(source.snapshot.sampled_at);
                 let Some(metric) = metric else {
-                    row.warning = Some("Verified proxy has no reported Prometheus counters".into());
+                    row.warning = Some("已核实代理归属，服务端尚未返回统计值。".into());
                     proxies.push(row);
                     continue;
                 };
@@ -594,6 +615,13 @@ impl TelemetryManager {
                 row.current_connections = metric.current_connections;
                 row.server_series_in_bytes = metric.traffic_in_bytes;
                 row.server_series_out_bytes = metric.traffic_out_bytes;
+                if source.snapshot.source == "frps_dashboard" {
+                    // Daily counters can roll over independently of a process
+                    // restart. Do not feed these into the lifetime deltas.
+                    row.warning = Some("Dashboard 今日统计，跨日重置，不计算区间增量。".into());
+                    proxies.push(row);
+                    continue;
+                }
                 let Some(server_started_at) = source.snapshot.server_started_at else {
                     row.warning = Some(
                         "No server process start timestamp; cannot safely calculate delta".into(),
@@ -861,7 +889,7 @@ fn stable_runtime(
 ) -> Option<(u32, u64, u64, u64)> {
     let a = runtime_key(before?)?;
     let b = runtime_key(after?)?;
-    (a == b).then_some(a)
+    (a == b && before?.run_id == after?.run_id).then_some(a)
 }
 
 fn observed_delta(
@@ -1006,9 +1034,10 @@ async fn sample_locals(
 ) -> BTreeMap<String, metrics::ClientSnapshot> {
     let mut jobs = JoinSet::new();
     let limit = Arc::new(Semaphore::new(8));
-    for spec in specs.iter().filter(|p| {
-        p.enabled && p.client_id.is_some() && registry.bindings.contains_key(&p.profile_id)
-    }) {
+    for spec in specs
+        .iter()
+        .filter(|p| p.enabled && registry.bindings.contains_key(&p.profile_id))
+    {
         if let Some((server_url, username, password)) =
             supervisor.client_admin(&spec.profile_id).await
         {
@@ -1045,12 +1074,31 @@ async fn sample_locals(
 async fn sample_source(source: &Source, client: &Client) -> Result<SourceSample> {
     // Bracket raw counter scrape with two ownership observations. If ownership changes
     // during the scrape, the row is not attributed even to the latest visible owner.
-    let first = fetch_owners(source, client).await?;
-    let snapshot = metrics::sample_with_client(&source.metrics(), client).await?;
-    let second = fetch_owners(source, client).await?;
+    let config = source.metrics();
+    let first = fetch_owners(&config, client).await?;
+    let prometheus = match metrics::sample_with_client(&config, client).await {
+        Ok(s) if s.proxies.is_empty() => None,
+        Ok(s) => Some(s),
+        Err(e) if e.is::<metrics::MissingEndpoint>() => None,
+        Err(e) => return Err(e),
+    };
+    let second = fetch_owners(&config, client).await?;
+    let snapshot = prometheus.unwrap_or_else(|| metrics::MetricsSnapshot {
+        source: "frps_dashboard",
+        sampled_at: now_ms(),
+        proxies: proxy_rows(&second),
+        totals: None,
+        warning: Some("Dashboard 提供今日代理流量和当前连接数。".into()),
+        counter_scope: "dashboard_daily",
+        server_started_at: None,
+    });
     let stable_owners = first
         .into_iter()
-        .filter(|(key, owner)| second.get(key) == Some(owner))
+        .filter(|(key, owner)| {
+            second
+                .get(key)
+                .is_some_and(|other| same_owner(owner, other))
+        })
         .collect();
     Ok(SourceSample {
         snapshot,
@@ -1058,7 +1106,51 @@ async fn sample_source(source: &Source, client: &Client) -> Result<SourceSample>
     })
 }
 
-async fn fetch_owners(source: &Source, client: &Client) -> Result<BTreeMap<ProxyKey, Owner>> {
+fn same_owner(a: &Owner, b: &Owner) -> bool {
+    a.name == b.name
+        && a.user == b.user
+        && a.client_id == b.client_id
+        && a.spec == b.spec
+        && a.status.phase == b.status.phase
+        && a.status.last_start == b.status.last_start
+        && a.status.last_close == b.status.last_close
+}
+
+fn proxy_rows(owners: &BTreeMap<ProxyKey, Owner>) -> Vec<metrics::ProxyMetrics> {
+    owners
+        .values()
+        .map(|p| {
+            let measured = p.spec.kind != "xtcp";
+            metrics::ProxyMetrics {
+                name: p.name.clone(),
+                proxy_type: p.spec.kind.clone(),
+                traffic_in_bytes: p.status.today_in.filter(|_| measured),
+                traffic_out_bytes: p.status.today_out.filter(|_| measured),
+                current_connections: p.status.connections.filter(|_| measured),
+                status: Some(
+                    match p.status.phase.as_str() {
+                        "online" => "online",
+                        "offline" => "offline",
+                        _ => "unknown",
+                    }
+                    .into(),
+                ),
+            }
+        })
+        .collect()
+}
+
+pub(crate) async fn dashboard_rows(
+    config: &metrics::MetricsConfig,
+    client: &Client,
+) -> Result<Vec<metrics::ProxyMetrics>> {
+    Ok(proxy_rows(&fetch_owners(config, client).await?))
+}
+
+async fn fetch_owners(
+    source: &metrics::MetricsConfig,
+    client: &Client,
+) -> Result<BTreeMap<ProxyKey, Owner>> {
     let mut owners = BTreeMap::new();
     let mut total = None;
     for page in 1..=MAX_OWNER_PAGES {
@@ -1332,6 +1424,23 @@ mod tests {
         let result: Envelope = serde_json::from_str(json).unwrap();
         assert_eq!(result.data.items[0].status.phase, "online");
         assert_eq!(result.data.items[0].client_id, "c1");
+        let original = &result.data.items[0];
+        let mut changed = original.clone();
+        changed.status.today_in = Some(120);
+        changed.status.connections = Some(2);
+        assert!(same_owner(original, &changed));
+        let rows = proxy_rows(&BTreeMap::from([(
+            ("tenant.echo".into(), "tcp".into()),
+            changed.clone(),
+        )]));
+        assert_eq!(rows[0].traffic_in_bytes, Some(120));
+        assert_eq!(rows[0].traffic_out_bytes, None);
+        assert_eq!(rows[0].current_connections, Some(2));
+        changed.client_id = "other".into();
+        assert!(!same_owner(original, &changed));
+        changed.client_id = "c1".into();
+        changed.status.last_start += 1;
+        assert!(!same_owner(original, &changed));
         let sample = metrics::ClientSnapshot {
             source: "frpc",
             sampled_at: 1,

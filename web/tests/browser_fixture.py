@@ -155,7 +155,10 @@ class Handler(SimpleHTTPRequestHandler):
                 else:result={'proxies':[row]+([{**row,'name':f'fixture-proxy-{i:03d}'} for i in range(1,512)] if stress_tables else []),'revision':p['revision']}
             elif seg[3]=='logs':
                 if len(seg)==5 and seg[4]=='clear':cleared_logs.add(p['id']);result={'ok':True,'cleared':1}
-                else:result=[] if p['id'] in cleared_logs else [{'timestamp':int(time.time()*1000),'level':'INFO','message':'fixture log, not actual FRP; token=fixture-secret'}]
+                else:result=[] if p['id'] in cleared_logs else [
+                    {'timestamp':int(time.time()*1000),'level':level,
+                     'message':'fixture log, not actual FRP; token=fixture-secret' if level=='INFO' else 'example event '+level}
+                    for level in ('INFO','ERROR','WARN','DEBUG','TRACE','verify','stderr')]
         data=json.dumps(result).encode()
         self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
 def main():
@@ -225,11 +228,12 @@ def main():
         for n in (1,2):
             page.get_by_role('button',name='新增监控源').click()
             page.get_by_label('监控源名称').fill(f'Fixture server {n}')
-            page.get_by_label('FRPS Dashboard 地址').fill(f'https://example{n}.invalid')
+            page.get_by_label('FRPS Dashboard 地址').fill('https://example1.invalid' if n == 1 else 'example2.invalid:7500')
             page.get_by_label('监控源用户名').fill('fixture-monitor')
             page.get_by_label('监控源密码').fill('fixture-telemetry-password')
             page.get_by_role('button',name='保存监控源').click()
             expect(page.get_by_text(f'Fixture server {n}',exact=True)).to_be_visible()
+        expect(page.get_by_text('http://example2.invalid:7500',exact=True)).to_be_visible()
         page.get_by_role('button',name='连接与隧道').click()
         page.get_by_label('关联 FRPS 监控源').select_option('fixture-source-2')
         page.get_by_role('button',name='保存关联').click()
@@ -239,6 +243,23 @@ def main():
         expect(page.locator('[aria-label="观测期间入站增量数值"]')).to_have_text('—')
         expect(page.get_by_text('1.0 KiB / 2.0 KiB',exact=True)).to_be_visible()
         assert telemetry_bindings['profile-1']=='fixture-source-2'
+        # A Dashboard without Prometheus returns daily counters, never interval deltas.
+        panel=page.get_by_role('region',name='连接使用流量')
+        panel.get_by_role('button',name='收起统计').click()
+        page.route('**/api/v1/telemetry',lambda route:route.fulfill(json={
+            'sampled_at':1700000000000, 'counter_scope':'frps_series_and_verified_observed_deltas',
+            'sources':[{'source_id':'fixture-source-2','counter_scope':'dashboard_daily','status':'available'}],
+            'profiles':[{'profile_id':'profile-1','expected_proxies':1,'verified_proxies':1,'delta_coverage':0}],
+            'proxies':[{'profile_id':'profile-1','source_id':'fixture-source-2','name':'fixture-tcp',
+                        'effective_name':'fixture-user.fixture-tcp','proxy_type':'tcp','attribution':'verified_current_owner',
+                        'server_series_in_bytes':32768,'server_series_out_bytes':16384,'current_connections':2}],
+        }))
+        panel.get_by_role('button',name='显示统计').click()
+        expect(panel.get_by_label('代理今日入站数值')).to_have_text('32.0 KiB')
+        expect(panel.get_by_label('代理今日出站数值')).to_have_text('16.0 KiB')
+        expect(panel.get_by_text('连续有效采样待确认')).to_have_count(0)
+        expect(panel.get_by_text('32.0 KiB / 16.0 KiB',exact=True)).to_be_visible()
+        page.unroute('**/api/v1/telemetry')
         page.get_by_label('关联 FRPS 监控源').select_option('')
         page.get_by_role('button',name='保存关联').click()
         expect(page.get_by_text('先关联您拥有权限的监控源',exact=False)).to_be_visible()
@@ -283,6 +304,13 @@ def main():
         page.get_by_role('button',name='日志',exact=True).click()
         expect(page.get_by_text('fixture log, not actual FRP',exact=False)).to_be_visible()
         assert 'fixture-secret' not in page.locator('.log-box').inner_text()
+        colors=page.locator('.log-level').evaluate_all('els=>els.map(e=>getComputedStyle(e).color)')
+        assert len(set(colors))==7,colors
+        expect(page.locator('.log-error')).to_have_count(1)
+        expect(page.locator('.log-warn')).to_have_count(1)
+        page.get_by_label('日志级别').select_option('error')
+        expect(page.locator('.log-line')).to_have_count(1)
+        page.get_by_label('日志级别').select_option('all')
         page.get_by_role('button',name='暂停轮询').click()
         expect(page.get_by_text('已暂停自动轮询，当前日志快照保持不变。')).to_be_visible()
         paused_reads=sum(method=='GET' and path.endswith('/logs') for method,path in calls)
@@ -418,14 +446,16 @@ def main():
         page.set_viewport_size({'width':1440,'height':900})
         page.get_by_role('button',name='刷新状态').click()
         page.wait_for_timeout(300)
+        page.get_by_label('搜索连接').fill('')
+        page.get_by_label('筛选连接状态').select_option('all')
         hold_next_profiles=True
         page.get_by_role('button',name='刷新状态').click()
         assert held_profiles.wait(5),'held older request did not start'
         profiles[0]['name']='更新后的配置'
         page.get_by_role('button',name='刷新状态').click()
-        expect(page.locator('#quick-profile option').filter(has_text='更新后的配置')).to_have_count(1,timeout=9000)
+        expect(page.locator('.profile-item').filter(has_text='更新后的配置')).to_have_count(1,timeout=9000)
         release_profiles.set();page.wait_for_timeout(400)
-        expect(page.locator('#quick-profile option').filter(has_text='更新后的配置')).to_have_count(1,timeout=9000)
+        expect(page.locator('.profile-item').filter(has_text='更新后的配置')).to_have_count(1,timeout=9000)
         page.evaluate("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'}); document.dispatchEvent(new Event('visibilitychange'))")
         page.wait_for_timeout(250)
         hidden_reads=sum(path=='/runtime' for method,path in calls)

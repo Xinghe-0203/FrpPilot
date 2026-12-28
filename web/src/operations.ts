@@ -1,4 +1,49 @@
-import type { Profile, Runtime, Log } from "./api";
+import type { Profile, Runtime, Log, TelemetryProxy } from "./api";
+
+// Only aggregate a complete set of verified daily counters. A missing counter
+// or direct XTCP proxy must not silently turn a partial reading into a total.
+export function dailyProxyTotals(rows: TelemetryProxy[], expected: number) {
+  let input = 0, output = 0, coverage = 0;
+  for (const row of rows) {
+    if (row.attribution !== "verified_current_owner" ||
+        row.server_series_in_bytes == null || row.server_series_out_bytes == null) continue;
+    input += row.server_series_in_bytes;
+    output += row.server_series_out_bytes;
+    coverage++;
+  }
+  const complete = expected > 0 && coverage === expected && expected === rows.length;
+  return { input: complete ? input : null, output: complete ? output : null, coverage };
+}
+
+// Only a host with a port gets an implicit protocol. Never downgrade HTTPS.
+export function dashboardAddress(input: string): string | null {
+  const raw = input.trim();
+  if (!raw || raw.length > 2048 || /[\\\s?#@]/.test(raw)) return null;
+  const bare = /^(?:[\w.-]+|\[[a-f\d:.]+\]):\d{1,5}(?:\/(?:metrics)?)?$/i.test(raw);
+  const address = bare ? "http://" + raw : raw;
+  if (!/^https?:\/\/(?:\[[a-f\d:.]+\]|[^\s/:]+)(?::\d{1,5})?(?:\/(?:metrics)?)?$/i.test(address)) return null;
+  try {
+    const parsed = new URL(address);
+    if (!parsed.hostname || parsed.port === "0" || !["/", "/metrics"].includes(parsed.pathname)) return null;
+    return address;
+  } catch {
+    return null;
+  }
+}
+
+// Older managers reported stdout as info and stderr as stderr. Only inspect
+// the FRP header, never bracketed strings inside a proxy name or log message.
+const headerLevels: Record<string, string> = {
+  T: "trace", D: "debug", I: "info", W: "warn", E: "error", F: "fatal",
+};
+export function logSeverity({level, message}: Log): string {
+  const kind = level.toLowerCase();
+  if (kind === "warning") return "warn";
+  if (["debug", "trace", "warn", "error", "fatal", "verify"].includes(kind)) return kind;
+  const header = /^(?:\d{4}[/-]\d{2}[/-]\d{2}\s+(?:\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?\s+)?)?\[([TDIWEF])\]\s+\[[\w./-]+\.go:\d+\]\s/.exec(message);
+  if (header) return headerLevels[header[1]];
+  return kind === "stderr" ? "stderr" : "info";
+}
 
 export type ConnectionFilter =
   "all" | "ready" | "busy" | "retry" | "stopped" | "error" | "disabled";

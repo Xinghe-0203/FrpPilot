@@ -94,7 +94,8 @@ def exercise_boot_check(native, startup, verify):
         (40, "启动参数无效"), (41, "不支持此运行账户"), (42, "拒绝了管理员权限"),
         (43, "运行身份不符合要求"), (44, "无法查询运行身份"), (45, "数据目录不可用"),
         (46, "数据目录归属"), (47, "锁定数据目录"), (48, "降低运行权限"),
-        (49, "启动或监管受限后台"), (0x8007052E, "账户或密码错误"),
+        (49, "启动或监管受限后台"), (50, "无法创建独立后台桌面"),
+        (0xc0000142 - 2**32, "后台进程初始化失败"), (0x8007052E, "账户或密码错误"),
         (0x80070569 - 2**32, "批处理登录权限"), (0x80070002, "找不到文件"),
     ]:
         native.evaluate("value=>{window.__fixtureCheck=value}", {"ok":False,"code":code,"message":"验证失败"})
@@ -235,7 +236,10 @@ def main():
             expect(native.get_by_role("button", name="退出登录", exact=True)).to_have_count(0)
             expect(native.get_by_role("button", name="锁定界面", exact=True)).to_have_count(0)
             count = len(browser.contexts[-1].pages)
-            native.get_by_role("button", name="启动设置", exact=True).click()
+            for name in ("设置 / 关于", "总览", "代理管理", "运行日志", "配置文件", "连接与隧道", "总览", "设置 / 关于"):
+                native.get_by_role("button", name=name, exact=True).click()
+                expect(native.locator(".sidebar-shortcuts, #quick-profile")).to_have_count(0)
+                expect(native.get_by_role("button", name="快速新建配置", exact=True)).to_have_count(0)
             expect(native.get_by_role("heading", name="启动与后台运行", exact=True)).to_be_visible()
             expect(native.get_by_role("tab", name="安全", exact=True)).to_have_count(0)
             expect(native.get_by_label("当前密码", exact=True)).to_have_count(0)
@@ -308,7 +312,7 @@ def main():
             native.get_by_role("button", name="最小化", exact=True).click()
             native.get_by_role("button", name="最大化或还原", exact=True).click()
             native.get_by_role("button", name="隐藏到托盘", exact=True).click()
-            native.get_by_role("button", name="退出桌面程序", exact=True).click()
+            native.get_by_role("button", name="关闭窗口，保留任务栏", exact=True).click()
             actions = native.evaluate("JSON.parse(sessionStorage.getItem('fixture-native-calls')).map(c=>c.action)")
             controls = ["minimize", "toggle-maximize", "hide-to-tray", "close"]
             assert [action for action in actions if action in controls] == controls, actions
@@ -319,7 +323,28 @@ def main():
             native.get_by_role("button", name="关闭系统通知", exact=True).click()
 
             native.get_by_role("tab", name="监控", exact=True).click()
-            expect(native.get_by_text("支持 HTTP 和 HTTPS，请填写实际 Dashboard 地址；默认 HTTP 可直接使用。", exact=True)).to_be_visible()
+            expect(native.get_by_text("支持 HTTP 和 HTTPS。只填写主机名和端口时，默认使用 http://。", exact=True)).to_be_visible()
+            native.get_by_label("Dashboard URL", exact=True).fill("dashboard.example.invalid:7500")
+            expect(native.get_by_text("未填协议，将使用 http://。", exact=False)).to_be_visible()
+            with native.expect_request(lambda r: r.method == "PUT" and r.url.endswith("/metrics/settings")) as saved:
+                native.get_by_role("button", name="保存配置", exact=True).click()
+            assert saved.value.post_data_json["server_url"] == "http://dashboard.example.invalid:7500"
+            # Dashboard server totals and individual daily counters have different scopes.
+            native.route("**/api/v1/metrics", lambda route: route.fulfill(json={
+                "source": "frps_dashboard", "sampled_at": 1700000000000,
+                "totals": {"traffic_in_bytes": 65536, "traffic_out_bytes": 131072, "current_connections": 7},
+                "proxies": [{"name": "daily-tcp", "status": "online", "traffic_in_bytes": 2048,
+                             "traffic_out_bytes": 4096, "current_connections": 3}],
+            }))
+            native.get_by_role("button", name="检测已保存的监控", exact=True).click()
+            expect(native.get_by_text("Dashboard 全局统计可用 · 入站 64.0 KiB · 出站 128.0 KiB")).to_be_visible()
+            native.get_by_role("button", name="总览", exact=True).click()
+            expect(native.locator(".usage-metrics strong")).to_have_text(["64.0 KiB", "128.0 KiB"])
+            expect(native.get_by_role("columnheader", name="今日入站")).to_be_visible()
+            proxy = native.get_by_role("row").filter(has_text="daily-tcp")
+            expect(proxy.get_by_text("2.0 KiB", exact=True)).to_be_visible()
+            expect(proxy.get_by_text("4.0 KiB", exact=True)).to_be_visible()
+            expect(native.locator(".sidebar-shortcuts, #quick-profile")).to_have_count(0)
             fixture.authenticated = False
             native.wait_for_function("JSON.parse(sessionStorage.getItem('fixture-native-calls')||'[]').some(c=>c.action==='reconnect')", timeout=12000)
             expect(native.get_by_role("heading", name="连接总览")).to_be_visible()

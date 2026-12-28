@@ -54,6 +54,8 @@ const windowsBootResults: Partial<Record<number, [string, string?]>> = {
   47: ["无法锁定数据目录", "请检查是否有其他管理器在使用同一数据目录，并确认当前账户有读写权限。"],
   48: ["无法降低运行权限", "计划任务无法建立受限身份。管理员账户建议改用「登录后启动」。"],
   49: ["无法启动或监管受限后台", "请检查程序安装和 Windows 事件日志，或改用「登录后启动」。"],
+  50: ["无法创建独立后台桌面", "请检查 Windows 系统策略与资源，或改用「登录后启动」。"],
+  0xc0000142: ["后台进程初始化失败", "Windows 无法初始化后台进程所需的 DLL。请更新程序后重新验证。若仍失败，请先启用登录自启并检查 Windows 应用程序事件日志。"],
   0x00041300: ["任务已就绪"],
   0x00041301: ["正在运行"],
   0x00041302: ["任务已禁用"],
@@ -125,7 +127,7 @@ export function DesktopTitlebar() {
         <button onClick={() => command("hide-to-tray")} aria-label="隐藏到托盘" title="隐藏到托盘，保留当前连接"><ArrowDownToLine size={15} /></button>
         <button onClick={() => command("minimize")} aria-label="最小化" title="最小化"><Minus size={15} /></button>
         <button onClick={() => command("toggle-maximize")} aria-label="最大化或还原" title="最大化或还原"><Maximize2 size={13} /></button>
-        <button className="desktop-window-close" onClick={() => command("close")} aria-label="退出桌面程序" title="退出桌面程序，停止由桌面管理的连接"><X size={17} /></button>
+        <button className="desktop-window-close" onClick={() => command("close")} aria-label="关闭窗口，保留任务栏" title="最小化到任务栏，保持连接。可从托盘菜单退出。"><X size={17} /></button>
       </div>
     </div>}
     {error && <div className="desktop-window-error" role="alert">{error}<button onClick={() => setError("")} aria-label="关闭窗口提示"><X size={14} /></button></div>}
@@ -355,7 +357,7 @@ export function StartupPanel({ active, profiles, saving, onAutoStart }: {
       {windows && <p className="small muted startup-footer">切换启动方式不会中断当前 FRP 连接。移除任务会停止独立系统后台。</p>}
       <div className="actions startup-storage"><Button onClick={() => {
         void desktopBridge()?.request("open-data-dir").catch(e => setError(redactDiagnostic(String(e))));
-      }}><FolderOpen size={15} />打开本地数据目录</Button><span className="small muted"><Settings size={13} />关闭窗口会退出桌面程序。要保留当前连接，请选择「隐藏到托盘」。</span></div>
+      }}><FolderOpen size={15} />打开本地数据目录</Button><span className="small muted"><Settings size={13} />{windows ? "点击 × 会最小化到任务栏并保持连接。需要退出时，请使用托盘菜单。" : "要保留当前连接，请选择「隐藏到托盘」。"}</span></div>
     </Card>
     {removeConfirm&&<Modal title="移除开机任务？" dismissible={!pending} onClose={()=>setRemoveConfirm(false)}>
       <p className="muted">若系统后台正在运行，将停止并移除任务，桌面会重新打开并接管，连接可能短暂重连。只想取消下次开机启动时，请使用「关闭开机自启」。</p>

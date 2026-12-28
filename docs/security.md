@@ -39,7 +39,7 @@ FRPS Dashboard 支持显式配置 HTTP 或 HTTPS，包括非回环地址。HTTP 
 | 进程启动但代理未连通 | 查看实际登录及代理错误日志；确认服务端 Token、监听端口、安全组、名称冲突、TLS 证书、frp 版本。 |
 | 域名无法访问 | DNS、frps vhost 端口、防火墙、HTTPS 证书、Host 路由均须匹配。 |
 | 流量一直为 0 | 检查 frps 指标端点、凭据、数据采样和长连接关闭时机；XTCP 直连不代表服务器统计出错。 |
-| 监控连接失败或超时 | URL 必须与 Dashboard 实际 HTTP/HTTPS 协议、端口一致；确认网络可达、Dashboard 凭据及 Prometheus 已启用。详见[监控排查](monitoring.md#无法获取数据时)。 |
+| 监控连接失败或超时 | URL 必须与 Dashboard 实际 HTTP/HTTPS 协议、端口一致；检查网络和 Dashboard 凭据。没有 Prometheus 时，可读取兼容 Dashboard 的服务端汇总和 V2 今日代理流量。详见[监控排查](monitoring.md#无法获取数据时)。 |
 | 重启后未自动连接 | 确认管理器本身已启动、对应配置已启用并勾选自动启动、指定版本已安装。 |
 | 改动后不稳定 | 停止对应配置、恢复旧 TOML 和已验收旧内核，再启动并真实验证；勿盲目清理历史版本。 |
 

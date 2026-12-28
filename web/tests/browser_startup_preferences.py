@@ -39,7 +39,7 @@ def main():
             })();""")
             page.goto(f"http://127.0.0.1:{server.server_port}/apps/pilot/")
             expect(page.get_by_role("heading", name="连接总览")).to_be_visible()
-            page.get_by_role("button", name="启动设置", exact=True).click()
+            page.get_by_role("button", name="设置 / 关于", exact=True).click()
             expect(page.get_by_role("heading", name="启动与后台运行", exact=True)).to_be_visible()
             expect(page.locator(".desktop-titlebar")).to_have_count(0)
             expect(page.get_by_role("heading", name="系统后台服务", exact=True)).to_be_visible()
