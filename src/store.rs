@@ -312,8 +312,10 @@ pub fn check_private_file(path: &Path) -> Result<()> {
 /// The optional scheduled desktop daemon must remain in the same ordinary
 /// account as the interactive desktop, even if Task Scheduler ignores LUA.
 #[cfg(windows)]
-pub fn verify_desktop_background_token() -> Result<()> {
-    win_privacy::verify_background_token()
+pub fn desktop_background_preflight(
+    restricted_child: bool,
+) -> Result<Option<i32>, (i32, &'static str)> {
+    win_privacy::boot::preflight(restricted_child)
 }
 #[cfg(windows)]
 pub fn verify_desktop_background_owner(root: &Path) -> Result<()> {
@@ -361,6 +363,7 @@ pub fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
 /// allowed alongside the current process token's user SID.
 #[cfg(windows)]
 mod win_privacy {
+    pub(super) mod boot;
     use super::*;
     use std::{
         ffi::c_void,
@@ -429,13 +432,18 @@ mod win_privacy {
     struct CurrentSid {
         buf: Vec<usize>,
     }
+    fn process_token(access: u32) -> Result<Handle> {
+        let mut raw = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut raw) } == 0 {
+            return Err(last_error());
+        }
+        Ok(Handle(raw))
+    }
     impl CurrentSid {
         fn new() -> Result<Self> {
-            let mut raw = null_mut();
-            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
-                return Err(last_error());
-            }
-            let token = Handle(raw);
+            Self::from_token(&process_token(TOKEN_QUERY)?)
+        }
+        fn from_token(token: &Handle) -> Result<Self> {
             let mut required = 0u32;
             if unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut required) } != 0
                 || std::io::Error::last_os_error().raw_os_error()
@@ -564,14 +572,44 @@ mod win_privacy {
         }
     }
 
-    pub(super) fn verify_background_token() -> Result<()> {
+    #[derive(Debug, Eq, PartialEq)]
+    enum TokenRefusal {
+        Account,
+        Elevated,
+        Integrity,
+        Query,
+    }
+    impl From<anyhow::Error> for TokenRefusal {
+        fn from(_: anyhow::Error) -> Self {
+            Self::Query
+        }
+    }
+    fn elevation_type(token: &Handle) -> Result<i32, TokenRefusal> {
+        let mut kind = 0i32;
+        let mut returned = 0u32;
+        if unsafe {
+            GetTokenInformation(
+                token.0,
+                windows_sys::Win32::Security::TokenElevationType,
+                (&mut kind as *mut i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+                &mut returned,
+            )
+        } == 0
+            || returned != std::mem::size_of::<i32>() as u32
+        {
+            return Err(TokenRefusal::Query);
+        }
+        Ok(kind)
+    }
+    fn verify_background_token(token: &Handle) -> Result<(), TokenRefusal> {
         use windows_sys::Win32::Security::{
             GetSidSubAuthority, GetSidSubAuthorityCount, SID_AND_ATTRIBUTES, TOKEN_ELEVATION,
-            TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TokenElevation, TokenElevationType, TokenGroups,
-            TokenIntegrityLevel, WinAccountAdministratorSid, WinLocalServiceSid,
+            TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TokenElevation, TokenElevationTypeFull,
+            TokenGroups, TokenIntegrityLevel, WinAccountAdministratorSid, WinLocalServiceSid,
             WinNetworkServiceSid,
         };
-        let current = CurrentSid::new()?;
+        let current = CurrentSid::from_token(token)?;
         let sid_string = current.string()?;
         if unsafe {
             IsWellKnownSid(current.sid(), WinLocalSystemSid) != 0
@@ -586,13 +624,8 @@ mod win_privacy {
                     .all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
                 && !matches!(components[3], "500" | "501" | "503" | "504")
         }) {
-            bail!("background desktop requires the ordinary interactive user's account");
+            return Err(TokenRefusal::Account);
         }
-        let mut raw = null_mut();
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
-            return Err(last_error());
-        }
-        let token = Handle(raw);
         let mut elevation: TOKEN_ELEVATION = unsafe { std::mem::zeroed() };
         let mut returned = 0u32;
         if unsafe {
@@ -606,31 +639,22 @@ mod win_privacy {
         } == 0
             || returned != std::mem::size_of::<TOKEN_ELEVATION>() as u32
         {
-            bail!("unable to verify background desktop token elevation");
+            return Err(TokenRefusal::Query);
         }
         if elevation.TokenIsElevated != 0 {
-            bail!("background desktop refuses an elevated Windows token");
+            return Err(TokenRefusal::Elevated);
         }
         // A normal administrator desktop runs with UAC's filtered, limited
         // token. Accept that same unelevated identity for background startup;
         // the linked full token is never requested or used.
         // https://learn.microsoft.com/windows/win32/api/winnt/ne-winnt-token_elevation_type
-        let mut kind = 0i32;
-        if unsafe {
-            GetTokenInformation(
-                token.0,
-                TokenElevationType,
-                (&mut kind as *mut i32).cast(),
-                std::mem::size_of::<i32>() as u32,
-                &mut returned,
-            )
-        } == 0
-            || returned != std::mem::size_of::<i32>() as u32
-        {
-            bail!("unable to verify background desktop token elevation");
-        }
+        let kind = elevation_type(token)?;
         if !background_elevation_allowed(elevation.TokenIsElevated != 0, kind) {
-            bail!("background desktop refuses an elevated Windows token");
+            return Err(if kind == TokenElevationTypeFull {
+                TokenRefusal::Elevated
+            } else {
+                TokenRefusal::Query
+            });
         }
         // Administrators membership is safe only when Windows marks it
         // deny-only: such a SID cannot grant access or be re-enabled.
@@ -642,7 +666,7 @@ mod win_privacy {
             || groups_len < std::mem::size_of::<TOKEN_GROUPS>() as u32
             || groups_len > 1024 * 1024
         {
-            bail!("unable to verify background desktop token elevation");
+            return Err(TokenRefusal::Query);
         }
         let mut groups = vec![0usize; (groups_len as usize).div_ceil(std::mem::size_of::<usize>())];
         if unsafe {
@@ -655,7 +679,7 @@ mod win_privacy {
             )
         } == 0
         {
-            bail!("unable to verify background desktop token elevation");
+            return Err(TokenRefusal::Query);
         }
         let header = groups.as_ptr().cast::<TOKEN_GROUPS>();
         let count = unsafe { (*header).GroupCount } as usize;
@@ -665,7 +689,7 @@ mod win_privacy {
                 .checked_add(count.saturating_mul(std::mem::size_of::<SID_AND_ATTRIBUTES>()))
                 .is_none_or(|end| end > groups_len as usize)
         {
-            bail!("unable to verify background desktop token elevation");
+            return Err(TokenRefusal::Query);
         }
         let start = groups.as_ptr() as usize;
         let end = start + groups_len as usize;
@@ -679,7 +703,7 @@ mod win_privacy {
             };
             let address = entry.Sid as usize;
             if address < start || address.checked_add(8).is_none_or(|n| n > end) {
-                bail!("unable to verify background desktop token elevation");
+                return Err(TokenRefusal::Query);
             }
             let sub_count = unsafe { *entry.Sid.cast::<u8>().add(1) } as usize;
             if address
@@ -687,12 +711,12 @@ mod win_privacy {
                 .is_none_or(|n| n > end)
                 || unsafe { IsValidSid(entry.Sid) } == 0
             {
-                bail!("unable to verify background desktop token elevation");
+                return Err(TokenRefusal::Query);
             }
             if unsafe { IsWellKnownSid(entry.Sid, WinBuiltinAdministratorsSid) } != 0
                 && !background_admin_group_allowed(entry.Attributes)
             {
-                bail!("background desktop refuses an elevated Windows token");
+                return Err(TokenRefusal::Elevated);
             }
         }
         let mut needed = 0u32;
@@ -703,7 +727,7 @@ mod win_privacy {
             || needed < std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32
             || needed > 64 * 1024
         {
-            bail!("unable to determine background desktop token integrity");
+            return Err(TokenRefusal::Query);
         }
         let mut buffer = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
         if unsafe {
@@ -716,20 +740,20 @@ mod win_privacy {
             )
         } == 0
         {
-            bail!("unable to verify background desktop token integrity");
+            return Err(TokenRefusal::Query);
         }
         let label = unsafe { &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
         let sid = label.Label.Sid;
         if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
-            bail!("invalid background desktop token integrity SID");
+            return Err(TokenRefusal::Query);
         }
         let count = unsafe { GetSidSubAuthorityCount(sid) };
         if count.is_null() || unsafe { *count } == 0 {
-            bail!("invalid background desktop token integrity SID");
+            return Err(TokenRefusal::Query);
         }
         let rid = unsafe { GetSidSubAuthority(sid, u32::from(*count) - 1) };
         if rid.is_null() || unsafe { *rid } != 0x2000 {
-            bail!("background desktop requires Windows medium integrity");
+            return Err(TokenRefusal::Integrity);
         }
         Ok(())
     }
@@ -819,6 +843,14 @@ mod win_privacy {
     }
     fn check_handle(handle: &Handle, directory: bool) -> Result<()> {
         let current = CurrentSid::new()?;
+        check_acl(handle, directory, u32::MAX, |sid| current.trusted(sid))
+    }
+    fn check_acl(
+        handle: &Handle,
+        directory: bool,
+        access_mask: u32,
+        trusted: impl Fn(PSID) -> bool,
+    ) -> Result<()> {
         let mut owner: PSID = null_mut();
         let mut acl: *mut ACL = null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
@@ -836,7 +868,7 @@ mod win_privacy {
         };
         let _allocation = LocalAllocation(descriptor);
         win_result(result).context("read Windows storage owner and DACL")?;
-        if !current.trusted(owner) {
+        if !trusted(owner) {
             bail!(
                 "Windows managed storage owner is not the service user, SYSTEM or Administrators"
             );
@@ -886,7 +918,11 @@ mod win_privacy {
                         };
                     // Even inherited access on future files is forbidden for
                     // broad principals; CREATOR OWNER inherit-only is safe here.
-                    if !current.trusted(sid) && !creator_inherit {
+                    let mask = unsafe { (*raw.cast::<ACCESS_ALLOWED_ACE>()).Mask };
+                    if (mask & access_mask != 0 || access_mask == u32::MAX)
+                        && !trusted(sid)
+                        && !creator_inherit
+                    {
                         bail!(
                             "Windows managed storage grants access to an untrusted SID; choose a private directory"
                         );

@@ -20,11 +20,86 @@ use std::sync::atomic::Ordering;
 pub fn mutations_uncertain() -> bool {
     MUTATION_UNCERTAIN.load(Ordering::Acquire)
 }
+
+/// One short-lived request in the same verified directory as the interactive
+/// manager's instance lock. The task's fixed command line never changes.
+pub struct IdentityProbe {
+    _request: std::fs::File,
+    reply: PathBuf,
+    nonce: String,
+}
+
+impl IdentityProbe {
+    pub fn new(root: &Path) -> Result<Self, &'static str> {
+        use std::{io::Write, os::windows::fs::OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+        super::windows_privacy::check_boot_directory(root).map_err(|_| "无法验证服务目录归属")?;
+        let nonce = format!("{:032x}", rand::random::<u128>());
+        let mut request = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(root.join("desktop-boot-check"))
+            .map_err(|_| "无法创建验证请求，请确认没有其他验证正在运行")?;
+        request
+            .write_all(nonce.as_bytes())
+            .and_then(|_| request.sync_all())
+            .map_err(|_| "无法保存验证请求")?;
+        Ok(Self {
+            _request: request,
+            reply: root.join("desktop-boot-reply"),
+            nonce,
+        })
+    }
+
+    pub fn answered(&self) -> bool {
+        super::windows_privacy::read_private_file(&self.reply, 32)
+            .is_ok_and(|reply| reply == self.nonce.as_bytes())
+    }
+}
+
+impl Drop for IdentityProbe {
+    fn drop(&mut self) {
+        if self.answered() {
+            let _ = std::fs::remove_file(&self.reply);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_command_fits_and_only_fresh_acknowledgements_count() {
+        let root = std::env::temp_dir().join(format!("pilot-probe-{}", rand::random::<u64>()));
+        super::super::windows_privacy::create_directory(&root).unwrap();
+        let check = root.join("desktop-boot-check");
+        let reply = root.join("desktop-boot-reply");
+        let exe = Path::new(r"C:\Program Files\FRP Pilot\frp-pilot.exe");
+        let long_path = root.join("a".repeat(160));
+        assert!(command(Operation::Verify, exe, &long_path, "").is_ok());
+        {
+            let probe = IdentityProbe::new(&root).unwrap();
+            assert!(IdentityProbe::new(&root).is_err());
+            assert!(!probe.answered());
+            std::fs::write(&reply, "0".repeat(32)).unwrap();
+            assert!(!probe.answered());
+            let nonce = super::super::windows_privacy::read_private_file(&check, 32).unwrap();
+            std::fs::write(&reply, nonce).unwrap();
+            assert!(probe.answered());
+        }
+        assert!(!check.exists() && !reply.exists());
+        std::fs::remove_dir(root).unwrap();
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Status,
     Register,
     Start,
+    Verify,
     Disable,
     Enable,
     Remove,
@@ -35,6 +110,7 @@ impl Operation {
             Self::Status => "Status",
             Self::Register => "Register",
             Self::Start => "Start",
+            Self::Verify => "Verify",
             Self::Disable => "Disable",
             Self::Enable => "Enable",
             Self::Remove => "Remove",
@@ -71,7 +147,14 @@ fn command(
         super::windows_privacy::current_sid_string().map_err(|_| "无法验证 Windows 用户身份")?;
     let exe = executable.to_str().ok_or("程序路径无效")?;
     let dir = dir.to_str().ok_or("用户数据目录无效")?;
-    let script = format!("$script:FrpPhase='preflight'; try {{ & {{\n{SCRIPT}\n}} -Operation {} -ExecutablePath {} -DataDir {} -ExpectedSid {} -TestId {}; exit 0 }} catch {{ Write-Output ('FRP_TASK_ERROR '+$script:FrpPhase+' '+[string]$_.Exception.HResult); exit 1 }}",
+    // Leave headroom for long profile paths in the UTF-16 encoded command.
+    let script_body = SCRIPT
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let script = format!("$script:FrpPhase='preflight'; try {{ & {{\n{script_body}\n}} -Operation {} -ExecutablePath {} -DataDir {} -ExpectedSid {} -TestId {}; exit 0 }} catch {{ Write-Output ('FRP_TASK_ERROR '+$script:FrpPhase+' '+[string]$_.Exception.HResult); exit 1 }}",
         quote(operation.name()), quote(exe), quote(dir), quote(&sid), quote(test_id));
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let encoded = STANDARD.encode(bytes);

@@ -76,6 +76,10 @@ jobs:
           }
           if((Get-TypedAclSource 'desktop/boot-enrollment.ps1') -cne (Get-TypedAclSource 'desktop/src/windows_boot_task.ps1')){throw 'Broker and worker typed ACL policy differ.'}
           Write-Output 'PASS broker and worker typed ACL policy identical'
+      - name: Exercise isolated pre-install repair checks and cancellation
+        if: matrix.runner == 'windows-2022'
+        shell: powershell
+        run: tests/windows_orphan_repair.ps1
       - name: Inspect actual dedicated standard-user medium token and profile
         shell: powershell
         run: tests/windows_boot_user_fixture.ps1 -DiagnosticOnly
@@ -369,6 +373,9 @@ jobs:
           Remove-Item -LiteralPath $migrationMarker -Force
           New-Item out -ItemType Directory -Force
           Copy-Item $setup[0].FullName "out/FRP-Pilot-windows-${{ matrix.arch }}.exe"
+      - name: Build standalone Windows repair tool with the Tauri NSIS compiler
+        if: matrix.platform == 'windows' && matrix.arch == 'x64'
+        run: python packaging/windows/build_repair.py out
       - name: Verify exact qualified Linux assets after all host tests
         if: matrix.platform == 'linux'
         shell: bash

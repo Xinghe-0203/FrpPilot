@@ -8,9 +8,9 @@ on:
         required: true
         type: string
       version:
-        description: Package version without v (for example 1.0.1); publishes a prerelease only
+        description: Package version without v (for example 1.0.3), publishes a prerelease only
         required: true
-        default: '1.0.1'
+        default: '1.0.3'
         type: string
 
 permissions:

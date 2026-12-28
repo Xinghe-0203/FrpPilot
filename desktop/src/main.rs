@@ -1213,6 +1213,9 @@ fn write_desktop_diagnostic<R: tauri::Runtime>(
         "launch"
             | "get-startup"
             | "set-login-startup"
+            | "set-login-fallback"
+            | "test-boot-startup"
+            | "boot-interactive-recovery"
             | "login-registration-write"
             | "login-registration-approved"
             | "login-boot-disable"
@@ -1643,11 +1646,23 @@ fn wait_background(
 }
 
 #[cfg(windows)]
+fn recover_interactively(status: &windows_boot_task::Snapshot, boot_test_id: &str) -> bool {
+    // Never compete with a queued/running or unverified task. "Not yet run"
+    // and the successful result of a probe are reasons to try a normal start.
+    boot_test_id.is_empty()
+        && status.enabled
+        && status.state == "ready"
+        && !status.active()
+        && !matches!(status.result as u32, 0 | 0x41300..=0x41303)
+}
+
+#[cfg(windows)]
 fn launch_or_attach(
     root: &Path,
     test: bool,
     recovery_test: bool,
     boot_test_id: &str,
+    recovery_notice: impl FnOnce(),
 ) -> Result<(Backend, Url), Box<dyn std::error::Error>> {
     use windows_boot_task::{call, Operation};
     if recovery_test {
@@ -1670,11 +1685,36 @@ fn launch_or_attach(
         if status.missing() || !status.enabled && !status.active() {
             return Err(std::io::Error::other("已登记后台任务未启用或不存在").into());
         }
-        if !status.active() {
-            call(Operation::Start, &exe, root, boot_test_id, false)
-                .map_err(std::io::Error::other)?;
+        let recover = || {
+            // launch() goes through the same exclusive service lock. It cannot
+            // duplicate an instance that won a race after the last snapshot.
+            recovery_notice();
+            launch(root, false)
+        };
+        if recover_interactively(&status, boot_test_id) {
+            return recover();
         }
-        let (endpoint, url) = wait_background(root, 35).map_err(std::io::Error::other)?;
+        let start = if !status.active() {
+            call(Operation::Start, &exe, root, boot_test_id, false).map(|_| ())
+        } else {
+            Ok(())
+        };
+        // Detect quick preflight failures before waiting the entire startup
+        // grace period. Only a fresh, validated terminal state permits recovery.
+        let ready = start.and_then(|_| wait_background(root, 3));
+        if ready.is_err() && boot_test_id.is_empty() {
+            let latest =
+                call(Operation::Status, &exe, root, "", false).map_err(std::io::Error::other)?;
+            if recover_interactively(&latest, "") {
+                return recover();
+            }
+        }
+        let (endpoint, url) = ready
+            .or_else(|_| {
+                start?;
+                wait_background(root, 32)
+            })
+            .map_err(std::io::Error::other)?;
         return Ok((background_backend(endpoint), url));
     }
     launch(root, false)
@@ -1862,7 +1902,9 @@ fn main() {
             let boot_id = if normal_boot_attach_test { String::new() } else { boot_test_id.clone() };
             thread::spawn(move || {
                 #[cfg(windows)]
-                let launched = launch_or_attach(&dir, test, recovery_test, &boot_id);
+                let launched = launch_or_attach(&dir, test, recovery_test, &boot_id, || {
+                    write_desktop_diagnostic(&handle, "boot-interactive-recovery", true);
+                });
                 #[cfg(not(windows))]
                 let launched = launch(&dir, test || recovery_test);
                 let (backend, url) = match launched {
@@ -2302,6 +2344,35 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn recovery_requires_an_idle_failed_normal_task() {
+        let mut state = windows_boot_task::Snapshot {
+            state: "ready".into(),
+            enabled: true,
+            result: 42,
+            instances: 0,
+            created: false,
+        };
+        assert!(recover_interactively(&state, ""));
+        assert!(!recover_interactively(&state, "normal"));
+        for result in [0, 0x41300, 0x41301, 0x41302, 0x41303] {
+            state.result = result;
+            assert!(!recover_interactively(&state, ""));
+        }
+        state.result = 0x8007052e;
+        assert!(recover_interactively(&state, ""));
+        state.instances = 1;
+        assert!(!recover_interactively(&state, ""));
+        state.instances = 0;
+        for label in ["running", "queued", "disabled", "missing"] {
+            state.state = label.into();
+            assert!(!recover_interactively(&state, ""));
+        }
+        state.state = "ready".into();
+        state.enabled = false;
+        assert!(!recover_interactively(&state, ""));
+    }
     #[test]
     fn native_operation_guard_prevents_duplicate_workers_and_releases_after_panic() {
         let flag = AtomicBool::new(false);

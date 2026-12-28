@@ -223,6 +223,7 @@ try {
         if(-not (Test-Path -LiteralPath $MigrationBackup -PathType Leaf)){throw 'Cross-account synthetic backup missing.'}
         Copy-Verified $MigrationBackup (Join-Path $stage 'migration-backup.json')
         Copy-Verified (Join-Path $PSScriptRoot 'boot_daemon_e2e.py') (Join-Path $stage 'boot_daemon_e2e.py')
+        Copy-Verified (Join-Path $PSScriptRoot 'desktop_reconnect_e2e.py') (Join-Path $stage 'desktop_reconnect_e2e.py')
         Copy-Verified (Join-Path $PSScriptRoot 'loopback_e2e.py') (Join-Path $stage 'loopback_e2e.py')
         Copy-Verified (Join-Path $PSScriptRoot 'windows_gui_activation.ps1') (Join-Path $stage 'windows_gui_activation.ps1')
         Copy-Verified (Join-Path $PSScriptRoot '../desktop/src/windows_boot_task.ps1') (Join-Path $stage 'windows_boot_task.ps1')

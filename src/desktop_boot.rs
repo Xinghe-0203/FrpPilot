@@ -20,6 +20,61 @@ const MAX_DESCRIPTOR_BYTES: u64 = 1024;
 const MAX_PENDING: usize = 64;
 const CHALLENGE_TTL: Duration = Duration::from_secs(30);
 
+/// The interactive manager keeps its instance lock throughout a scheduler
+/// check. Only acknowledge a fresh request *after* the usual token and root
+/// ownership checks and an actual lock collision. A request cannot suppress
+/// a real boot when the directory is free, or hide an ACL or I/O error.
+#[cfg(windows)]
+pub fn answer_identity_probe(root: &Path, error: &anyhow::Error) -> Result<()> {
+    if error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::raw_os_error)
+        != fs2::lock_contended_error().raw_os_error()
+    {
+        bail!("no interactive lock");
+    }
+    let path = root.join("desktop-boot-check");
+    store::verify_desktop_descriptor_owner(&path)?;
+    let file = File::open(path)?;
+    if file.metadata()?.modified()?.elapsed()? > CHALLENGE_TTL {
+        bail!("expired boot check");
+    }
+    let mut nonce = Vec::new();
+    file.take(33).read_to_end(&mut nonce)?;
+    if nonce.len() != 32 || !nonce.iter().all(u8::is_ascii_hexdigit) {
+        bail!("invalid boot check");
+    }
+    store::write_private_atomic(&root.join("desktop-boot-reply"), &nonce)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_fresh_probes_with_real_lock_contention_are_answered() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("private");
+    store::private_dir(&root)?;
+    let _guard = crate::acquire_instance_lock(&root)?;
+    let busy = crate::acquire_instance_lock(&root).unwrap_err();
+    let request = root.join("desktop-boot-check");
+    let reply = root.join("desktop-boot-reply");
+    let nonce = b"aa11bb22cc33dd44aa11bb22cc33dd44";
+    assert!(answer_identity_probe(&root, &busy).is_err());
+    store::write_private_atomic(&request, b"short")?;
+    assert!(answer_identity_probe(&root, &busy).is_err());
+    store::write_private_atomic(&request, nonce)?;
+    assert!(answer_identity_probe(&root, &std::io::Error::from_raw_os_error(5).into()).is_err());
+    File::options()
+        .write(true)
+        .open(&request)?
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))?;
+    assert!(answer_identity_probe(&root, &busy).is_err());
+    assert!(!reply.exists());
+    store::write_private_atomic(&request, nonce)?;
+    answer_identity_probe(&root, &busy)?;
+    assert_eq!(fs::read(reply)?, nonce);
+    Ok(())
+}
+
 /// Private, fixed-shape diagnostic for independent boot startup. No arbitrary
 /// errors, credentials, user paths, command line or profile names are written.
 /// Created only after token/owner gates and the exclusive instance lock.

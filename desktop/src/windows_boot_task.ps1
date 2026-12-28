@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('Status','Register','Start','Disable','Enable','Remove')][string]$Operation,
+    [Parameter(Mandatory=$true)][ValidateSet('Status','Register','Start','Verify','Disable','Enable','Remove')][string]$Operation,
     [Parameter(Mandatory=$true)][string]$ExecutablePath,
     [Parameter(Mandatory=$true)][string]$DataDir,
     [Parameter(Mandatory=$true)][string]$ExpectedSid,
@@ -137,6 +137,18 @@ $created = $false
 $script:FrpPhase = 'mutation'
 switch ($Operation) {
     'Status' { }
+    'Verify' {
+        if ($null -eq $task -or -not $task.Enabled -or $task.State -ne 3 -or $task.GetInstances(0).Count) { throw 'Task not idle.' }
+        $last = $task.LastRunTime
+        $null = $task.Run($null)
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 200
+            $task = Get-Task
+            if ($task.LastRunTime -ne $last -and $task.State -eq 3 -and !$task.GetInstances(0).Count) { break }
+        } while ($timer.Elapsed.TotalSeconds -lt 15)
+        if ($task.LastRunTime -eq $last) { throw 'No fresh task result.' }
+    }
     'Register' { throw 'Use the protected administrative enrollment utility; desktop registration is disabled.' }
     'Start' {
         if ($null -eq $task -or -not $task.Enabled) { throw 'Owned task missing or disabled.' }

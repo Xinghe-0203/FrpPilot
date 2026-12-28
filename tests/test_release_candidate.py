@@ -70,7 +70,8 @@ class ReleaseCandidateTests(unittest.TestCase):
             self.assertEqual(hashes.keys(), M.expected_names() | M.METADATA)
             with self.assertRaises(ValueError):
                 M.verify_candidate(directory, sha=self.sha, native={"id": 42, "attempt": 3})
-            asset = directory / sorted(M.expected_names())[0]
+            asset = directory / "FRP-Pilot-Repair.exe"
+            self.assertEqual(hashes[asset.name], M.digest(asset))
             original = asset.read_bytes()
             asset.write_bytes(b"modified")
             with self.assertRaises(ValueError):

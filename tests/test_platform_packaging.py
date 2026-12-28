@@ -1,4 +1,5 @@
 """Exercise distribution boundaries and the actual portable service archive."""
+import hashlib
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -6,6 +7,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("pilot_packaging", ROOT / "packaging/build.py")
@@ -14,6 +16,26 @@ spec.loader.exec_module(build)
 
 
 class PlatformPackagingTests(unittest.TestCase):
+    def test_only_windows_x64_builds_and_hashes_the_repair_tool(self):
+        for profile in build.PROFILES:
+            for arch in ("x64", "arm64"):
+                with self.subTest(profile=profile, arch=arch), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    primary = root / "package"
+                    primary.write_bytes(b"primary")
+                    repair = root / "FRP-Pilot-Repair.exe"
+                    (root / "unrelated.exe").write_bytes(b"stale")
+                    outputs = [primary]
+                    with patch("builtins.print"), patch.object(build, "run", side_effect=lambda *args, **kw: repair.write_bytes(b"tool")) as run:
+                        build.finalize_package(profile, arch, primary, {})
+                    if (profile, arch) == ("windows-desktop", "x64"):
+                        run.assert_called_once_with([sys.executable, "packaging/windows/build_repair.py", str(root)], env={})
+                        outputs.append(repair)
+                    else:
+                        run.assert_not_called()
+                    sums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in sorted(outputs))
+                    self.assertEqual((root / "SHA256SUMS").read_bytes(), sums.encode())
+
     def test_server_archive_has_executable_service_tools_without_desktop_dependencies(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

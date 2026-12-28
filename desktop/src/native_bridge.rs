@@ -95,11 +95,7 @@ pub fn navigate<R: tauri::Runtime>(
     // Only presentation actions skip the daemon probe. In particular dragging
     // must begin before pointerup. Close can stop an owned manager and goes
     // through the authenticated worker below, like the other service actions.
-    if matches!(
-        action,
-        "start-drag" | "minimize" | "toggle-maximize"
-    ) && payload.is_none()
-    {
+    if matches!(action, "start-drag" | "minimize" | "toggle-maximize") && payload.is_none() {
         let lifecycle = app.state::<ShutdownState>();
         if lifecycle.phase.load(Ordering::Acquire) == 0
             && !lifecycle.daemon_failed.load(Ordering::Acquire)
@@ -150,6 +146,24 @@ pub fn navigate<R: tauri::Runtime>(
             match action.as_str() {
                 "get-startup" => return Ok(startup_status(&app)),
                 #[cfg(windows)]
+                "test-boot-startup" if payload.is_none() => {
+                    let lifecycle = app.state::<ShutdownState>();
+                    let _guard = OpeningGuard::try_acquire(&lifecycle.boot_transition)
+                        .ok_or("另一项启动设置正在进行")?;
+                    return verify_boot_registration(&app);
+                }
+                #[cfg(windows)]
+                "set-login-fallback" if payload.is_none() => {
+                    let lifecycle = app.state::<ShutdownState>();
+                    let guard = OpeningGuard::try_acquire(&lifecycle.boot_transition)
+                        .ok_or("另一项启动设置正在进行")?;
+                    let result = set_login_registration(&app, true, true);
+                    refresh_startup_tray(&app);
+                    result?;
+                    drop(guard);
+                    return Ok(startup_status(&app));
+                }
+                #[cfg(windows)]
                 "open-startup-settings" if payload.is_none() => {
                     tauri_plugin_opener::open_url("ms-settings:startupapps", None::<&str>)
                         .map_err(|_| {
@@ -163,7 +177,7 @@ pub fn navigate<R: tauri::Runtime>(
                         .ok_or("另一项启动设置正在进行")?;
                     #[cfg(windows)]
                     {
-                        let result = set_login_registration(&app, desired);
+                        let result = set_login_registration(&app, desired, false);
                         refresh_startup_tray(&app);
                         result?;
                     }
@@ -237,7 +251,10 @@ pub fn navigate<R: tauri::Runtime>(
             }
             Ok(Value::Null)
         })();
-        super::write_desktop_diagnostic(&app, &action, result.is_ok());
+        let success = result
+            .as_ref()
+            .is_ok_and(|value| value.get("ok") != Some(&Value::Bool(false)));
+        super::write_desktop_diagnostic(&app, &action, success);
         if let Some(w) = app.get_webview_window("main") {
             let reply = match result {
                 Ok(value) => json!({"ok":true,"value":value}),
@@ -281,6 +298,47 @@ fn show_operation_recovery<R: tauri::Runtime>(app: &tauri::AppHandle<R>, error: 
     if result.is_err() {
         request_shutdown_with_code(app, 9);
     }
+}
+
+#[cfg(windows)]
+fn verify_boot_registration<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<Value, &'static str> {
+    use windows_boot_task::{call, Operation};
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "无法定位数据目录")?
+        .join("service");
+    let exe = executable().map_err(|_| "无法定位程序")?;
+    if !owned_daemon_running(app)
+        || !app
+            .state::<Mutex<Option<Backend>>>()
+            .lock()
+            .is_ok_and(|state| {
+                state
+                    .as_ref()
+                    .is_some_and(|backend| backend.child.is_some())
+            })
+    {
+        return Err("仅在桌面管理器正常运行且独立后台未启动时可以验证");
+    }
+    let probe = windows_boot_task::IdentityProbe::new(&root)?;
+    let state = call(Operation::Verify, &exe, &root, "", false)?;
+    if state.state != "ready" || !state.enabled || state.active() {
+        return Err("任务状态已变化或验证超时，请刷新核对");
+    }
+    if state.result != 0 {
+        return Ok(
+            json!({"ok":false,"code":state.result,"message":"系统任务未完成本次验证，请核对返回码。"}),
+        );
+    }
+    if !probe.answered() || !owned_daemon_running(app) {
+        return Err("未收到本次任务的有效响应，请检查安装版本和服务状态");
+    }
+    Ok(
+        json!({"ok":true,"code":0,"message":"任务已通过当前账户、运行权限和数据目录检查。仍需重启电脑确认登录前连接。"}),
+    )
 }
 
 #[cfg(windows)]
@@ -355,6 +413,7 @@ fn set_boot_registration<R: tauri::Runtime>(
 fn set_login_registration<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     desired: bool,
+    keep_boot: bool,
 ) -> Result<(), &'static str> {
     use windows_boot_task::{call, Operation};
     let name = &app.package_info().name;
@@ -378,10 +437,16 @@ fn set_login_registration<R: tauri::Runtime>(
     } else {
         None
     };
+    if keep_boot && boot.is_none() {
+        return Err("开机任务已关闭，请刷新启动状态");
+    }
     let login = windows_startup::register(name, true);
     super::write_desktop_diagnostic(app, "login-registration-write", login.is_ok());
     let login = login?;
     super::write_desktop_diagnostic(app, "login-registration-approved", login.enabled());
+    if keep_boot {
+        return Ok(());
+    }
     let Some((exe, root)) = boot else {
         return Ok(());
     };

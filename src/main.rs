@@ -55,6 +55,10 @@ struct Args {
     /// integration is registered separately by the desktop launcher.
     #[arg(long, conflicts_with = "desktop")]
     desktop_background: bool,
+    /// A restricted re-launch must never become a new launcher.
+    #[cfg(windows)]
+    #[arg(long, requires = "desktop_background", hide = true)]
+    desktop_background_child: bool,
     #[arg(long, default_value = "/", env = "FRP_PILOT_COOKIE_PATH")]
     cookie_path: String,
     #[arg(long, env = "FRP_PILOT_SECURE_COOKIE")]
@@ -1694,12 +1698,7 @@ fn acquire_instance_lock(root: &std::path::Path) -> Result<fs::File> {
     fs2::FileExt::try_lock_exclusive(&lock).context("another manager owns this data directory")?;
     Ok(lock)
 }
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+fn main() -> Result<()> {
     let args = Args::parse();
     if !args.bind.ip().is_loopback() && !args.allow_remote && args.unix_socket.is_none() {
         bail!("non-loopback bind requires --allow-remote; use a trusted TLS reverse proxy")
@@ -1717,24 +1716,25 @@ async fn main() -> Result<()> {
     {
         boot_preflight_exit(40, "invalid-background-mode");
     }
-    // Reject unsupported/elevated Windows tokens before any access or write
-    // to user-controlled storage, including data_path directory creation.
+    // A privileged scheduler wrapper may only drop privileges, wait and
+    // forward its child's result. No runtime, logs or user storage yet.
     #[cfg(windows)]
     if args.desktop_background {
-        if let Err(e) = store::verify_desktop_background_token() {
-            let (code, reason) = match e.to_string().as_str() {
-                "background desktop requires the ordinary interactive user's account" => {
-                    (41, "unsupported-account")
-                }
-                "background desktop refuses an elevated Windows token" => (42, "elevated-token"),
-                "background desktop requires Windows medium integrity" => {
-                    (43, "non-medium-integrity")
-                }
-                _ => (44, "token-query-failed"),
-            };
-            boot_preflight_exit(code, reason);
+        match store::desktop_background_preflight(args.desktop_background_child) {
+            Ok(Some(code)) => std::process::exit(code),
+            Ok(None) => (),
+            Err((code, reason)) => boot_preflight_exit(code, reason),
         }
     }
+    run(args)
+}
+
+#[tokio::main]
+async fn run(args: Args) -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
     let root = match data_path(args.data_dir) {
         Ok(root) => root,
         Err(_) if args.desktop_background => boot_preflight_exit(45, "private-root-unavailable"),
@@ -1746,6 +1746,13 @@ async fn main() -> Result<()> {
     }
     let lock = match acquire_instance_lock(&root) {
         Ok(lock) => lock,
+        #[cfg(windows)]
+        Err(error)
+            if args.desktop_background
+                && desktop_boot::answer_identity_probe(&root, &error).is_ok() =>
+        {
+            return Ok(());
+        }
         Err(_) if args.desktop_background => boot_preflight_exit(47, "instance-lock-unavailable"),
         Err(e) => return Err(e),
     };

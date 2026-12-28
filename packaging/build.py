@@ -60,6 +60,21 @@ def server_archive(binary: Path, destination: Path) -> None:
                 archive.addfile(info, stream)
 
 
+def finalize_package(profile: str, arch: str, asset: Path, env: dict[str, str]) -> None:
+    destination = asset.parent
+    assets = [asset]
+    if profile == "windows-desktop" and arch == "x64":
+        run([sys.executable, "packaging/windows/build_repair.py", str(destination)], env=env)
+        assets.append(destination / "FRP-Pilot-Repair.exe")
+    lines = []
+    for output in sorted(assets):
+        with output.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        lines.append(f"{digest}  {output.name}\n")
+        print(f"Built {output}\nSHA-256 {digest}")
+    (destination / "SHA256SUMS").write_bytes("".join(lines).encode("utf-8"))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", choices=PROFILES)
@@ -141,10 +156,8 @@ def main() -> int:
     else:
         run(["bash", "packaging/fnos/build.sh", str(binary), "x86" if arch == "x64" else "arm", version, str(destination)], env=env)
         asset = destination / f"FRP-Pilot-fnos-{'x86' if arch == 'x64' else 'arm'}-{version}-unsigned.fpk"
-    with asset.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    (destination / "SHA256SUMS").write_text(f"{digest}  {asset.name}\n", encoding="utf-8")
-    print(f"Built {asset}\nSHA-256 {digest}\nRun native installation, restart and forwarding acceptance before publishing.")
+    finalize_package(args.profile, arch, asset, env)
+    print("Run native installation, restart and forwarding acceptance before publishing.")
     return 0
 
 

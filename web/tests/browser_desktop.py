@@ -18,6 +18,7 @@ BRIDGE = r"""
     boot: {supported:true,enabled:false,registered:false,running:false,state:'missing',requiresElevation:true},
     busy:false
   };
+  window.__fixtureBoot = changes => Object.assign(state.boot, changes);
   window.__FRP_PILOT_DESKTOP__ = {
     platform:'windows', customTitlebar:true,
     request: async (action, payload) => {
@@ -37,6 +38,21 @@ BRIDGE = r"""
         state.login.registered=payload.enabled;
         state.login.enabled=payload.enabled && !state.login.blockedByWindows;
         if(state.login.enabled)state.boot.enabled=false;
+      }
+      if(action==='set-login-fallback') {
+        if(payload!==undefined || !state.boot.enabled || state.login.enabled || state.login.blockedByWindows)
+          throw new Error('Invalid login fallback request');
+        state.login.registered=state.login.enabled=true;
+      }
+      if(action==='test-boot-startup') {
+        if(payload!==undefined || !state.boot.registered || !state.boot.enabled || state.boot.running || state.boot.state!=='ready')
+          throw new Error('Invalid task verification request');
+        if(window.__fixtureHoldCheck) await new Promise(resolve=>{window.__fixtureReleaseCheck=resolve});
+        const result=window.__fixtureCheck;
+        if(typeof result==='string') throw new Error(result);
+        if(Number.isInteger(result.code))
+          state.boot.lastResult='0x'+(result.code>>>0).toString(16).toUpperCase().padStart(8,'0');
+        return structuredClone(result);
       }
       if(action==='get-startup' && window.__fixtureSlowRead) await new Promise(resolve=>setTimeout(resolve,400));
       if(action==='set-boot-startup') {
@@ -67,6 +83,79 @@ class FixtureServer(fixture.ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
+def exercise_boot_check(native, startup, verify):
+    """Use only the in-page task fixture, including signed Windows HRESULTs."""
+    refresh = startup.get_by_role("button", name="刷新状态")
+    result = startup.locator(".startup-check")
+    facts = startup.locator(".startup-facts")
+    expect(verify).to_be_enabled()
+    expect(startup.get_by_text("不会重启 FRP 或断开连接", exact=False)).to_be_visible()
+    for code, hint in [
+        (40, "启动参数无效"), (41, "不支持此运行账户"), (42, "拒绝了管理员权限"),
+        (43, "运行身份不符合要求"), (44, "无法查询运行身份"), (45, "数据目录不可用"),
+        (46, "数据目录归属"), (47, "锁定数据目录"), (48, "降低运行权限"),
+        (49, "启动或监管受限后台"), (0x8007052E, "账户或密码错误"),
+        (0x80070569 - 2**32, "批处理登录权限"), (0x80070002, "找不到文件"),
+    ]:
+        native.evaluate("value=>{window.__fixtureCheck=value}", {"ok":False,"code":code,"message":"验证失败"})
+        verify.click()
+        raw = f"0x{code & 0xffffffff:08X}"
+        expect(facts).to_contain_text(raw)
+        expect(facts).to_contain_text(hint)
+        expect(result).to_contain_text(raw)
+        expect(result).to_contain_text(hint)
+    for reply, hint in [
+        ("不支持的本机操作", "请更新桌面程序"),
+        ({"ok":False,"message":"验证超时，请刷新"}, "验证超时"),
+        ({"ok":True}, "无法识别验证结果"),
+        ({"ok":True,"code":42,"message":"矛盾的回复"}, "无法识别验证结果"),
+    ]:
+        native.evaluate("value=>{window.__fixtureCheck=value}", reply)
+        verify.click()
+        expect(result).to_contain_text(hint)
+        expect(result).to_have_attribute("role", "alert")
+    native.evaluate("window.__fixtureCheck={ok:true,code:0,message:'仍需重启电脑确认登录前连接。'}")
+    verify.click()
+    expect(result).to_contain_text("任务身份验证通过")
+    expect(result).to_contain_text("仍需重启")
+    expect(facts).to_contain_text("正常结束")
+    native.set_viewport_size({"width": 320, "height": 760})
+    assert native.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Windows settings overflow at 320px"
+    native.set_viewport_size({"width": 1280, "height": 820})
+    refresh.click()
+    expect(result).to_have_count(0)
+
+    # Leaving and returning during the operation must discard a late success.
+    native.evaluate("window.__fixtureHoldCheck=true")
+    verify.click()
+    expect(refresh).to_be_disabled()
+    expect(startup.get_by_role("button", name="移除开机任务")).to_be_disabled()
+    expect(startup.get_by_role("button", name="同时启用登录自启")).to_be_disabled()
+    native.get_by_role("tab", name="监控", exact=True).click()
+    native.get_by_role("tab", name="常规", exact=True).click()
+    native.evaluate("window.__fixtureHoldCheck=false; window.__fixtureReleaseCheck()")
+    expect(verify).to_be_enabled()
+    expect(result).to_have_count(0)
+
+    # An external state change during verification also invalidates the reply.
+    native.evaluate("window.__fixtureHoldCheck=true")
+    verify.click()
+    expect(refresh).to_be_disabled()
+    native.evaluate("""window.__fixtureBoot({state:'running',running:true});
+        window.__fixtureHoldCheck=false; window.__fixtureReleaseCheck()""")
+    expect(startup.get_by_text("本次验证结果已过期", exact=False)).to_be_visible()
+    expect(result).to_have_count(0)
+    expect(verify).to_have_count(0)
+    for state in ("queued", "unknown", "ready"):
+        native.evaluate("state=>window.__fixtureBoot({state,running:state==='running'})", state)
+        refresh.click()
+        if state == "ready":
+            expect(verify).to_be_enabled()
+        else:
+            expect(verify).to_have_count(0)
+    assert not any(path.endswith('/restart') for _,path in fixture.calls)
+
+
 def main():
     server = FixtureServer(("127.0.0.1", 0), fixture.Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -81,6 +170,7 @@ def main():
             expect(web.get_by_role("tab", name="安全", exact=True)).to_be_visible()
             expect(web.get_by_role("button", name="退出登录", exact=True)).to_be_visible()
             expect(web.get_by_role("button", name="启动设置", exact=True)).to_have_count(0)
+            expect(web.get_by_role("button", name="验证开机任务")).to_have_count(0)
 
             # Even a desktop /health response cannot grant a browser desktop access.
             fixture.desktop_mode = True
@@ -151,6 +241,11 @@ def main():
             expect(native.get_by_label("当前密码", exact=True)).to_have_count(0)
             expect(native.locator('.sidebar-shortcuts, #quick-profile')).to_have_count(0)
             expect(native.get_by_text("还没有选择连接。", exact=False)).to_be_visible()
+            startup = native.locator("#desktop-startup-settings")
+            verify = startup.get_by_role("button", name="验证开机任务", exact=True)
+            fallback = startup.get_by_role("button", name="同时启用登录自启", exact=True)
+            expect(verify).to_have_count(0)
+            expect(fallback).to_have_count(0)
             automatic = native.get_by_role("checkbox", name="自动恢复测试")
             automatic.click()
             expect(automatic).to_be_checked()
@@ -170,8 +265,17 @@ def main():
             native.get_by_role("button", name="授权并启用开机自启", exact=True).click()
             expect(native.get_by_role("button", name="关闭开机自启", exact=True)).to_be_visible()
             expect(native.get_by_role("button", name="启用登录自启", exact=True)).to_be_visible()
+            exercise_boot_check(native, startup, verify)
+            fallback.click()
+            expect(startup.get_by_text("避免重复运行", exact=False)).to_be_visible()
+            expect(startup.get_by_role("button", name="关闭开机自启")).to_be_visible()
+            expect(fallback).to_have_count(0)
+            startup.get_by_role("button", name="关闭登录自启").click()
+            expect(fallback).to_be_enabled()
             native.get_by_role("button", name="关闭开机自启", exact=True).click()
             expect(native.get_by_text("已登记，未启用", exact=True)).to_be_visible()
+            expect(verify).to_have_count(0)
+            expect(fallback).to_have_count(0)
             expect(native.get_by_role("button", name="移除开机任务", exact=True)).to_be_visible()
             native.get_by_role("button", name="启用开机自启", exact=True).click()
             expect(native.get_by_role("button", name="关闭开机自启", exact=True)).to_be_visible()
@@ -186,10 +290,11 @@ def main():
             expect(native.get_by_role("button", name="移除开机任务", exact=True)).to_have_count(0)
             assert len(browser.contexts[-1].pages) == count, "Startup settings must stay in the dashboard"
 
-            startup = native.locator("#desktop-startup-settings")
             native.evaluate("window.__fixtureDisabledLogin=true")
             startup.get_by_role("button", name="刷新状态").click()
             expect(startup.get_by_text("尚未运行", exact=True)).to_be_visible()
+            expect(startup.get_by_text("0x00041303", exact=True)).to_be_visible()
+            expect(fallback).to_have_count(0)
             startup.get_by_role("button", name="恢复登录启动项").click()
             expect(startup.get_by_text("Windows 已禁用", exact=True)).to_be_visible()
             expect(startup.get_by_role("button", name="关闭开机自启")).to_be_visible()
@@ -207,7 +312,7 @@ def main():
             actions = native.evaluate("JSON.parse(sessionStorage.getItem('fixture-native-calls')).map(c=>c.action)")
             controls = ["minimize", "toggle-maximize", "hide-to-tray", "close"]
             assert [action for action in actions if action in controls] == controls, actions
-            for action in ("get-startup", "set-login-startup", "set-boot-startup", "remove-boot-startup"):
+            for action in ("get-startup", "set-login-startup", "set-boot-startup", "remove-boot-startup", "test-boot-startup", "set-login-fallback"):
                 assert action in actions, (action, actions)
             native.evaluate("window.dispatchEvent(new CustomEvent('frp-pilot:notification',{detail:{message:'已保存下载到本地目录',kind:'info'}}))")
             expect(native.get_by_text("已保存下载到本地目录", exact=True)).to_be_visible()
@@ -221,7 +326,7 @@ def main():
             expect(native.get_by_label("管理员密码", exact=True)).to_have_count(0)
             assert not errors, errors
             browser.close()
-            print("PASS desktop private-session UI, web authentication, embedded startup switches, confirmed task removal, window bridge controls, native notices, HTTP guidance, automatic desktop reconnect")
+            print("PASS desktop private-session UI, web authentication, startup switches and fallback, task verification and diagnostics, confirmed task removal, window controls, native notices, HTTP guidance, automatic desktop reconnect")
     finally:
         server.shutdown()
 

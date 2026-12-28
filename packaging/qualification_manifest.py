@@ -10,10 +10,26 @@ import stat
 import time
 
 
+def platform_assets():
+    """One exact allowlist for both qualification and prerelease verification."""
+    return {
+        "windows-x64": {"FRP-Pilot-windows-x64.exe", "FRP-Pilot-Repair.exe"},
+        "windows-arm64": {"FRP-Pilot-windows-arm64.exe"},
+        "linux-x64": {"FRP-Pilot-linux-x64.deb", "FRP-Pilot-web-linux-x64.tar.gz"},
+        "linux-arm64": {"FRP-Pilot-linux-arm64.deb", "FRP-Pilot-web-linux-arm64.tar.gz"},
+    }
+
+
 def expected_names():
-    return ({f"FRP-Pilot-windows-{a}.exe" for a in ("x64", "arm64")}
-            | {f"FRP-Pilot-linux-{a}.deb" for a in ("x64", "arm64")}
-            | {f"FRP-Pilot-web-linux-{a}.tar.gz" for a in ("x64", "arm64")})
+    return set().union(*platform_assets().values())
+
+
+def unchanged(before, after):
+    # On Windows lstat and fstat may report creation time and change time
+    # respectively for st_ctime_ns. Compare each source to its own snapshot.
+    return (os.path.samestat(before, after) and before.st_nlink == after.st_nlink
+            and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns
+            and before.st_ctime_ns == after.st_ctime_ns)
 
 
 def build_manifest(directory, *, commit, run_id, run_attempt, event, ref, generated_ns):
@@ -34,21 +50,18 @@ def build_manifest(directory, *, commit, run_id, run_attempt, event, ref, genera
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size <= 0:
             raise ValueError(f"nonregular, linked or empty asset: {name}")
         with path.open("rb") as stream:
-            if not os.path.samestat(st, os.fstat(stream.fileno())):
+            opened = os.fstat(stream.fileno())
+            if not os.path.samestat(st, opened):
                 raise ValueError("asset replaced before hashing")
             hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-            after = os.fstat(stream.fileno())
-            if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (st.st_size, st.st_mtime_ns, st.st_ctime_ns):
+            if not unchanged(opened, os.fstat(stream.fileno())) or not unchanged(st, path.lstat()):
                 raise ValueError("asset changed during hashing")
     return dict(schema=1, commit=commit, run_id=run_id, run_attempt=run_attempt,
                 event=event, ref=ref, generated_ns=generated_ns, assets=hashes)
 
 
 def collect_inputs(source, dest):
-    expected = {}
-    for arch in ("x64", "arm64"):
-        expected[f"windows-{arch}"] = {f"FRP-Pilot-windows-{arch}.exe"}
-        expected[f"linux-{arch}"] = {f"FRP-Pilot-linux-{arch}.deb", f"FRP-Pilot-web-linux-{arch}.tar.gz"}
+    expected = platform_assets()
     if {p.name for p in source.iterdir()} != expected.keys():
         raise ValueError("missing/unexpected candidate platform input")
     for folder, filenames in expected.items():
@@ -78,7 +91,7 @@ def main():
     with (a.assets / "candidate-manifest.json").open("x", encoding="utf-8") as stream:
         json.dump(m, stream, sort_keys=True, indent=2)
         stream.write("\n")
-    with (a.assets / "SHA256SUMS").open("x", encoding="utf-8") as stream:
+    with (a.assets / "SHA256SUMS").open("x", encoding="utf-8", newline="\n") as stream:
         for name, digest in sorted(m["assets"].items()):
             stream.write(f"{digest}  {name}\n")
 

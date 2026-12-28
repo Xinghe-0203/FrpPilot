@@ -49,7 +49,7 @@ test('bridge allows fixed operations and delivers each result to its own request
 test('hiding to tray, quitting and opening startup settings are distinct fixed requests', async () => {
   const state = fixture();
   const bridge = state.window.__FRP_PILOT_DESKTOP__;
-  for (const [index, action] of ['hide-to-tray', 'close', 'open-startup-settings'].entries()) {
+  for (const [index, action] of ['hide-to-tray', 'close', 'open-startup-settings', 'test-boot-startup', 'set-login-fallback'].entries()) {
     const pending = bridge.request(action);
     const id = String(index + 1);
     assert.equal(state.location.href, origin + '/__native/bridge/' + id + '/' + action);

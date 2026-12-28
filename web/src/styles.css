@@ -2937,6 +2937,8 @@ body,
 .startup-facts > div { padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
 .startup-facts dt { font-size: 11px; color: var(--muted); }
 .startup-facts dd { margin: 4px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+.startup-check-help { margin: 10px 0 6px; }
+.startup-check { display: grid; gap: 4px; margin: 10px 0; }
 .startup-footer { margin-top: 18px; }
 .startup-storage { margin-top: 14px; }
 .startup-storage > span { display: inline-flex; align-items: center; gap: 5px; }

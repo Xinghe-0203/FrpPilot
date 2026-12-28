@@ -15,7 +15,7 @@ import tomllib
 from urllib.parse import urlencode
 import zipfile
 
-from qualification_manifest import expected_names
+from qualification_manifest import expected_names, platform_assets
 
 REPOSITORY = "Xinghe-0203/FrpPilot"
 ROOT = Path(__file__).resolve().parent.parent
@@ -195,8 +195,7 @@ def prepare(directory: Path, sha: str, version: str):
     prefix = f"repos/{REPOSITORY}/actions/runs/{native['id']}/artifacts?per_page=100"
     artifacts = [item for page in api(prefix, pages=True) for item in page["artifacts"]]
     candidate = f"qualified-candidate-{native['id']}-{native['attempt']}"
-    groups = {f"qualified-windows-{a}": {f"FRP-Pilot-windows-{a}.exe"} for a in ("x64", "arm64")}
-    groups.update({f"qualified-linux-{a}": {f"FRP-Pilot-linux-{a}.deb", f"FRP-Pilot-web-linux-{a}.tar.gz"} for a in ("x64", "arm64")})
+    groups = {f"qualified-{platform}": files for platform, files in platform_assets().items()}
     groups[candidate] = expected_names() | METADATA
     provenance = []
     with tempfile.TemporaryDirectory(prefix="pilot-qualified-") as temporary:
@@ -229,7 +228,7 @@ def prepare(directory: Path, sha: str, version: str):
     value = digest(directory / PROVENANCE)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         output.write(f"provenance_sha256={value}\n")
-    print(f"Verified six native assets for {sha}; prerequisite run IDs: native={native['id']}, audit={selected['audit']['id']}")
+    print(f"Verified {len(expected_names())} assets for {sha}; prerequisite run IDs: native={native['id']}, audit={selected['audit']['id']}")
 
 
 def verify_bundle(directory: Path, *, sha: str, version: str, provenance_hash: str):
@@ -268,7 +267,9 @@ def publish(directory: Path, sha: str, version: str):
     selected = record["qualification"]
     notes = f"""# FRP Pilot {tag} 预发行
 
-此版本提供 Windows x64/ARM64 和 Linux x64/ARM64 对应发行包。桌面启动设置集成在主界面；桌面本机会话免输管理密码，服务器保留认证；监控兼容 HTTP/HTTPS。
+此版本提供 Windows x64/ARM64 和 Linux x64/ARM64 对应发行包。桌面启动设置集成在主界面，桌面本机会话免输管理密码，服务器保留认证，监控兼容 HTTP/HTTPS。
+
+Windows x64 若因残留的登录前任务无法安装，请先在旧版“启动与后台运行”中移除开机任务。若旧程序文件已丢失，请用原登记账户直接双击 `FRP-Pilot-Repair.exe`，无需提权。工具验证通过并经你确认后才会移除该账户的残留任务。
 
 **Windows 登录前开机启动尚未完成 x64、ARM64 两架构独立实机冷启动验证。本预发行不代表生产冷启动验收通过。** 计划任务按需启动、Session 0 和本地测试不能替代断电重启后无人登录的实际转发验证。fnOS 未经真机验收，未附 FPK。
 

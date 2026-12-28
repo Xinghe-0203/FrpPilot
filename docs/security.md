@@ -17,7 +17,11 @@
 
 ## Windows 自启动身份
 
-登录后启动使用当前用户身份。登录前后台允许普通标准用户，以及 UAC 已启用时日常管理员的未提升、受限令牌；后台不请求或使用该管理员的完整令牌。仍拒绝提升的令牌、已启用的 Administrators 组、非中等完整性及系统服务账号，不能以关闭 UAC 或长期管理员运行替代正常登记。
+登录后启动使用当前用户身份。登录前后台接受普通标准用户，或启用 UAC 时同一管理员账户的未提升、受限令牌。后台拒绝提升的令牌、已启用的 Administrators 组、非中等完整性及系统服务账号。
+
+如果计划任务在会话 0 提供了提升的身份，启动器先核对系统登记的安装位置、程序及其父目录权限、用户配置路径和固定参数。只有这些检查通过后，启动器才尝试使用 [CreateRestrictedToken](https://learn.microsoft.com/windows/win32/api/securitybaseapi/nf-securitybaseapi-createrestrictedtoken) 降低权限，并用 [CreateProcessAsUserW](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw) 在相同账户和会话中运行安装目录内的管理器。启动器不打开用户配置，不启动 frpc，也不请求关联的完整令牌。创建前和子进程启动时都会验证受限身份。任何环节失败都不会改用管理员身份执行服务。
+
+手动验证开机任务时，桌面在私有服务目录创建临时随机请求，并在验证结束时关闭和清理。只有通过身份和目录校验且遇到实际实例锁冲突的后台才能应答 30 秒内的有效请求。没有锁冲突时，遗留文件不会阻止正常启动。桌面只接受与本次请求一致的响应。
 
 Windows 将受限管理员令牌中的 Administrators SID 标记为 deny-only；该 SID 只能匹配拒绝规则，不能授予访问权限。实现同时检查提升状态、令牌类型、组属性和完整性级别。参见 [Microsoft 令牌提升类型](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ne-winnt-token_elevation_type)及 [SID 属性](https://learn.microsoft.com/en-us/windows/win32/secauthz/sid-attributes-in-an-access-token)。
 

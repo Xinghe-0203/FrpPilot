@@ -390,6 +390,19 @@ def main():
                     print("PASS source account export imported disabled under dedicated account, reviewed and explicitly enabled",flush=True)
                 else:
                     profile=seed_api("POST","/profiles",{"name":"Private boot fixture","enabled":True,"auto_start":True,"version":VERSION,"config_toml":toml},csrf)
+                if windows:
+                    from desktop_reconnect_e2e import with_boot_challenge
+                    created=True
+                    assert scheduler("Status")["state"] == "disabled"
+                    scheduler("Enable")
+                    def verify_identity():
+                        checked = scheduler("Verify")
+                        assert checked["state"] == "ready" and checked["enabled"]
+                        assert checked["instances"] == 0 and checked["result"] == 0
+                    with_boot_challenge(service, verify_identity)
+                    assert seed.poll() is None and not (service/"desktop-endpoint.json").exists()
+                    scheduler("Disable")
+                    print("PASS: real scheduled identity check with an existing manager", flush=True)
                 profile_id=profile["id"];terminate(seed);seed=None
                 # Simulate a boot where the remote server/network is not ready yet.
                 # This profile explicitly enables official frpc initial retry.

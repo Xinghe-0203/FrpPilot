@@ -14,9 +14,49 @@ import urllib.error
 import urllib.request
 
 
+def check_boot_identity(binary, directory, env):
+    """Ordinary Windows account only. Never registers or runs a system task."""
+    assert os.name == "nt"
+    args = [str(binary), "--desktop-background", "--bind", "127.0.0.1:0",
+            "--data-dir", str(directory)]
+    clean = dict(env)
+    clean.pop("FRP_PILOT_DESKTOP_TOKEN", None)
+
+    def run(expected):
+        result = subprocess.run(args, env=clean, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=15)
+        assert result.returncode == expected, (result.returncode, expected)
+
+    run(47)
+    with_boot_challenge(directory, lambda: run(0))
+    run(47)
+    assert not (directory / "desktop-boot-reply").exists()
+    assert not (directory / "desktop-endpoint.json").exists()
+    print("PASS: private one-shot task identity check preserves interactive lock and rejects replay")
+
+
+def with_boot_challenge(directory, invoke):
+    request = directory / "desktop-boot-check"
+    reply = directory / "desktop-boot-reply"
+    assert not reply.exists()
+    # The desktop uses FILE_FLAG_DELETE_ON_CLOSE and keeps its handle open.
+    fd = os.open(request, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_TEMPORARY | os.O_BINARY)
+    with os.fdopen(fd, "wb") as f:
+        nonce = secrets.token_hex(16).encode("ascii")
+        f.write(nonce)
+        f.flush()
+        os.fsync(f.fileno())
+        invoke()
+        assert reply.read_bytes() == nonce
+    reply.unlink()
+    assert not request.exists()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--pilot", required=True, type=Path)
+    parser.add_argument("--check-boot-identity", action="store_true",
+                        help="also exercise boot checks as an unelevated Windows user")
     args = parser.parse_args()
     binary = args.pilot.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="pilot-reconnect-") as root:
@@ -56,6 +96,10 @@ def main():
             request("/bootstrap?token="+initial)
             session = json.loads(request("/api/v1/session"))
             assert session["authenticated"] and session["desktop_session"]
+            if args.check_boot_identity:
+                check_boot_identity(binary, Path(root)/"state", env)
+                assert p.poll() is None
+                assert json.loads(request("/api/v1/session"))["csrf_token"] == session["csrf_token"]
             csrf = session["csrf_token"]
             request("/api/v1/logout", "POST", expect=403)
             request("/api/v1/logout", "POST", csrf=csrf)
