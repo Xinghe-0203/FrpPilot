@@ -105,6 +105,7 @@ import {
 } from "./telemetry-panels";
 import {usePageVisible,sameSnapshot} from "./hooks";
 import { DesktopTitlebar, StartupPanel, desktopBridge } from "./desktop";
+import { LocalProcesses, LocalSettings, LocalTraffic, ProcessSummary, useLocalMonitor } from "./local-monitor";
 import "./styles.css";
 
 const nav = [
@@ -222,6 +223,11 @@ function App() {
       confirmation: "",
     });
   const media = useRef(window.matchMedia("(prefers-color-scheme: dark)"));
+  const [view, setView] = useState<"local" | "remote" | null>(null);
+  const local = useLocalMonitor(!!session?.authenticated && foreground && (
+    page === "overview" || (page === "settings" && settingsTab === "monitor") ||
+    (page === "profiles" && inspectorTab === "telemetry")
+  ), sampling);
   const mounted = useRef(true);
   const catalogInFlight = useRef<{
     run: Promise<void>;
@@ -316,7 +322,7 @@ function App() {
     setToken();setSession({authenticated:false,setup_required:false});
     setProfiles([]);setRuntime([]);setInstalled([]);setCatalogLoaded(false);
     setCatalogError("");setHealth(null);lastVersionStatus.current="";setVersionProblems(null);setProblemError("");setProblemBusy(false);
-    setMetrics(null);setSamples([]);setLogs([]);setLogError("");
+    setMetrics(null);setSamples([]);setView(null);setLogs([]);setLogError("");
     setTelemetrySettings(null);setTelemetrySettingsError("");
     // Never resurrect plaintext configuration, password fields or stale confirmations
     // from a previous login when a new session starts.
@@ -490,6 +496,8 @@ function App() {
   useEffect(() => {
     if (!session?.authenticated || page !== "overview" || !foreground) return;
     const ctrl = new AbortController();
+    let source = "";
+    setSamples([]);
     let timer: ReturnType<typeof setTimeout>;
     const run = async () => {
       try {
@@ -504,12 +512,14 @@ function App() {
               ? m.sampled_at * 1000
               : m.sampled_at,
           ).valueOf();
-          if (Number.isFinite(t))
-            setSamples((s) =>
-              s.at(-1)?.t === t
-                ? s
-                : [...s.slice(-59), { t, input: a, output: b }],
-            );
+          const key = JSON.stringify([m.source, m.server_started_at]);
+          const changed = key !== source;
+          source = key;
+          if (Number.isFinite(t)) setSamples(s => {
+            const last = s.at(-1), point = { t, input: a, output: b };
+            if (!last || changed || t < last.t || a < last.input || b < last.output) return [point];
+            return last.t === t ? s : [...s.slice(-59), point];
+          });
         } else setSamples([]);
       } catch (e) {
         if (!ctrl.signal.aborted) {
@@ -802,7 +812,12 @@ function App() {
     );
   const runtimeIndex=useMemo(()=>new Map(runtime.map(r=>[r.profile_id,r])),[runtime]);
   const rt=(p:Profile)=>runtimeIndex.get(p.id);
-  const metricAvailable = metrics?.source === "frps_prometheus";
+  const dashboardTotals = metrics?.source === "frps_dashboard";
+  const metricAvailable = metrics?.source === "frps_prometheus" || dashboardTotals;
+  const localView = view ? view === "local" : !metricAvailable;
+  const localTcp = local.snapshot?.profiles;
+  const tcpCount = localTcp?.length && localTcp.every(p => p.tcp_connections !== null)
+    ? localTcp.reduce((n, p) => n + (p.tcp_connections ?? 0), 0) : null;
   const running = runtime.filter((r) => r.process_ready).length;
   const activeProcesses = runtime.filter((r) =>
     ["running", "starting", "stopping"].includes(r.state),
@@ -1002,7 +1017,7 @@ function App() {
             <X size={16} />
           </button>
         </div>
-        {profiles.length > 0 && (
+        {page !== "settings" && profiles.length > 0 && (
           <div className="sidebar-profile">
             <label htmlFor="quick-profile">快速定位配置</label>
             <select
@@ -1023,7 +1038,7 @@ function App() {
             </select>
           </div>
         )}
-        <div className="sidebar-shortcuts"><Button onClick={create}><Plus size={14}/>快速新建配置</Button>{desktopSession&&desktopBridge()&&<Button onClick={openStartupSettings}><Settings size={14}/>启动设置</Button>}</div>
+        {page !== "settings" && <div className="sidebar-shortcuts"><Button onClick={create}><Plus size={14}/>快速新建配置</Button>{desktopSession&&desktopBridge()&&<Button onClick={openStartupSettings}><Settings size={14}/>启动设置</Button>}</div>}
         <div>
           <div className="nav-label">管理</div>
           <nav id="main-navigation" className="nav" aria-label="主导航">
@@ -1149,7 +1164,7 @@ function App() {
           <>
             <Head
               title="连接总览"
-              detail="客户端、服务器流量与代理注册信息集中管理。"
+              detail="查看客户端状态、本机网速和服务器流量。"
               action={
                 <Button kind="primary" onClick={create}>
                   <Plus size={17} />
@@ -1159,29 +1174,30 @@ function App() {
             />
             <div className="overview-grid">
               <section className="card usage-card">
-                <div className="card-top">
+                <div className="card-top traffic-heading">
                   <div>
                     <h2 className="section-heading">
                       <span className="section-symbol">
                         <Activity size={16} />
                       </span>{" "}
-                      流量趋势
+                      {localView ? "本机网速" : "服务器流量"}
                     </h2>
                     <p className="small muted">
-                      {metricAvailable && metrics?.sampled_at
+                      {localView ? local.reading?.nic.name || "本地网卡" : metricAvailable && metrics?.sampled_at
                         ? "最新采样 · " + date(metrics.sampled_at)
                         : "等待有效服务器统计"}
                     </p>
                   </div>
-                  <Badge kind={metricAvailable ? "good" : "neutral"}>
-                    {metricAvailable
-                      ? "服务器数据"
-                      : metrics?.source === "unconfigured"
-                        ? "未配置监控"
-                        : "统计不可用"}
-                  </Badge>
+                  <div className="monitor-switch" role="group" aria-label="切换流量来源">
+                    <button aria-pressed={localView} onClick={() => setView("local")}>本机网卡</button>
+                    <button aria-pressed={!localView} onClick={() => setView("remote")}>FRPS</button>
+                  </div>
                 </div>
-                <div className="usage-metrics">
+                {localView ? <LocalTraffic local={local}/> : !metricAvailable ? <Empty
+                  title={metrics?.source === "unconfigured" ? "尚未配置全局监控" : "暂无服务器读数"}
+                  detail={monitorNote(metrics?.warning) || "可切换至本机网卡，或在设置中检查 Dashboard。"}
+                  action={<Button onClick={() => { setSettingsTab("monitor"); go("settings"); }}>设置监控</Button>}
+                /> : <><div className="usage-metrics">
                   <div className="usage-metric">
                     <span className="metric-label">
                       <ArrowDown size={14} /> 服务器入站累计
@@ -1203,10 +1219,10 @@ function App() {
                     size={12}
                     style={{ verticalAlign: "-2px", marginRight: 4 }}
                   />
-                  {metrics?.warning
+                  {dashboardTotals ? "来自 Dashboard 的全服务器汇总。单个代理的读数需要启用 Prometheus。" : metrics?.warning
                     ? monitorNote(metrics.warning)
                     : "FRPS 累计读数，可能随重启归零。未接入数据保持 —。"}
-                </p>
+                </p></>}
               </section>
               <section className="card health-card">
                 <div className="health-context">
@@ -1262,9 +1278,9 @@ function App() {
                     <strong>{catalogLoaded ? installed.length : "—"}</strong>
                   </div>
                   <div>
-                    <span>服务器活动连接</span>
+                    <span>{localView ? "frpc 已建立 TCP" : "服务器活动连接"}</span>
                     <strong>
-                      {sum(metrics, "current_connections") ?? "—"}
+                      {(localView ? tcpCount : sum(metrics, "current_connections")) ?? "—"}
                     </strong>
                   </div>
                 </div>
@@ -1359,7 +1375,7 @@ function App() {
                   onPage={setConnectionPage}
                 />
               </Card>
-              <Card
+              {localView ? <LocalProcesses local={local} profiles={profiles}/> : <Card
                 title="服务器代理信息"
                 subtitle="FRPS 全局统计，与本地配置独立。"
               >
@@ -1418,7 +1434,7 @@ function App() {
                   <Empty
                     icon={Globe}
                     title="无服务器代理读数"
-                    detail="在设置中连接已启用 Dashboard API 的 FRPS。"
+                    detail={dashboardTotals ? "当前 Dashboard 仅提供全局汇总。按代理查看需启用 Prometheus。" : "在设置中连接已启用 Prometheus 的 FRPS。"}
                     action={
                       <Button
                         kind="ghost"
@@ -1427,12 +1443,12 @@ function App() {
                           go("settings");
                         }}
                       >
-                        设置监控
+                        查看监控设置
                       </Button>
                     }
                   />
                 )}
-              </Card>
+              </Card>}
             </div>
           </>
         )}
@@ -1765,6 +1781,7 @@ function App() {
                           id="inspector-panel-telemetry"
                           aria-labelledby="inspector-tab-telemetry"
                         >
+                          <ProcessSummary row={local.snapshot?.profiles.find(row => row.profile_id === p.id && row.pid === r?.pid)}/>
                           <ProfileTelemetryPanel
                             key={p.id}
                             profileId={p.id}
@@ -2208,7 +2225,18 @@ function App() {
                 </div>
               </Card>
               <div style={{marginTop:16}}><Card title="界面性能" subtitle="减少额外阴影与渐变，适合虚拟机、远程桌面及低性能显卡；不影响后台连接。"><Field label="视觉效果"><select value={effects} onChange={e=>setEffects(e.target.value)}><option value="auto">自动（桌面减少效果）</option><option value="reduced">减少效果</option><option value="full">完整玻璃效果</option></select></Field></Card></div>
-              {desktopSession && desktopBridge() && <StartupPanel active={page==="settings"&&settingsTab==="general"} />}
+              {nativeDesktop && <StartupPanel active={page==="settings" && settingsTab==="general"}
+                profiles={profiles} saving={!!working} onAutoStart={(p, enabled) => {
+                  const epoch = authEpoch.current;
+                  void action("auto-start-" + p.id, async () => {
+                    const saved = await api<Pick<Profile, "auto_start" | "revision">>(
+                      "/profiles/" + enc(p.id) + "/auto-start", "PUT", {auto_start: enabled}, undefined, p.revision,
+                    );
+                    if (epoch !== authEpoch.current) return;
+                    refreshSequence.current++;
+                    setProfiles(old => old.map(row => row.id === p.id ? {...row, ...saved} : row));
+                  }, enabled ? "已设为随服务启动" : "已设为手动启动");
+                }} />}
             </div>
             <div
               className="settings-tabpanel"
@@ -2217,9 +2245,10 @@ function App() {
               aria-labelledby="settings-tab-monitor"
               hidden={settingsTab !== "monitor"}
             >
+              <LocalSettings local={local} interval={sampling} onInterval={setSampling}/>
               <Card
                 title="FRPS 全局统计 · 概览"
-                subtitle="填入您有权访问的 FRPS Dashboard URL 和账号；服务器全局统计未接入时不显示虚构统计。"
+                subtitle="可选。优先读取 Prometheus，缺少代理指标时尝试同一 Dashboard 的全局统计。与下方按连接的监控源独立。"
               >
                 <form
                   onSubmit={(e) => {
@@ -2238,6 +2267,8 @@ function App() {
                           password: undefined,
                         }));
                         setSamples([]);
+                        setMetrics(null);
+                        setView(null);
                         setMetricCheck(null);
                       },
                       "监控数据源已保存",
@@ -2334,6 +2365,8 @@ function App() {
                                   username: "",
                                 });
                                 setSamples([]);
+                                setMetrics(null);
+                                setView(null);
                                 setMetricCheck(null);
                               },
                               "已清除监控配置",
@@ -2341,7 +2374,7 @@ function App() {
                         })
                       }
                     >
-                      关闭监控
+                      关闭全局监控
                     </Button>
                   </div>
                 </form>
@@ -2349,38 +2382,23 @@ function App() {
                   <div
                     className={
                       "banner " +
-                      (metricCheck.source === "frps_prometheus"
+                      (["frps_prometheus","frps_dashboard"].includes(metricCheck.source ?? "")
                         ? "success"
                         : "")
                     }
                     role="status"
                     style={{ marginTop: 16 }}
                   >
-                    {metricCheck.source === "frps_prometheus"
+                    {metricCheck.source === "frps_dashboard"
+                      ? "Dashboard 全局统计可用 · 入站 " + size(metricCheck.totals?.traffic_in_bytes) + " · 出站 " + size(metricCheck.totals?.traffic_out_bytes)
+                      : metricCheck.source === "frps_prometheus"
                       ? "有效统计响应 · " +
                         metricCheck.proxies.length +
                         " 个代理 · " +
                         date(metricCheck.sampled_at)
-                      : (metricCheck.warning ?? "暂无有效统计")}
+                      : (monitorNote(metricCheck.warning) || "暂无有效统计")}
                   </div>
                 )}
-                <div className="form-section">
-                  <Field
-                    label="流量采样间隔"
-                    help="仅影响当前管理页面的统计请求，不改变 FRP 传输。"
-                  >
-                    <select
-                      value={sampling}
-                      onChange={(e) => setSampling(Number(e.target.value))}
-                    >
-                      {[5000, 10000, 30000, 60000].map((n) => (
-                        <option key={n} value={n}>
-                          {n / 1000} 秒
-                        </option>
-                      ))}
-                    </select>
-                  </Field>
-                </div>
               </Card>
               <div style={{ marginTop: 13 }}>
                 <TelemetrySourcesPanel

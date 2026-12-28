@@ -509,7 +509,14 @@ export function monitorNote(text?: string | null) {
   if (text.startsWith("Counters are FRPS-reported"))
     return "FRPS 上报的累计流量；重启可能归零，TCP 可能在连接关闭后记账。直连 XTCP 不经过 FRPS，未知值不是零。非实时速率。";
   if (text.startsWith("Configure an authorized FRPS"))
-    return "尚未设置 FRPS 监控源。";
+    return "尚未保存全局 Dashboard。下方按连接添加的数据源独立使用，不影响本地监控。";
+  if (text.startsWith("telemetry endpoint returned HTTP 404"))
+    return "未找到监控接口。请检查 Dashboard 地址以及 /metrics 或 /api/serverinfo 是否可用。";
+  if (/^telemetry endpoint returned HTTP (401|403)/.test(text))
+    return "Dashboard 拒绝访问，请核对监控账号、密码和访问权限。";
+  if (text.startsWith("telemetry endpoint timed out")) return "Dashboard 请求超时，请检查地址和网络。";
+  if (text.startsWith("telemetry connection failed")) return "无法连接 Dashboard，请核对地址、端口和 HTTP 或 HTTPS 协议。";
+  if (text.startsWith("invalid FRPS Dashboard statistics")) return "未能读取 FRPS 统计。请检查地址是否指向 Dashboard。";
   if (text.startsWith("FRPC admin status reports"))
     return "此状态仅表示客户端代理注册情况，不代表实际端到端转发成功。";
   if (text.includes("The managed FRP admin listener is not ready"))
@@ -518,18 +525,19 @@ export function monitorNote(text?: string | null) {
     return "导入配置已分配新 ID 且处于禁用状态；启用前请检查配置并安装匹配核心。";
   return text;
 }
-export const TrafficChart=React.memo(function TrafficChart({ samples }: { samples: Sample[] }) {
+export const TrafficChart=React.memo(function TrafficChart({ samples, rate = false }: { samples: Sample[]; rate?: boolean }) {
+  const format = (n: number) => size(n) + (rate ? "/s" : "");
   if (samples.length < 2)
     return (
       <Empty
         icon={Activity}
         title="等待有效采样"
-        detail="连接 FRPS 监控后，至少两次有效读数即可生成实际流量趋势。"
+        detail={rate ? "连续采样后显示网卡收发速率趋势。" : "至少两次有效服务器读数后显示流量趋势。"}
       />
     );
   const w = 640,
     h = 164,
-    left = 57,
+    left = rate ? 78 : 57,
     right = 15,
     top = 11,
     bottom = 24,
@@ -549,7 +557,7 @@ export const TrafficChart=React.memo(function TrafficChart({ samples }: { sample
       <svg
         className="chart"
         role="img"
-        aria-label="服务器累计流量采样趋势，入站实线，出站虚线"
+        aria-label={rate ? "本机网卡速率趋势，接收实线，发送虚线" : "服务器累计流量采样趋势，入站实线，出站虚线"}
         viewBox={`0 0 ${w} ${h}`}
       >
         {[0, 0.5, 1].map((v) => {
@@ -564,7 +572,7 @@ export const TrafficChart=React.memo(function TrafficChart({ samples }: { sample
                 y2={yy}
               />
               <text x={left - 7} y={yy + 3} textAnchor="end">
-                {size(v * max)}
+                {format(v * max)}
               </text>
             </g>
           );
@@ -610,7 +618,7 @@ export const TrafficChart=React.memo(function TrafficChart({ samples }: { sample
               />
               <title>
                 {new Date(s.t).toLocaleTimeString("zh-CN")} · 入站{" "}
-                {size(s.input)} · 出站 {size(s.output)}
+                {format(s.input)} · 出站 {format(s.output)}
               </title>
             </g>
           ))}
@@ -623,10 +631,10 @@ export const TrafficChart=React.memo(function TrafficChart({ samples }: { sample
       </svg>
       <div className="chart-legend">
         <span>
-          <span className="legend-line" /> 入站累计
+          <span className="legend-line" /> {rate ? "接收速率" : "入站累计"}
         </span>
         <span>
-          <span className="legend-line out" /> 出站累计
+          <span className="legend-line out" /> {rate ? "发送速率" : "出站累计"}
         </span>
       </div>
     </>
@@ -636,6 +644,7 @@ export function sum(
   m: Metrics | null,
   k: "traffic_in_bytes" | "traffic_out_bytes" | "current_connections",
 ) {
+  if (m?.source === "frps_dashboard") return m.totals?.[k] ?? null;
   const rows = m?.proxies;
   if (!rows?.length || rows.some((p) => p[k] == null)) return null;
   return rows.reduce((a, b) => a + (b[k] ?? 0), 0);

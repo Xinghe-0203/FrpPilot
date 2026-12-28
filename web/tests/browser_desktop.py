@@ -24,9 +24,19 @@ BRIDGE = r"""
       const calls=JSON.parse(sessionStorage.getItem('fixture-native-calls')||'[]');
       calls.push({action,payload});
       sessionStorage.setItem('fixture-native-calls',JSON.stringify(calls));
+      if (action==='get-startup' && window.__fixtureDisabledLogin) {
+        window.__fixtureDisabledLogin=false;
+        state.login={supported:true,enabled:false,registered:false,blockedByWindows:true};
+        state.boot={...state.boot,enabled:true,registered:true,state:'ready',requiresElevation:false,lastResult:'0x00041303'};
+      }
+      if (action==='open-startup-settings') {
+        state.login.blockedByWindows=false;
+        state.login.enabled=state.login.registered;
+      }
       if (action==='set-login-startup') {
-        state.login.enabled=payload.enabled;
-        if(payload.enabled)state.boot.enabled=false;
+        state.login.registered=payload.enabled;
+        state.login.enabled=payload.enabled && !state.login.blockedByWindows;
+        if(state.login.enabled)state.boot.enabled=false;
       }
       if(action==='get-startup' && window.__fixtureSlowRead) await new Promise(resolve=>setTimeout(resolve,400));
       if(action==='set-boot-startup') {
@@ -81,6 +91,9 @@ def main():
             expect(web.get_by_role("button", name="退出登录", exact=True)).to_be_visible()
             expect(web.locator(".desktop-titlebar")).to_have_count(0)
 
+            profile = dict(id="local-test",name="自动恢复测试",enabled=True,auto_start=False,version="0.72.1")
+            fixture.bump(profile)
+            fixture.profiles.append(profile)
             native = browser.new_page(viewport={"width": 1280, "height": 820})
             errors = []
             native.on("pageerror", lambda error: errors.append(str(error)))
@@ -136,6 +149,13 @@ def main():
             expect(native.get_by_role("heading", name="启动与后台运行", exact=True)).to_be_visible()
             expect(native.get_by_role("tab", name="安全", exact=True)).to_have_count(0)
             expect(native.get_by_label("当前密码", exact=True)).to_have_count(0)
+            expect(native.locator('.sidebar-shortcuts, #quick-profile')).to_have_count(0)
+            expect(native.get_by_text("还没有选择连接。", exact=False)).to_be_visible()
+            automatic = native.get_by_role("checkbox", name="自动恢复测试")
+            automatic.click()
+            expect(automatic).to_be_checked()
+            assert profile['auto_start'] and ('PUT', '/profiles/local-test/auto-start') in fixture.calls
+            assert not any(path.endswith('/restart') for _,path in fixture.calls)
             native.get_by_role("button", name="启用登录自启", exact=True).click()
             expect(native.get_by_role("button", name="关闭登录自启", exact=True)).to_be_visible()
             # A native focus event may immediately precede the accessibility
@@ -166,11 +186,28 @@ def main():
             expect(native.get_by_role("button", name="移除开机任务", exact=True)).to_have_count(0)
             assert len(browser.contexts[-1].pages) == count, "Startup settings must stay in the dashboard"
 
+            startup = native.locator("#desktop-startup-settings")
+            native.evaluate("window.__fixtureDisabledLogin=true")
+            startup.get_by_role("button", name="刷新状态").click()
+            expect(startup.get_by_text("尚未运行", exact=True)).to_be_visible()
+            startup.get_by_role("button", name="恢复登录启动项").click()
+            expect(startup.get_by_text("Windows 已禁用", exact=True)).to_be_visible()
+            expect(startup.get_by_role("button", name="关闭开机自启")).to_be_visible()
+            expect(startup.get_by_text("已更新系统启动登记。", exact=False)).to_have_count(0)
+            startup.get_by_role("button", name="打开 Windows 启动设置").click()
+            startup.get_by_role("button", name="刷新状态").click()
+            startup.get_by_role("button", name="切换至登录自启").click()
+            expect(startup.get_by_role("button", name="关闭登录自启")).to_be_visible()
+            expect(startup.get_by_role("button", name="启用开机自启")).to_be_visible()
+
             native.get_by_role("button", name="最小化", exact=True).click()
             native.get_by_role("button", name="最大化或还原", exact=True).click()
-            native.get_by_role("button", name="关闭到托盘", exact=True).click()
+            native.get_by_role("button", name="隐藏到托盘", exact=True).click()
+            native.get_by_role("button", name="退出桌面程序", exact=True).click()
             actions = native.evaluate("JSON.parse(sessionStorage.getItem('fixture-native-calls')).map(c=>c.action)")
-            for action in ("get-startup", "set-login-startup", "set-boot-startup", "remove-boot-startup", "minimize", "toggle-maximize", "close"):
+            controls = ["minimize", "toggle-maximize", "hide-to-tray", "close"]
+            assert [action for action in actions if action in controls] == controls, actions
+            for action in ("get-startup", "set-login-startup", "set-boot-startup", "remove-boot-startup"):
                 assert action in actions, (action, actions)
             native.evaluate("window.dispatchEvent(new CustomEvent('frp-pilot:notification',{detail:{message:'已保存下载到本地目录',kind:'info'}}))")
             expect(native.get_by_text("已保存下载到本地目录", exact=True)).to_be_visible()

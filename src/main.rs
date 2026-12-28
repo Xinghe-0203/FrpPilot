@@ -6,6 +6,7 @@ mod bundled_pin;
 mod config;
 mod desktop_boot;
 mod exports;
+mod local_stats;
 mod metrics;
 mod store;
 mod supervisor;
@@ -73,6 +74,7 @@ struct App {
     desktop_boot: Option<desktop_boot::DesktopBoot>,
     store: Store,
     supervisor: Supervisor,
+    local_stats: local_stats::Monitor,
     telemetry: telemetry::TelemetryManager,
     versions: VersionManager,
     root: PathBuf,
@@ -374,6 +376,35 @@ async fn create_profile(
     })
     .await
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileAutostart {
+    auto_start: bool,
+}
+
+// This flag belongs to the manager, not the live frpc TOML. Update just the
+// next-launch policy without requesting secrets or restarting a connection.
+async fn set_profile_autostart(
+    State(a): State<App>,
+    h: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+    Json(policy): Json<ProfileAutostart>,
+) -> ApiResult<Json<Value>> {
+    guard(&a, &h, true)?;
+    let expected = expected_revision(&h)?;
+    owned_task(async move {
+        let _g = a.mutation.write().await;
+        ensure_running(&a)?;
+        let profile = a.store.get(&id).await?;
+        check_revision(&profile, &expected)?;
+        let mut input = profile.input();
+        input.auto_start = policy.auto_start;
+        let saved = a.store.update(&id, input).await?;
+        response(json!({"auto_start":saved.auto_start,"revision":saved.revision()}))
+    })
+    .await
+}
+
 async fn update_profile(
     State(a): State<App>,
     h: HeaderMap,
@@ -1134,6 +1165,10 @@ async fn bind_telemetry(
     })
     .await
 }
+async fn local_sample(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
+    guard(&a, &h, false)?;
+    response(a.local_stats.sample(&a.supervisor).await?)
+}
 async fn telemetry_sample(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
     guard(&a, &h, false)?;
     response(
@@ -1340,6 +1375,10 @@ fn router(a: App) -> Router {
                 .delete(delete_profile),
         )
         .route("/profiles/{id}/clone", post(clone_profile))
+        .route(
+            "/profiles/{id}/auto-start",
+            axum::routing::put(set_profile_autostart),
+        )
         .route("/profiles/{id}/start", post(start_profile))
         .route("/profiles/{id}/stop", post(stop_profile))
         .route("/profiles/{id}/restart", post(restart_profile))
@@ -1375,6 +1414,7 @@ fn router(a: App) -> Router {
             "/telemetry/bindings/{id}",
             axum::routing::put(bind_telemetry),
         )
+        .route("/telemetry/local", get(local_sample))
         .route("/telemetry", get(telemetry_sample))
         .route("/versions/installed", get(installed))
         .route("/versions/problems", get(version_problems))
@@ -1786,6 +1826,7 @@ async fn main() -> Result<()> {
         shutdown,
         store: profile_store,
         supervisor: Supervisor::new(root.join("runtime")),
+        local_stats: local_stats::Monitor::default(),
         telemetry,
         versions,
         updates,
@@ -2194,16 +2235,15 @@ mod app_update_route_tests {
         (cookie, csrf)
     }
 
-    #[tokio::test]
-    async fn actual_router_verified_attachment_auth_session_and_head_guard() {
-        let temp = tempfile::tempdir().unwrap();
+    fn fixture_app(temp: &tempfile::TempDir) -> App {
         let root = temp.path().join("private");
         private_dir(&root).unwrap();
-        let app = App {
+        App {
             desktop_boot: None,
             auth: Auth::open(&root, Some(PASSWORD.into()), None, "/".into(), false).unwrap(),
             store: Store::open(root.join("profiles")).unwrap(),
             supervisor: Supervisor::new(root.join("runtime")),
+            local_stats: local_stats::Monitor::default(),
             telemetry: telemetry::TelemetryManager::new(root.join("telemetry.json")).unwrap(),
             versions: VersionManager::new(root.join("versions")).unwrap(),
             updates: app_updates::UpdateDownloads::new(root.join("updates")).unwrap(),
@@ -2221,7 +2261,42 @@ mod app_update_route_tests {
             .0,
             metrics: Arc::new(RwLock::new(None)),
             metrics_cache: Arc::new(Mutex::new(None)),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn local_stats_requires_auth_and_works_without_dashboard() {
+        let temp = tempfile::tempdir().unwrap();
+        let router = router(fixture_app(&temp));
+        let url = "/api/v1/telemetry/local";
+        let unauthorized = router
+            .clone()
+            .oneshot(request(Method::GET, url, None, None, None))
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let (cookie, _) = session(&router).await;
+        let response = router
+            .oneshot(request(Method::GET, url, Some(&cookie), None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(value["sampled_at"].is_u64());
+        assert_eq!(value["profiles"], json!([]));
+        for nic in value["interfaces"].as_array().unwrap() {
+            assert_eq!(nic.as_object().unwrap().len(), 5);
+            assert!(nic["id"].is_string() && nic["name"].is_string());
+            assert!(nic["received_bytes"].is_u64() && nic["sent_bytes"].is_u64());
+            assert!(nic["up"].is_boolean());
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_router_verified_attachment_auth_session_and_head_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = fixture_app(&temp);
         let router = router(app.clone());
         let prep = "/api/v1/app-update/prepare";
         let unauthorized = router
@@ -2499,6 +2574,7 @@ mod version_recovery_route_tests {
             auth: Auth::open(&root, Some(password.into()), None, "/".into(), false).unwrap(),
             store: Store::open(root.join("profiles")).unwrap(),
             supervisor: Supervisor::new(root.join("runtime")),
+            local_stats: local_stats::Monitor::default(),
             telemetry: telemetry::TelemetryManager::new(root.join("telemetry.json")).unwrap(),
             versions: VersionManager::new(root.join("versions")).unwrap(),
             updates: app_updates::UpdateDownloads::new(root.join("updates")).unwrap(),

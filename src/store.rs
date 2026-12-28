@@ -160,7 +160,7 @@ impl Profile {
         digest.update(config_hash);
         hex::encode(digest.finalize())
     }
-    fn input(&self) -> ProfileInput {
+    pub(crate) fn input(&self) -> ProfileInput {
         ProfileInput {
             name: self.name.clone(),
             enabled: self.enabled,

@@ -104,6 +104,9 @@ fn request_shutdown<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         .boot_transition
         .load(Ordering::Acquire)
     {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = native_window_title(&w, "FRP Pilot - 启动设置正在更新，请稍后再退出。");
+        }
         if let Some(w) = app.get_webview_window("preferences") {
             let _ = w.eval("document.getElementById('boot-result').textContent='正在完成计划任务操作，请稍后退出。'");
         }
@@ -111,6 +114,19 @@ fn request_shutdown<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
     request_shutdown_with_code(app, 0);
 }
+
+// Give the native close button and Alt+F4 the same graceful shutdown path as
+// the integrated Windows title bar and the tray's explicit Quit command.
+fn close_exits_desktop<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    let app = window.app_handle().clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            request_shutdown(&app);
+        }
+    });
+}
+
 fn request_shutdown_with_code<R: tauri::Runtime>(app: &tauri::AppHandle<R>, code: i32) {
     let closing = app.state::<ShutdownState>();
     if closing
@@ -520,6 +536,7 @@ fn show_dashboard_or_startup<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
             continue;
         }
         if let Some(w) = app.get_webview_window(label) {
+            let _ = w.unminimize();
             let _ = w.show();
             let _ = w.set_focus();
             return;
@@ -662,13 +679,7 @@ fn monitor_daemon<R: tauri::Runtime>(
             .build();
             lifecycle.recovering.store(false, Ordering::Release);
             if let Ok(w) = recovery {
-                let copy = w.clone();
-                w.on_window_event(move |evt| {
-                    if let WindowEvent::CloseRequested { api, .. } = evt {
-                        api.prevent_close();
-                        let _ = copy.hide();
-                    }
-                });
+                close_exits_desktop(&w);
             } else {
                 // Never restore the stale WebView on recovery creation failure.
                 request_shutdown_with_code(&app, 9);
@@ -1144,6 +1155,32 @@ fn run_integrated_ui_smoke<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
+// A successful smoke run must exit through the same control the user sees.
+// This fails if the close button only hides the window or never reaches Rust.
+fn run_close_smoke<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let app = app.clone();
+    thread::spawn(move || {
+        let Some(w) = app.get_webview_window("main") else {
+            request_shutdown_with_code(&app, 7);
+            return;
+        };
+        let result = if cfg!(windows) {
+            w.eval("document.querySelector('.desktop-window-close')?.click()")
+        } else {
+            w.close()
+        };
+        let until = Instant::now() + Duration::from_secs(12);
+        while result.is_ok() && Instant::now() < until {
+            if app.state::<ShutdownState>().phase.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("Main window close failed to request a graceful shutdown");
+        request_shutdown_with_code(&app, 7);
+    });
+}
+
 fn native_window_title<R: tauri::Runtime>(
     w: &tauri::WebviewWindow<R>,
     title: &str,
@@ -1176,6 +1213,11 @@ fn write_desktop_diagnostic<R: tauri::Runtime>(
         "launch"
             | "get-startup"
             | "set-login-startup"
+            | "login-registration-write"
+            | "login-registration-approved"
+            | "login-boot-disable"
+            | "login-boot-restore"
+            | "open-startup-settings"
             | "set-boot-startup"
             | "boot-registration-received"
             | "boot-registration-lookup"
@@ -1187,6 +1229,7 @@ fn write_desktop_diagnostic<R: tauri::Runtime>(
             | "open-data-dir"
             | "minimize"
             | "toggle-maximize"
+            | "hide-to-tray"
             | "close"
             | "start-drag"
             | "reconnect"
@@ -1290,7 +1333,7 @@ fn open_startup_window_internal<R: tauri::Runtime>(app: &tauri::AppHandle<R>, te
                 "/preferences-disable" => Some(false),
                 "/preferences.html" => return true,
                 "/preferences-smoke-ok" if test => {
-                    request_shutdown(&navigation_app);
+                    run_close_smoke(&navigation_app);
                     return false;
                 }
                 "/preferences-smoke-fail" if test => {
@@ -1760,14 +1803,15 @@ fn main() {
                     .visible(false)
                     .build()?;
             let show = MenuItemBuilder::with_id("show", "打开 FRP Pilot").build(app)?;
-            let quit = MenuItemBuilder::with_id("quit", "退出（停止连接）").build(app)?;
+            let hide = MenuItemBuilder::with_id("hide-to-tray", "隐藏到托盘").build(app)?;
+            let quit = MenuItemBuilder::with_id("quit", "退出桌面程序").build(app)?;
             let login = CheckMenuItemBuilder::with_id("autostart", "登录后自动启动（当前用户）")
                 .checked(startup_enabled(app.handle()).unwrap_or(false))
                 .build(app)?;
             app.manage(login.clone());
             let prefs = MenuItemBuilder::with_id("startup-preferences", "系统启动设置…").build(app)?;
             let menu = MenuBuilder::new(app)
-                .items(&[&show, &prefs, &login, &quit])
+                .items(&[&show, &hide, &prefs, &login, &quit])
                 .build()?;
             let mut tray = TrayIconBuilder::new()
                 .tooltip("FRP Pilot")
@@ -1775,6 +1819,11 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show" => show_dashboard_or_startup(app),
+                    "hide-to-tray" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.hide();
+                        }
+                    }
                     "autostart" => {
                         let app = app.clone();
                         let login = login.clone();
@@ -1784,8 +1833,13 @@ fn main() {
                             let result = startup_enabled(&app).ok().is_some_and(|current| set_autostart(&app, !current));
                             lifecycle.boot_transition.store(false, Ordering::Release);
                             let _ = login.set_checked(startup_enabled(&app).unwrap_or(false));
+                            // An OS-blocked item or a competing boot task needs
+                            // explicit action in the integrated startup panel.
+                            if !result {
+                                open_startup_window(&app);
+                            }
                             if let Some(w) = app.get_webview_window("main") {
-                                let _ = native_window_title(&w, if result {"FRP Pilot"} else {"FRP Pilot - 自动启动设置失败"});
+                                let _ = native_window_title(&w, if result {"FRP Pilot"} else {"FRP Pilot - 请在启动设置中核对系统登记并完成切换"});
                             }
                         });
                     }
@@ -1794,7 +1848,7 @@ fn main() {
                     _ => (),
                 })
                 .on_tray_icon_event(|tray, event| {
-                    if matches!(event, TrayIconEvent::Click { .. }) {
+                    if matches!(event, TrayIconEvent::Click { button: tauri::tray::MouseButton::Left, button_state: tauri::tray::MouseButtonState::Up, .. }) {
                         show_dashboard_or_startup(tray.app_handle());
                     }
                 });
@@ -1874,6 +1928,10 @@ fn main() {
                 let download_root = dir.clone();
                 let h = handle.clone();
                 let navigation_app = handle.clone();
+                // WebView2 can report another Finished for the current URL
+                // when an intercepted native action cancels navigation. Neither
+                // those callbacks nor later reloads should undo a tray hide.
+                let first_dashboard = AtomicBool::new(true);
                 let saving = Arc::new(AtomicBool::new(false));
                 // Tauri dispatches native window creation internally; build on this
                 // worker rather than a synchronous UI event callback (WebView2 deadlock).
@@ -1970,13 +2028,28 @@ fn main() {
                                         request_shutdown_with_code(&app,7);return;
                                     }
                                     let _=w.unminimize();let _=w.show();let _=w.set_focus();
+                                    if minimized {
+                                        if w.eval(r#"document.querySelector('button[aria-label="隐藏到托盘"]')?.click()"#).is_err() {
+                                            request_shutdown_with_code(&app,7);return;
+                                        }
+                                        let deadline=Instant::now()+Duration::from_secs(5);
+                                        while w.is_visible().unwrap_or(true) && Instant::now()<deadline {
+                                            thread::sleep(Duration::from_millis(50));
+                                        }
+                                        thread::sleep(Duration::from_millis(300));
+                                        if w.is_visible().unwrap_or(true) || !owned_daemon_running(&app) {
+                                            eprintln!("Hiding to tray must keep only the owned manager active");
+                                            request_shutdown_with_code(&app,7);return;
+                                        }
+                                        show_dashboard_or_startup(&app);
+                                    }
                                     eprintln!("Integrated native bridge, startup panel and platform window controls verified");
                                     open_startup_window_internal(&app,true);
                                 });
                                 return false;
                             }
                             if boot_attach_test && next.path() == "/__desktop_boot_attach_ok" && next.query().is_none() && next.fragment().is_none() {
-                                request_shutdown(&navigation_app);
+                                run_close_smoke(&navigation_app);
                                 return false;
                             }
                             if recovery_test && next.path() == "/__desktop_recovery_test" && next.query().is_none() && next.fragment().is_none() {
@@ -2025,7 +2098,8 @@ fn main() {
                         })
                         .on_page_load(move |w, event| {
                             if event.event() == tauri::webview::PageLoadEvent::Finished
-                                && event.url().origin() == expected_origin && event.url().path() == "/" {
+                                && event.url().origin() == expected_origin && event.url().path() == "/"
+                                && first_dashboard.swap(false, Ordering::AcqRel) {
                                 if !tray_only {let _=w.show();let _=w.set_focus();}
                                 if open_settings {let _=w.eval("window.__FRP_PILOT_PENDING_STARTUP__=true;window.dispatchEvent(new CustomEvent('frp-pilot:open-startup'))");}
                             }
@@ -2166,13 +2240,7 @@ fn main() {
                         .build();
                     match result {
                         Ok(w) => {
-                            let copy = w.clone();
-                            w.on_window_event(move |evt| {
-                                if let WindowEvent::CloseRequested { api, .. } = evt {
-                                    api.prevent_close();
-                                    let _ = copy.hide();
-                                }
-                            });
+                            close_exits_desktop(&w);
                             let _ = startup.close();
                             // The dashboard replaced an already-focused
                             // startup window; explicitly restore keyboard
@@ -2180,7 +2248,6 @@ fn main() {
                             if !tray_only {
                                 let _ = w.set_focus();
                             }
-                            if open_settings { open_startup_window(&h); }
                             monitor_daemon(h.clone(), test || boot_attach_test, recovery_fixture, attached_background);
                         }
                         Err(_) => {

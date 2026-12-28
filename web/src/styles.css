@@ -2914,9 +2914,25 @@ body,
 :root[data-desktop-frame="true"] .shell { min-height: calc(100vh - 36px); }
 :root[data-desktop-frame="true"] .sidebar { top: 46px; height: calc(100vh - 56px); }
 .startup-settings { margin-top: 16px; scroll-margin-top: 48px; }
+.traffic-heading { flex-wrap: wrap; align-items: center; }
+.traffic-heading .small { overflow-wrap: anywhere; }
+.monitor-switch { display: flex; gap: 2px; padding: 3px; border: 1px solid var(--border); background: var(--surface); border-radius: 18px; }
+.monitor-switch button { border: 0; padding: 6px 11px; border-radius: 15px; background: transparent; font-size: 12px; color: var(--muted); }
+.monitor-switch button[aria-pressed="true"] { color: var(--primary); background: var(--raised); box-shadow: 0 1px 4px #163b7026; font-weight: 650; }
+.local-settings { margin-bottom: 13px; }
+.local-settings > p { margin-top: 10px; }
+.local-settings select { min-width: 0; max-width: 100%; text-overflow: ellipsis; }
+.local-process { padding-bottom: 16px; margin-bottom: 16px; border-bottom: 1px solid var(--line); }
+.local-process .health-kpis { margin: 10px 0; grid-template-columns: repeat(auto-fit, minmax(min(125px, 100%), 1fr)); }
+.local-process .health-kpis strong { font-size: 16px; }
+.local-rates { flex-wrap: wrap; row-gap: 12px; }
+.local-rates strong { font-size: clamp(18px, 2.1vw, 27px); }
 .startup-option { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line); }
 .startup-option-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 7px; }
 .startup-option .actions { margin-top: 12px; }
+.startup-profiles { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(210px,100%),1fr)); gap: 6px 16px; margin-top: 10px; max-height: 160px; overflow: auto; }
+.startup-profiles .check { padding: 6px 2px; overflow-wrap: anywhere; }
+.startup-profiles .check input { flex-shrink: 0; }
 .startup-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; margin: 12px 0; }
 .startup-facts > div { padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
 .startup-facts dt { font-size: 11px; color: var(--muted); }

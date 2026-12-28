@@ -1,0 +1,143 @@
+import { useEffect, useState } from "react";
+import { ArrowDown, ArrowUp } from "lucide-react";
+import { api, size, type LocalProcess, type LocalSnapshot, type Profile } from "./api";
+import { Card, Empty, Field, Pagination, TrafficChart, type Sample } from "./components";
+import { pickInterface, rateBetween, type Reading } from "./local-rates";
+
+type Observation = {
+  snapshot?: LocalSnapshot;
+  reading?: Reading;
+  samples: Sample[];
+  error?: string;
+};
+
+export function useLocalMonitor(active: boolean, interval: number) {
+  const [selected, setSelected] = useState(() => localStorage.getItem("monitorInterface") || "");
+  const [obs, setObs] = useState<Observation>({samples: []});
+  useEffect(() => {
+    setObs({samples: []});
+    if (!active) return;
+    const ctrl = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    let priming = 2;
+    const run = async () => {
+      let delay = interval;
+      try {
+        const snapshot = await api<LocalSnapshot>("/telemetry/local", "GET", undefined, ctrl.signal);
+        if (ctrl.signal.aborted) return;
+        if (!Array.isArray(snapshot?.interfaces) || !Array.isArray(snapshot.profiles)) throw Error();
+        // Collect a baseline and two rate points on entry. Waiting for two
+        // full intervals would leave the chart empty for up to two minutes.
+        if (priming > 0) { priming--; delay = 1500; }
+        setObs(previous => {
+          const nic = pickInterface(snapshot.interfaces, selected, previous.reading?.nic.id);
+          const reading = nic && { nic, at: snapshot.sampled_at };
+          const rate = reading && rateBetween(previous.reading, reading, interval);
+          return {snapshot, reading, samples: rate ? [...previous.samples.slice(-59), rate] : []};
+        });
+      } catch {
+        if (!ctrl.signal.aborted) setObs({samples: [], error: "本地监控暂时不可用，将自动重试。"});
+      }
+      if (!ctrl.signal.aborted) timer = setTimeout(run, delay);
+    };
+    void run();
+    return () => { ctrl.abort(); clearTimeout(timer); };
+  }, [active, interval, selected]);
+  const select = (id: string) => {
+    localStorage.setItem("monitorInterface", id);
+    setSelected(id);
+  };
+  return {...obs, selected, select};
+}
+
+type Monitor = ReturnType<typeof useLocalMonitor>;
+function adapterStatus(local: Monitor) {
+  if (local.error) return local.error;
+  if (!local.snapshot) return "正在读取本机网络状态…";
+  if (!local.reading) return local.selected ? "所选网卡已移除，请在监控设置中重新选择。" : "当前没有在线的非回环网卡。";
+  if (!local.reading.nic.up) return "所选网卡已断开。";
+  return "";
+}
+
+export function LocalTraffic({local}: {local: Monitor}) {
+  const nic = local.reading?.nic;
+  const latest = local.samples.at(-1);
+  const status = adapterStatus(local);
+  return <>
+    <div className="usage-metrics local-rates">
+      <div className="usage-metric">
+        <span className="metric-label"><ArrowDown size={14}/> 接收速率</span>
+        <strong>{latest ? size(latest.input) + "/s" : "—"}</strong>
+        <span className="small muted">累计 {size(nic?.received_bytes)}</span>
+      </div>
+      <div className="usage-metric">
+        <span className="metric-label"><ArrowUp size={14}/> 发送速率</span>
+        <strong>{latest ? size(latest.output) + "/s" : "—"}</strong>
+        <span className="small muted">累计 {size(nic?.sent_bytes)}</span>
+      </div>
+    </div>
+    <div className="chart-region">
+      {status ? <p className="small muted" role="status">{status}</p> :
+        <TrafficChart samples={local.samples} rate />}
+    </div>
+    <p className="chart-caption">所选网卡包含其他应用的流量。速率按相邻两次采样计算。</p>
+  </>;
+}
+
+export function LocalSettings({local, interval, onInterval}: {
+  local: Monitor; interval: number; onInterval: (ms: number) => void;
+}) {
+  const interfaces = local.snapshot?.interfaces ?? [];
+  const nic = local.reading?.nic;
+  const status = adapterStatus(local);
+  return <Card className="local-settings" title="本地监控"
+    subtitle="无需 Dashboard。总览显示运行 FRP Pilot 的设备网速和各客户端进程状态。">
+    <div className="form-grid">
+      <Field label="本机网卡">
+        <select value={local.selected} onChange={e => local.select(e.target.value)}>
+          <option value="">自动选择在线网卡{!local.selected && nic ? " · " + nic.name : ""}</option>
+          {local.selected && !nic && <option value={local.selected}>所选网卡暂不可用</option>}
+          {interfaces.map(n => <option key={n.id} value={n.id}>{n.name}{n.up ? "" : "（已断开）"}</option>)}
+        </select>
+      </Field>
+      <Field label="流量采样间隔" help="控制本页和总览的采样频率，不改变 FRP 传输。">
+        <select value={interval} onChange={e => onInterval(Number(e.target.value))}>
+          {[5000, 10000, 30000, 60000].map(ms => <option key={ms} value={ms}>{ms / 1000} 秒</option>)}
+        </select>
+      </Field>
+    </div>
+    <p className="small muted" role="status">{status || `网卡累计接收 ${size(nic?.received_bytes)}，发送 ${size(nic?.sent_bytes)}。统计包含该网卡上的其他应用。`}</p>
+  </Card>;
+}
+
+const cpu = (v: number | null) => v == null ? "—" : v.toFixed(1) + "%";
+export function ProcessSummary({row}: {row?: LocalProcess}) {
+  return <section className="local-process" aria-label="本地客户端监控">
+    <h3>本地客户端监控</h3>
+    {row ? <div className="health-kpis">
+      <div><span>已建立 TCP 连接</span><strong>{row.tcp_connections ?? "—"}</strong></div>
+      <div><span>CPU 占用</span><strong>{cpu(row.cpu_percent)}</strong></div>
+      <div><span>驻留内存</span><strong>{size(row.memory_bytes)}</strong></div>
+    </div> : <p className="small muted">等待运行中的客户端采样。</p>}
+    <p className="small muted">TCP 包括控制链路和本地连接。单个代理的转发流量需通过下方 FRPS 统计查看。</p>
+  </section>;
+}
+
+export function LocalProcesses({local, profiles}: {local: Monitor; profiles: Profile[]}) {
+  const [page,setPage] = useState(0);
+  const rows = local.snapshot?.profiles ?? [];
+  const names = new Map(profiles.map(p => [p.id, p.name]));
+  const current = Math.min(page, Math.max(0, Math.ceil(rows.length / 12) - 1));
+  return <Card title="本地客户端监控" subtitle="仅统计由本程序管理的 frpc 进程。TCP 包括控制链路和本地连接。">
+    {rows.length ? <>
+      <div className="table-wrap"><table className="table">
+        <thead><tr><th>客户端</th><th>已建立 TCP</th><th>CPU</th><th>驻留内存</th></tr></thead>
+        <tbody>{rows.slice(current*12,current*12+12).map(row => <tr key={row.profile_id}>
+          <td>{names.get(row.profile_id) ?? "PID " + row.pid}</td>
+          <td>{row.tcp_connections ?? "—"}</td><td>{cpu(row.cpu_percent)}</td><td>{size(row.memory_bytes)}</td>
+        </tr>)}</tbody>
+      </table></div>
+      <Pagination label="本地客户端分页" page={current} total={rows.length} limit={12} onPage={setPage}/>
+    </> : <Empty title={local.error ?? (local.snapshot ? "没有运行中的客户端" : "正在读取进程状态")} detail="启动连接后可查看进程资源占用。"/>}
+  </Card>;
+}

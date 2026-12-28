@@ -1,5 +1,17 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {pickInterface,rateBetween} from '../src/local-rates.ts';
+test('network rates use actual intervals, stay on one adapter and reset on discontinuities',()=>{
+ const nic={id:'nic-a',up:true,received_bytes:4000,sent_bytes:6000};
+ const a={nic,at:1000}, b={nic:{...nic,received_bytes:8000},at:3000};
+ assert.deepEqual(rateBetween(a,b,5000),{t:3000,input:2000,output:0});
+ for (const bad of [a,{...b,at:90000},{...b,nic:{...nic,up:false}},{...b,nic:{...nic,id:'nic-b'}},{...b,nic:{...nic,sent_bytes:5}}])
+   assert.equal(rateBetween(a,bad,5000),null);
+ const all=[nic,{...nic,id:'nic-b',received_bytes:80000}];
+ assert.equal(pickInterface(all,'').id,'nic-b');
+ assert.equal(pickInterface(all,'','nic-a').id,'nic-a');
+ assert.equal(pickInterface(all,'missing'),undefined);
+});
 import {classifyConnection,connectionCounts,filterConnections,redactDiagnostic,safeLogText} from '../src/operations.ts';
 const profiles=[
  {id:'a',name:'家里 NAS',version:'0.72.1',enabled:true,auto_start:false},

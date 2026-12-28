@@ -30,6 +30,7 @@ import {
   Empty,
   Field,
   Modal,
+  monitorNote,
   type Notice,
 } from "./components";
 import { redactDiagnostic } from "./operations";
@@ -62,7 +63,7 @@ function telemetryNote(text: string | null | undefined) {
   };
   if (text.startsWith("Server series may include older owners"))
     return "服务器累计值可能包含以前的使用者；只有连续且归属已验证的采样才计算观测期间增量，并非配置生命周期总量或物理网卡流量。TCP/HTTP 可能在连接关闭后记账；XTCP 直连未知。不同源可能是同一服务器的别名，不做全局合并。";
-  return known[text] ?? redactDiagnostic(text);
+  return known[text] ?? monitorNote(redactDiagnostic(text));
 }
 function Attribution({ value }: { value: string }) {
   const map: Record<string, [string, string]> = {

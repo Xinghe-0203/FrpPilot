@@ -2,7 +2,7 @@
   if (location.origin !== __OWNED_ORIGIN__) return;
   let serial = 0;
   const waiting = new Map();
-  const actions = new Set(['get-startup', 'set-login-startup', 'set-boot-startup', 'remove-boot-startup', 'open-data-dir', 'minimize', 'toggle-maximize', 'close', 'start-drag', 'reconnect']);
+  const actions = new Set(['get-startup', 'set-login-startup', 'set-boot-startup', 'remove-boot-startup', 'open-startup-settings', 'open-data-dir', 'hide-to-tray', 'minimize', 'toggle-maximize', 'close', 'start-drag', 'reconnect']);
   const bridge = Object.freeze({
     platform: __PLATFORM__, customTitlebar: __CUSTOM_TITLEBAR__,
     request(action, payload) {

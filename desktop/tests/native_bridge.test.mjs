@@ -46,6 +46,19 @@ test('bridge allows fixed operations and delivers each result to its own request
   assert.equal(state.timers.size, 0);
 });
 
+test('hiding to tray, quitting and opening startup settings are distinct fixed requests', async () => {
+  const state = fixture();
+  const bridge = state.window.__FRP_PILOT_DESKTOP__;
+  for (const [index, action] of ['hide-to-tray', 'close', 'open-startup-settings'].entries()) {
+    const pending = bridge.request(action);
+    const id = String(index + 1);
+    assert.equal(state.location.href, origin + '/__native/bridge/' + id + '/' + action);
+    state.window.__frpPilotNativeReply(id, {ok: true, value: null});
+    assert.equal(await pending, null);
+  }
+  assert.equal(state.timers.size, 0);
+});
+
 test('timeouts reject once and late replies cannot resolve a newer request', async () => {
   const state = fixture();
   const pending = state.window.__FRP_PILOT_DESKTOP__.request('get-startup');

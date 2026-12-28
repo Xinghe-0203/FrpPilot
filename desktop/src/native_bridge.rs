@@ -17,6 +17,17 @@ pub fn script(origin: &url::Origin) -> String {
 }
 
 pub fn startup_status<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Value {
+    #[cfg(windows)]
+    let login = match windows_startup::status(&app.package_info().name) {
+        Ok(state) => json!({
+            "supported":true,
+            "registered":state.registered,
+            "blockedByWindows":state.blocked_by_windows,
+            "enabled":state.enabled(),
+        }),
+        Err(error) => json!({"supported":true,"enabled":false,"error":error}),
+    };
+    #[cfg(not(windows))]
     let login = match startup_enabled(app) {
         Ok(enabled) => json!({"supported":true,"enabled":enabled}),
         Err(error) => json!({"supported":true,"enabled":false,"error":error}),
@@ -81,11 +92,12 @@ pub fn navigate<R: tauri::Runtime>(
         },
         None => None,
     };
-    // Window controls do not touch storage, credentials or the daemon. In
-    // particular dragging must begin before pointerup, without an HTTP probe.
+    // Only presentation actions skip the daemon probe. In particular dragging
+    // must begin before pointerup. Close can stop an owned manager and goes
+    // through the authenticated worker below, like the other service actions.
     if matches!(
         action,
-        "start-drag" | "minimize" | "toggle-maximize" | "close"
+        "start-drag" | "minimize" | "toggle-maximize"
     ) && payload.is_none()
     {
         let lifecycle = app.state::<ShutdownState>();
@@ -96,7 +108,6 @@ pub fn navigate<R: tauri::Runtime>(
                 let result = match action {
                     "start-drag" => w.start_dragging(),
                     "minimize" => w.minimize(),
-                    "close" => w.hide(),
                     "toggle-maximize" => w.is_maximized().and_then(|maximized| {
                         if maximized {
                             w.unmaximize()
@@ -138,23 +149,27 @@ pub fn navigate<R: tauri::Runtime>(
             }
             match action.as_str() {
                 "get-startup" => return Ok(startup_status(&app)),
+                #[cfg(windows)]
+                "open-startup-settings" if payload.is_none() => {
+                    tauri_plugin_opener::open_url("ms-settings:startupapps", None::<&str>)
+                        .map_err(|_| {
+                            "无法打开 Windows 设置，请在任务管理器的「启动应用」中启用 FRP Pilot"
+                        })?;
+                }
                 "set-login-startup" => {
                     let desired = enabled(payload)?;
                     let lifecycle = app.state::<ShutdownState>();
                     let _guard = OpeningGuard::try_acquire(&lifecycle.boot_transition)
                         .ok_or("另一项启动设置正在进行")?;
                     #[cfg(windows)]
-                    let previous_boot_enabled = if desired {
-                        disable_boot_policy(&app)?
-                    } else {
-                        false
-                    };
+                    {
+                        let result = set_login_registration(&app, desired);
+                        refresh_startup_tray(&app);
+                        result?;
+                    }
+                    #[cfg(not(windows))]
                     if !set_autostart(&app, desired) {
-                        #[cfg(windows)]
-                        if previous_boot_enabled {
-                            let _ = set_boot_registration(&app, true);
-                        }
-                        return Err("登录自启登记失败，请检查 Windows 启动应用状态或系统权限");
+                        return Err("登录自启登记失败，请检查当前桌面环境的启动应用设置和用户权限");
                     }
                     drop(_guard);
                     return Ok(startup_status(&app));
@@ -213,17 +228,8 @@ pub fn navigate<R: tauri::Runtime>(
                     return Err("此平台没有 Windows 开机任务");
                 }
                 "open-data-dir" => open_data_dir(&app),
-                "minimize" => w.minimize().map_err(|_| "无法最小化窗口")?,
-                "toggle-maximize" => {
-                    if w.is_maximized().map_err(|_| "无法读取窗口状态")? {
-                        w.unmaximize()
-                    } else {
-                        w.maximize()
-                    }
-                    .map_err(|_| "无法切换窗口大小")?;
-                }
-                "close" => w.hide().map_err(|_| "无法隐藏窗口")?,
-                "start-drag" => w.start_dragging().map_err(|_| "无法拖动窗口")?,
+                "hide-to-tray" if payload.is_none() => w.hide().map_err(|_| "无法隐藏到托盘")?,
+                "close" if payload.is_none() => request_shutdown(&app),
                 "reconnect" => {
                     reconnect_window(&app, next_origin_url(&expected)?);
                 }
@@ -314,7 +320,9 @@ fn set_boot_registration<R: tauri::Runtime>(
         super::write_desktop_diagnostic(
             app,
             "boot-registration-enable",
-            enabled.as_ref().is_ok_and(|state| state.enabled && !state.missing()),
+            enabled
+                .as_ref()
+                .is_ok_and(|state| state.enabled && !state.missing()),
         );
         match enabled {
             Ok(state) if state.enabled && !state.missing() => {}
@@ -344,22 +352,83 @@ fn set_boot_registration<R: tauri::Runtime>(
 }
 
 #[cfg(windows)]
-fn disable_boot_policy<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<bool, &'static str> {
+fn set_login_registration<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    desired: bool,
+) -> Result<(), &'static str> {
     use windows_boot_task::{call, Operation};
-    if !windows_boot_task::normal_task_exists()? {
-        return Ok(false);
+    let name = &app.package_info().name;
+    if !desired {
+        return windows_startup::set(name, false);
     }
-    let exe = executable().map_err(|_| "无法定位程序")?;
-    let root = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|_| "无法定位数据目录")?
-        .join("service");
-    let prior = call(Operation::Status, &exe, &root, "", false)?;
-    if prior.enabled {
-        call(Operation::Disable, &exe, &root, "", false)?;
+    if windows_boot_task::mutations_uncertain() {
+        return Err("上一次任务操作状态不确定，请先重新打开程序并核对");
     }
-    Ok(prior.enabled)
+    // Validate task ownership before changing Run. Keep an enabled boot task
+    // intact until the replacement is both registered and approved by Windows.
+    let boot = if windows_boot_task::normal_task_exists()? {
+        let exe = executable().map_err(|_| "无法定位程序")?;
+        let root = app
+            .path()
+            .app_local_data_dir()
+            .map_err(|_| "无法定位数据目录")?
+            .join("service");
+        let state = call(Operation::Status, &exe, &root, "", false)?;
+        state.enabled.then_some((exe, root))
+    } else {
+        None
+    };
+    let login = windows_startup::register(name, true);
+    super::write_desktop_diagnostic(app, "login-registration-write", login.is_ok());
+    let login = login?;
+    super::write_desktop_diagnostic(app, "login-registration-approved", login.enabled());
+    let Some((exe, root)) = boot else {
+        return Ok(());
+    };
+    switch_from_boot(
+        login,
+        |enabled| {
+            let op = if enabled {
+                Operation::Enable
+            } else {
+                Operation::Disable
+            };
+            let state = call(op, &exe, &root, "", false);
+            let verified = state
+                .as_ref()
+                .is_ok_and(|s| !s.missing() && s.enabled == enabled);
+            let event = if enabled {
+                "login-boot-restore"
+            } else {
+                "login-boot-disable"
+            };
+            super::write_desktop_diagnostic(app, event, verified);
+            state?;
+            verified
+                .then_some(())
+                .ok_or("切换启动方式未确认，请刷新核对两项系统登记")
+        },
+        || windows_startup::enabled(name),
+    )
+}
+
+#[cfg(windows)]
+fn switch_from_boot(
+    login: windows_startup::LoginStatus,
+    mut set_boot: impl FnMut(bool) -> Result<(), &'static str>,
+    verify_login: impl FnOnce() -> Result<bool, &'static str>,
+) -> Result<(), &'static str> {
+    if !login.enabled() {
+        // The user must enable the restored item in Windows Startup Apps.
+        return Ok(());
+    }
+    set_boot(false)?;
+    // Registry state may have changed while Task Scheduler was busy.
+    if verify_login() != Ok(true) {
+        set_boot(true).map_err(|_| "登录自启状态已变化，恢复开机任务未确认，请核对两项系统登记")?;
+        return Err("登录自启状态已变化，已恢复开机任务，请刷新后重试");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -378,6 +447,34 @@ mod tests {
             Some(json!({"enabled":true,"path":"C:/other.exe"})),
         ] {
             assert!(enabled(payload).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn blocked_login_keeps_boot_untouched_until_approved() {
+        let mut login = windows_startup::LoginStatus {
+            registered: true,
+            blocked_by_windows: true,
+        };
+        switch_from_boot(login, |_| panic!("boot task changed"), || unreachable!()).unwrap();
+        login.blocked_by_windows = false;
+        for approved in [true, false] {
+            let mut operations = Vec::new();
+            let result = switch_from_boot(
+                login,
+                |value| {
+                    operations.push(value);
+                    Ok(())
+                },
+                || Ok(approved),
+            );
+            assert_eq!(result.is_ok(), approved);
+            if approved {
+                assert_eq!(operations, [false]);
+            } else {
+                assert_eq!(operations, [false, true]);
+            }
         }
     }
 }

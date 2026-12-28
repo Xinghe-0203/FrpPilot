@@ -60,8 +60,12 @@ class Handler(SimpleHTTPRequestHandler):
         elif path=='/logout':authenticated=False;result={'ok':True}
         elif path=='/health': result={'version':'fixture-test','platform':'linux','arch':'x86_64','setup_required':False,'mode':'desktop' if desktop_mode else 'web','bundled_core':{'version':'0.72.1','sha256':'fixture-other' if bundle_mismatch else 'fixture','is_latest':False,'verification_source':'bundled_official_archive'}}
         elif path=='/runtime':result=list(runtime.values())
-        elif path=='/metrics':result={'source':'fixture','sampled_at':int(time.time()*1000),'proxies':[{'name':f'stress-{i:03d}','status':'online','traffic_in_bytes':i,'traffic_out_bytes':i*2,'current_connections':0} for i in range(250)] if stress_tables else [],'warning':'测试：未设置服务器统计'}
+        elif path=='/metrics':result={'source':'frps_prometheus' if stress_tables else 'unconfigured','sampled_at':int(time.time()*1000),'proxies':[{'name':f'stress-{i:03d}','status':'online','traffic_in_bytes':i,'traffic_out_bytes':i*2,'current_connections':0} for i in range(250)] if stress_tables else [],'warning':'测试：未设置服务器统计'}
         elif path=='/metrics/settings':result={'server_url':'','username':''}
+        elif path=='/telemetry/local':
+            now=int(time.time()*1000)
+            result={'sampled_at':now,'interfaces':[{'id':'eth0','name':'Local LAN','up':True,'received_bytes':now*4,'sent_bytes':now*2}],
+                    'profiles':[{'profile_id':r['profile_id'],'pid':r['pid'],'started_at':r['started_at'],'cpu_percent':2.5,'memory_bytes':10485760,'tcp_connections':3} for r in runtime.values() if r.get('pid')]}
         elif path=='/telemetry/settings': result={'sources':telemetry_sources,'bindings':telemetry_bindings}
         elif path=='/telemetry/sources' and self.command=='POST':
             result={'id':f'fixture-source-{len(telemetry_sources)+1}','name':body['name'],'server_url':body['server_url'],'username':body.get('username'),'has_password':bool(body.get('password'))};telemetry_sources.append(result)
@@ -120,7 +124,7 @@ class Handler(SimpleHTTPRequestHandler):
             seg=path.split('/')
             p=next((x for x in profiles if x['id']==seg[2]),None)
             if p and not p.get('revision'):bump(p)
-            requires_revision=(len(seg)==3 and self.command in ('PATCH','DELETE')) or (len(seg)==4 and seg[3]=='config-apply') or (len(seg)==5 and seg[3:]==['proxies','batch'])
+            requires_revision=(len(seg)==3 and self.command in ('PATCH','DELETE')) or (len(seg)==4 and seg[3] in ('config-apply','auto-start')) or (len(seg)==5 and seg[3:]==['proxies','batch'])
             if requires_revision and self.headers.get('If-Match')!=f'"{p["revision"]}"':
                 data=json.dumps({'error':'configuration changed, refresh and review'}).encode()
                 self.send_response(409);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
@@ -133,6 +137,9 @@ class Handler(SimpleHTTPRequestHandler):
                 result=p
             elif seg[3] in ('start','restart','stop'):
                 b=seg[3]!='stop';result={'profile_id':p['id'],'state':'running' if b else 'stopped','pid':1234 if b else None,'process_ready':b,'connection_state':'connected' if b else 'idle','admin_ready':b,'started_at':int(time.time())};runtime[p['id']]=result
+            elif seg[3]=='auto-start':
+                assert self.command=='PUT' and set(body)=={'auto_start'} and p['enabled']
+                p.update(body);bump(p);result={'auto_start':p['auto_start'],'revision':p['revision']}
             elif seg[3]=='config-apply':p.update(body['profile']);bump(p);result={'ok':True,'saved':True,'restarted':True}
             elif seg[3]=='config-preview':result={'revision':p['revision'],'config_toml':'serverPort = 7000\n[auth]\ntoken = "<redacted>"','redacted':True,'omitted_fields':1}
             elif seg[3]=='client-status':result={'sampled_at':int(time.time()*1000),'proxies':[{'name':'fixture-proxy','status':'running'}]}
@@ -163,6 +170,10 @@ def main():
         page.goto(f'http://127.0.0.1:{server.server_port}/apps/pilot/')
         expect(page.get_by_role('heading',name='连接总览')).to_be_visible()
         expect(page.get_by_text('服务已连接',exact=True)).to_be_visible()
+        expect(page.get_by_role('heading',name='本机网速')).to_be_visible()
+        expect(page.get_by_text('Local LAN',exact=True)).to_be_visible()
+        expect(page.get_by_role('img',name='本机网卡速率趋势，接收实线，发送虚线')).to_be_visible(timeout=12000)
+        expect(page.locator('.local-rates strong').first).to_have_text("3.9 KiB/s")
         page.wait_for_timeout(5000)
         assert sum(path=='/runtime' for method,path in calls)>=2
         assert sum(path=='/versions/installed' for method,path in calls)==2, calls
@@ -206,8 +217,11 @@ def main():
         page.get_by_role('tab',name='流量',exact=True).click()
         # Optional multi-server settings; no /telemetry poll without explicit binding.
         expect(page.get_by_label('关联 FRPS 监控源')).to_be_enabled()
+        expect(page.get_by_role('region',name='本地客户端监控').get_by_text('10.0 MiB')).to_be_visible()
         assert not any(path=='/telemetry' for method,path in calls)
         page.get_by_role('button',name='管理监控源').click()
+        expect(page.locator('.sidebar-shortcuts, #quick-profile')).to_have_count(0)
+        expect(page.get_by_role('heading',name='本地监控',exact=True)).to_be_visible()
         for n in (1,2):
             page.get_by_role('button',name='新增监控源').click()
             page.get_by_label('监控源名称').fill(f'Fixture server {n}')

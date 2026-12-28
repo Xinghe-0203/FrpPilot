@@ -44,7 +44,31 @@ pub struct MetricsSnapshot {
     /// If available, the server process start time (milliseconds since epoch).
     /// A different value between samples means the server counters may have reset.
     pub server_started_at: Option<u64>,
+    /// Dashboard aggregates are never attributed to a profile or synthetic proxy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub totals: Option<DashboardTotals>,
 }
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DashboardTotals {
+    #[serde(rename(deserialize = "totalTrafficIn"))]
+    traffic_in_bytes: u64,
+    #[serde(rename(deserialize = "totalTrafficOut"))]
+    traffic_out_bytes: u64,
+    #[serde(rename(deserialize = "curConns"))]
+    current_connections: u64,
+}
+
+#[derive(Debug)]
+struct MissingEndpoint;
+
+impl std::fmt::Display for MissingEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "telemetry endpoint returned HTTP 404")
+    }
+}
+
+impl std::error::Error for MissingEndpoint {}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ClientProxyStatus {
@@ -158,6 +182,9 @@ async fn fetch(
                 anyhow!("telemetry endpoint unavailable")
             }
         })?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(MissingEndpoint.into());
+    }
     if !response.status().is_success() {
         bail!(
             "telemetry endpoint returned HTTP {}",
@@ -186,7 +213,36 @@ async fn fetch(
 
 /// The administrator supplies the endpoint and credentials; never expose as a public URL fetcher.
 pub async fn sample(config: &MetricsConfig) -> Result<MetricsSnapshot> {
-    sample_with_client(config, &http_client()?).await
+    let client = http_client()?;
+    let initial = sample_with_client(config, &client).await;
+    match &initial {
+        Ok(s) if s.proxies.is_empty() => {}
+        Err(e) if e.is::<MissingEndpoint>() => {}
+        _ => return initial,
+    }
+    // FRPS exposes /api/serverinfo even with enablePrometheus=false. Reuse
+    // only this dashboard's origin and never retry an auth or redirect error.
+    // Per-profile matching still requires the original Prometheus series.
+    let mut url = endpoint(&config.server_url, "/metrics", false)?;
+    url.set_path("/api/serverinfo");
+    let body = fetch(
+        &client,
+        url,
+        config.username.as_deref(),
+        config.password.as_deref(),
+    )
+    .await?;
+    let totals = serde_json::from_slice::<DashboardTotals>(&body)
+        .map_err(|_| anyhow!("invalid FRPS Dashboard statistics"))?;
+    Ok(MetricsSnapshot {
+        source: "frps_dashboard",
+        sampled_at: now_ms(),
+        proxies: Vec::new(),
+        totals: Some(totals),
+        warning: None,
+        counter_scope: "dashboard_server_totals_may_reset",
+        server_started_at: None,
+    })
 }
 
 pub(crate) async fn sample_with_client(
@@ -374,6 +430,7 @@ fn parse_metrics(body: &str) -> Result<MetricsSnapshot> {
     }
     Ok(MetricsSnapshot {
         source: "frps_prometheus",
+        totals: None,
         sampled_at: now_ms(),
         proxies: proxies.into_values().collect(),
         warning: Some(warning.to_owned()),
@@ -576,6 +633,65 @@ go_goroutines 3
             },
             task,
         )
+    }
+
+    #[tokio::test]
+    async fn dashboard_totals_without_prometheus_stay_separate_from_proxies() {
+        for status in ["404 Not Found", "200 OK"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                for (path, code, body) in [
+                    ("/metrics", status, "<html>dashboard</html>"),
+                    (
+                        "/api/serverinfo",
+                        "200 OK",
+                        r#"{"totalTrafficIn":1234,"totalTrafficOut":0,"curConns":2,"other":"sensitive"}"#,
+                    ),
+                ] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                        assert!(request.len() < 8192);
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    assert!(request.starts_with(&format!("GET {path} HTTP/1.1")));
+                    assert!(
+                        request
+                            .to_lowercase()
+                            .contains("authorization: basic dxnlcjpzzwnyzxq=")
+                    );
+                    stream
+                        .write_all(
+                            format!("HTTP/1.1 {code}\r\nConnection: close\r\n\r\n{body}")
+                                .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+            let config = MetricsConfig {
+                server_url: format!("http://{addr}/metrics"),
+                username: Some("user".into()),
+                password: Some("secret".into()),
+            };
+            let result = sample(&config).await.unwrap();
+            assert_eq!(result.source, "frps_dashboard");
+            assert!(result.proxies.is_empty());
+            let json = serde_json::to_value(result).unwrap();
+            assert_eq!(
+                json["totals"],
+                serde_json::json!({"traffic_in_bytes":1234,"traffic_out_bytes":0,"current_connections":2})
+            );
+            server.await.unwrap();
+        }
+        for invalid in [
+            r#"{}"#,
+            r#"{"totalTrafficIn":0,"totalTrafficOut":-1,"curConns":1}"#,
+        ] {
+            assert!(serde_json::from_str::<DashboardTotals>(invalid).is_err());
+        }
     }
 
     #[tokio::test]

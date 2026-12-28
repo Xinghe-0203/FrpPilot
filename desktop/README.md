@@ -1,6 +1,6 @@
 # Native desktop launcher
 
-Windows and Linux share the FRP management service and React views, with separate native integration. Tauri 2 uses the operating system WebView. The daemon binds a random loopback port; a one-use secret and private inherited pipe establish and recover the native session. Browser password sessions remain separate. Closing a desktop window hides it; quitting the tray shuts down the interactive daemon. A Windows Task Scheduler-owned background daemon remains alive until explicitly stopped.
+Windows and Linux share the FRP management service and React views, with separate native integration. Tauri 2 uses the operating system WebView. The daemon binds a random loopback port. A one-use secret and private inherited pipe establish and recover the native session. Browser password sessions remain separate. Closing the main window or choosing Quit shuts down the desktop and its interactive daemon. Use Hide to tray to keep connections running. A Windows Task Scheduler-owned background daemon remains alive until explicitly stopped.
 
 ## Platform adapters
 
@@ -20,7 +20,7 @@ Normal startup keeps the transitional window hidden and reveals the ready main i
 
 ## Windows startup
 
-Login autostart writes only the current user's Run entry and honors Windows StartupApproved state. Conflicting machine entries and system-disabled startup items are reported rather than overwritten. `--autostart-test` is for isolated acceptance environments: it changes and restores the real registration.
+Login autostart writes only the current user's Run entry and honors Windows StartupApproved state. An explicit restore can recreate a missing Run entry under the original name. Enable it in Windows Startup Apps, refresh the status, then switch away from any active boot registration. The per-profile startup policy uses a separate revision-checked update without restarting frpc. Use `--autostart-test` only in isolated acceptance environments because it changes and restores the real registration.
 
 Pre-login startup uses a lowest-privilege PASSWORD BootTrigger under the same account. The first registration invokes only the fixed, protected Program Files enrollment helper through UAC, and Windows verifies/stores the account credential. Standard users and UAC administrators with a non-elevated limited token are supported; elevated tokens, enabled administrator-group tokens, built-in identities and non-medium integrity remain rejected. No backend or frpc runs as SYSTEM. An account password is required; a Windows Hello PIN is insufficient.
 

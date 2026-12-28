@@ -68,6 +68,27 @@ export type Metrics = {
   warning?: string | null;
   counter_scope?: string;
   server_started_at?: number | null;
+  totals?: {traffic_in_bytes: number; traffic_out_bytes: number; current_connections: number};
+};
+export type NetworkInterface = {
+  id: string;
+  name: string;
+  up: boolean;
+  received_bytes: number;
+  sent_bytes: number;
+};
+export type LocalProcess = {
+  profile_id: string;
+  pid: number;
+  started_at: number;
+  tcp_connections: number | null;
+  memory_bytes: number | null;
+  cpu_percent: number | null;
+};
+export type LocalSnapshot = {
+  sampled_at: number;
+  profiles: LocalProcess[];
+  interfaces: NetworkInterface[];
 };
 export type Health = {
   version: string;

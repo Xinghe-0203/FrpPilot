@@ -149,13 +149,15 @@ def main():
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         csrf = None
 
-        def api(method, path, payload=None, expected=None):
+        def api(method, path, payload=None, expected=None, revision=None):
             data = json.dumps(payload).encode() if payload is not None else None
             req = urllib.request.Request(url+path, data=data, method=method)
             req.add_header("Content-Type", "application/json")
             req.add_header("Origin", f"http://127.0.0.1:{api_port}")
             if csrf:
                 req.add_header("X-CSRF-Token", csrf)
+            if revision:
+                req.add_header("If-Match", f'"{revision}"')
             if method=="DELETE" and path.startswith("/profiles/") and path.count("/")==2:
                 current=api("GET",path)["revision"]
                 req.add_header("If-Match",f'"{current}"')
@@ -212,6 +214,7 @@ def main():
                 api("GET", "/profiles", expected=401)
                 api("GET", "/backup?redacted=false", expected=401)
                 api("GET", "/telemetry", expected=401)
+                api("GET", "/telemetry/local", expected=401)
                 api("GET", "/telemetry/settings", expected=401)
                 api("POST", "/telemetry/sources", {"name":"Unauthorized", "server_url":"http://127.0.0.1:1"}, expected=401)
                 api("POST", "/login", {"password": password})
@@ -220,6 +223,7 @@ def main():
                 csrf = session["csrf_token"]
                 assert csrf
                 assert api("GET", "/metrics")["source"] == "unconfigured"
+                assert api("GET", "/telemetry/local")["profiles"] == []
                 api("PUT", "/metrics/settings", {"server_url": f"http://127.0.0.1:{metrics_port}/metrics", "username": "monitor", "password": dashboard_password})
                 assert dashboard_password not in json.dumps(api("GET", "/metrics/settings"))
                 previous_csrf, csrf = csrf, None
@@ -258,6 +262,32 @@ transport.useEncryption = true
                         for p in snapshot["proxies"]
                     )
                 eventually(registered_proxy, timeout=30)
+                def local_counters():
+                    snapshot = api("GET", "/telemetry/local")
+                    assert token not in json.dumps(snapshot) and dashboard_password not in json.dumps(snapshot)
+                    assert snapshot["sampled_at"] > 10**12
+                    assert all(n["received_bytes"] >= 0 and n["sent_bytes"] >= 0 for n in snapshot["interfaces"])
+                    rows = snapshot["profiles"]
+                    return (len(rows) == 1 and rows[0]["profile_id"] == pid and rows[0]["pid"] > 0
+                            and (rows[0]["memory_bytes"] or 0) > 0 and (rows[0]["tcp_connections"] or 0) > 0
+                            and rows[0]["cpu_percent"] is not None)
+                eventually(local_counters, timeout=15)
+                # Policy-only edits must not stop or replace the running client.
+                original_pid = api("GET", "/telemetry/local")["profiles"][0]["pid"]
+                policy_url = f"/profiles/{pid}/auto-start"
+                before = api("GET", "/profiles")[0]["revision"]
+                api("PUT", policy_url, {"auto_start": True}, expected=428)
+                previous_csrf, csrf = csrf, None
+                api("PUT", policy_url, {"auto_start": True}, expected=403, revision=before)
+                csrf = previous_csrf
+                saved = api("PUT", policy_url, {"auto_start": True}, revision=before)
+                assert saved["auto_start"] and set(saved) == {"auto_start", "revision"}
+                api("PUT", policy_url, {"auto_start": False}, expected=409, revision=before)
+                assert api("GET", "/profiles")[0]["auto_start"]
+                api("PUT", policy_url, {"auto_start": False}, revision=saved["revision"])
+                assert api("GET", "/profiles/"+pid)["config_toml"] == config
+                assert api("GET", "/telemetry/local")["profiles"][0]["pid"] == original_pid
+                assert forward()
                 def has_metrics():
                     stats = api("GET", "/metrics")
                     for proxy in stats["proxies"]:
@@ -318,6 +348,38 @@ transport.useEncryption = true
                         return True
                     return False
                 eventually(stopped)
+                assert api("GET", "/telemetry/local")["profiles"] == []
+                # Official dashboard defaults: same HTTP credentials, no Prometheus.
+                # Keep a real tunnel to verify that the totals are not synthetic zeroes.
+                terminate(frps_proc)
+                server_config.write_text(server_config.read_text(encoding="utf-8").replace("enablePrometheus = true", ""), encoding="utf-8")
+                frps_proc = subprocess.Popen([str(frps), "-c", str(server_config)], stdout=log1, stderr=subprocess.STDOUT, cwd=base)
+                eventually(lambda: connect(server_port))
+                api("POST", f"/profiles/{pid}/start")
+                eventually(forward, timeout=30)
+                api("PUT", "/metrics/settings", {"server_url": f"http://127.0.0.1:{metrics_port}", "username":"monitor", "password":dashboard_password})
+                def dashboard_totals():
+                    stats = api("GET", "/metrics")
+                    return (stats["source"] == "frps_dashboard" and not stats["proxies"]
+                            and stats["totals"]["traffic_in_bytes"] > 0 and stats["totals"]["traffic_out_bytes"] > 0)
+                eventually(dashboard_totals, timeout=20)
+                api("POST", f"/profiles/{pid}/stop")
+                eventually(stopped)
+                print("PASS: authenticated local process/network samples, real HTTP Dashboard totals without Prometheus")
+                # Restart only this isolated manager. No OS startup registration
+                # or real desktop state is involved in this check.
+                policy = api("GET", "/profiles")[0]
+                api("PUT", policy_url, {"auto_start": True}, revision=policy["revision"])
+                terminate(manager)
+                csrf = None
+                manager = subprocess.Popen(manager.args, env=env, stdout=log2, stderr=subprocess.STDOUT)
+                eventually(lambda: api("GET", "/health"))
+                api("POST", "/login", {"password": password})
+                csrf = api("GET", "/session")["csrf_token"]
+                eventually(forward, timeout=30)
+                api("POST", f"/profiles/{pid}/stop")
+                eventually(stopped)
+                print("PASS: live auto-start policy saved without an frpc restart, then TCP forwarding restored on manager relaunch")
                 # Portable backup uses only user-owned profile configuration.
                 full = api("GET", "/backup?redacted=false")
                 assert full["schema_version"] == 1 and not full["redacted"]
