@@ -256,7 +256,8 @@ pub fn navigate<R: tauri::Runtime>(
         let success = result
             .as_ref()
             .is_ok_and(|value| value.get("ok") != Some(&Value::Bool(false)));
-        super::write_desktop_diagnostic(&app, &action, success);
+        let code = result.as_ref().ok().and_then(|v| v.get("code")?.as_i64());
+        super::write_desktop_result(&app, &action, success, code);
         if let Some(w) = app.get_webview_window("main") {
             let reply = match result {
                 Ok(value) => json!({"ok":true,"value":value}),

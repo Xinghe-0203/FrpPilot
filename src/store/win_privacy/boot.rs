@@ -4,13 +4,13 @@
 use super::*;
 use std::{ffi::OsString, mem::size_of, os::windows::ffi::OsStringExt};
 use windows_sys::Win32::{
-    Foundation::{GENERIC_ALL, GENERIC_WRITE, WAIT_OBJECT_0},
+    Foundation::{GENERIC_ALL, GENERIC_WRITE, STATUS_DLL_INIT_FAILED, WAIT_OBJECT_0},
     Security::{
         Authorization::ConvertStringSidToSidW, CreateRestrictedToken, CreateWellKnownSid,
         DISABLE_MAX_PRIVILEGE, LUA_TOKEN, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
-        SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-        TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TokenIntegrityLevel, TokenOwner, TokenSessionId,
-        WELL_KNOWN_SID_TYPE, WinMediumLabelSid,
+        SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL,
+        TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TokenDefaultDacl, TokenIntegrityLevel,
+        TokenOwner, TokenSessionId, WELL_KNOWN_SID_TYPE, WinMediumLabelSid,
     },
     Storage::FileSystem::{
         DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
@@ -73,8 +73,17 @@ fn may_relaunch(refusal: TokenRefusal, child: bool, session: u32) -> Result<(), 
     }
 }
 
-/// None means this process passed the original guard. Some is the exit
-/// code of the child and must be returned directly to Task Scheduler.
+// Distinguish DLL initialization failure in a restricted child from
+// failure in the process started directly by Task Scheduler.
+fn task_result(child_status: i32) -> i32 {
+    match child_status {
+        STATUS_DLL_INIT_FAILED => 51,
+        code => code,
+    }
+}
+
+/// None means this process passed the original guard. Some is the task
+/// result after the restricted child terminated.
 pub(in crate::store) fn preflight(child: bool) -> Result<Option<i32>, Failure> {
     let token = process_token(TOKEN_QUERY).map_err(|_| QUERY)?;
     let Err(refusal) = verify_background_token(&token) else {
@@ -85,7 +94,7 @@ pub(in crate::store) fn preflight(child: bool) -> Result<Option<i32>, Failure> {
     let limited = reduced_token(&token).map_err(|_| (48, "token-restriction-failed"))?;
     let mut desktop = PrivateDesktop::new(&limited).map_err(|_| (50, "private-desktop-failed"))?;
     run_child(&limited, &exe, &command, &mut desktop.path)
-        .map(Some)
+        .map(|code| Some(task_result(code)))
         .map_err(|_| (49, "restricted-child-launch-failed"))
 }
 
@@ -243,6 +252,39 @@ fn known_sid(kind: WELL_KNOWN_SID_TYPE, storage: &mut SidStorage) -> Result<PSID
     Ok(sid)
 }
 
+// Changing TokenOwner does not change TokenDefaultDacl. An administrator's
+// default ACL can rely on a group that is now deny-only. CreateProcessAsUserW
+// uses this default for the new process and thread when security attributes
+// are null. Only change the disposable token, never the broker or system ACLs.
+fn set_child_default_dacl(limited: &Handle, user: &CurrentSid) -> Result<()> {
+    let descriptor = new_descriptor(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{})", user.string()?))?;
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut acl = null_mut();
+    if unsafe { GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut acl, &mut defaulted) }
+        == 0
+        || present == 0
+        || acl.is_null()
+        || unsafe { IsValidAcl(acl) } == 0
+    {
+        bail!("unable to construct private child default DACL");
+    }
+    // The descriptor owns the ACL until SetTokenInformation copies it.
+    let default_dacl = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
+    if unsafe {
+        SetTokenInformation(
+            limited.0,
+            TokenDefaultDacl,
+            (&default_dacl as *const TOKEN_DEFAULT_DACL).cast(),
+            size_of::<TOKEN_DEFAULT_DACL>() as u32,
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
 fn reduced_token(original: &Handle) -> Result<Handle> {
     // CreateRestrictedToken returns a handle with the same access rights
     // as its input. Ask for these rights only on the restricted launch path.
@@ -291,6 +333,7 @@ fn reduced_token(original: &Handle) -> Result<Handle> {
     {
         return Err(last_error());
     }
+    set_child_default_dacl(&limited, &user)?;
     #[repr(C)]
     struct MediumLabel {
         label: TOKEN_MANDATORY_LABEL,
@@ -675,6 +718,43 @@ mod tests {
         );
     }
 
+    // Explicit diagnostic only, never included in the shipped application.
+    // Exercise the exact restricted launch on a noninteractive logon, without
+    // touching the user's installation, task, service root or connections.
+    #[test]
+    #[ignore = "requires an isolated Session 0 test of a non-builtin administrator"]
+    fn noninteractive_admin_probe() {
+        if !std::env::args_os().any(|s| s == "--exact") {
+            return;
+        }
+        let original = process_token(TOKEN_QUERY).unwrap();
+        if session_id(&original).unwrap() != 0
+            || !matches!(
+                verify_background_token(&original),
+                Err(TokenRefusal::Elevated)
+            )
+        {
+            std::process::exit(81);
+        }
+        let limited = reduced_token(&original).unwrap_or_else(|_| std::process::exit(48));
+        let mut desktop = PrivateDesktop::new(&limited).unwrap_or_else(|_| std::process::exit(50));
+        let exe = std::env::current_exe().unwrap();
+        let command = format!(
+            "\"{}\" --exact {}::restricted_child_probe --ignored",
+            exe.display(),
+            module_path!().split_once("::").unwrap().1
+        );
+        let status = run_child(&limited, &exe, &command, &mut desktop.path)
+            .unwrap_or_else(|_| std::process::exit(49));
+        // A test filter matching zero tests returns zero. Require the child's
+        // explicit acknowledgement instead of trusting a generic success.
+        std::process::exit(match task_result(status) {
+            27 => 27,
+            0 => 82,
+            other => other,
+        });
+    }
+
     #[test]
     fn only_initial_session_zero_elevation_may_retry() {
         assert!(may_relaunch(TokenRefusal::Elevated, false, 0).is_ok());
@@ -689,6 +769,68 @@ mod tests {
             TokenRefusal::Query,
         ] {
             assert!(may_relaunch(refusal, false, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn only_child_dll_init_failure_gets_a_distinct_task_result() {
+        assert_eq!(task_result(0xc0000142_u32 as i32), 51);
+        for status in [0, 1, 27, 42, 47, 48, 49, 50, 51, 0xc0000005_u32 as i32, -1] {
+            assert_eq!(task_result(status), status);
+        }
+    }
+
+    #[test]
+    fn child_default_dacl_grants_only_system_and_the_actual_user() {
+        let original = process_token(TOKEN_QUERY).unwrap();
+        if matches!(
+            verify_background_token(&original),
+            Err(TokenRefusal::Account)
+        ) {
+            return;
+        }
+        let user = CurrentSid::from_token(&original).unwrap();
+        let limited = reduced_token(&original).unwrap();
+        // TokenDefaultDacl returns its ACL in the same caller-owned buffer.
+        // This is enough space for both ACEs even at maximum SID length.
+        let mut buf = [0usize; 128];
+        let mut bytes = 0;
+        assert_ne!(
+            unsafe {
+                GetTokenInformation(
+                    limited.0,
+                    TokenDefaultDacl,
+                    buf.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&buf) as u32,
+                    &mut bytes,
+                )
+            },
+            0
+        );
+        let acl = unsafe { (*buf.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
+        assert!(!acl.is_null() && unsafe { IsValidAcl(acl) } != 0);
+        assert_eq!(unsafe { (*acl).AceCount }, 2);
+        let mut system = SidStorage::default();
+        for (index, expected) in [
+            known_sid(WinLocalSystemSid, &mut system).unwrap(),
+            user.sid(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut raw = null_mut();
+            assert_ne!(unsafe { GetAce(acl, index as u32, &mut raw) }, 0);
+            let header = unsafe { &*raw.cast::<ACE_HEADER>() };
+            assert_eq!(header.AceType, 0); // ACCESS_ALLOWED_ACE_TYPE
+            assert_eq!(header.AceFlags, 0);
+            let ace = unsafe { &*raw.cast::<ACCESS_ALLOWED_ACE>() };
+            assert_eq!(ace.Mask, GENERIC_ALL);
+            let sid = unsafe {
+                raw.cast::<u8>()
+                    .add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart))
+                    .cast()
+            };
+            assert_ne!(unsafe { EqualSid(sid, expected) }, 0);
         }
     }
 
@@ -762,6 +904,7 @@ mod tests {
         );
         assert_ne!(in_job, 0);
         assert_eq!(preflight(true), Ok(None));
+        assert!(profile_directory().unwrap().is_absolute());
         if std::env::args_os().any(|s| s == "--nocapture") {
             let name = desktop_name();
             assert!(name.starts_with("FrpPilot-") && name.ends_with(r"\Default"));

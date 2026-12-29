@@ -55,6 +55,8 @@ Windows 可能在重新安装后保留旧的禁用记录，导致启动应用列
 2. 计划任务按原始登记启动一次。桌面管理器继续持有数据锁，任务只检查运行身份和目录归属，再向桌面返回本次验证结果。验证会更新任务的最近结果。显示“通过”仍需重启验证实际转发。
 3. 需要登录后备用启动时，选「同时启用登录自启」。如果 Windows 禁用了登录项，按上文恢复并在系统设置中启用。只选「启用登录自启」会在确认登录项生效后关闭开机任务。
 
+“已启用”只表示计划任务已登记并打开。若显示“任务未运行”，请查看上次任务结果。验证完成后测试进程正常结束，状态会回到“未运行”。可在 `%LOCALAPPDATA%\io.frppilot.desktop\desktop-diagnostics.jsonl` 查看 `test-boot-startup` 及 `boot-interactive-recovery`。从 1.0.4 起，读取到任务返回码时会记录 `task_result`，接管记录的 `success` 表示桌面管理器是否已成功启动。
+
 登录时，桌面优先连接已经运行的独立后台。若已核实任务属于当前账户、已启用、没有运行实例且最近执行失败，桌面会尝试启动普通管理器，日志中可见 `boot-interactive-recovery`。只有在用户登录并启动桌面程序后才能接管。此时可最小化或隐藏到托盘以保持转发。若计划任务仍在运行或排队、所有权校验失败或数据锁被占用，程序不会强行启动第二个管理器。
 
 若管理器已运行但开机时网络尚未就绪，可在连接编辑器取消「首次登录失败自动退出」，让 frpc 在首次连接时重试，最多尝试 30 次。明确的认证拒绝仍会停止重试。详见[连接配置](configuration.md)。
@@ -66,10 +68,11 @@ Windows 可能在重新安装后保留旧的禁用记录，导致启动应用列
 | `45`、`46`、`47` | 核对数据目录是否可用、是否归当前账户所有及是否已有其他管理器运行。 |
 | `48`、`49` | Windows 无法创建符合要求的受限身份，或无法启动和监管受限后台。请先改用登录自启。 |
 | `50` / `0x00000032` | 无法为受限后台建立私有非交互桌面。请使用登录自启并检查开机任务日志。 |
-| `0xC0000142` | [Windows DLL 初始化失败](https://learn.microsoft.com/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55)。安装新版后重新验证任务。若仍失败，请记录执行时间并检查 Windows 应用程序事件，暂时使用登录自启。 |
+| `51` / `0x00000033` | 任务已启动，降权后的子进程返回 `0xC0000142`。记录验证时间并核对 Windows 应用程序事件。可同时启用登录自启，暂时由桌面接管。 |
+| `0xC0000142` | [Windows DLL 初始化失败](https://learn.microsoft.com/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55)。仅凭此码无法确定具体 DLL。请记录执行时间并检查 Windows 应用程序事件，暂时使用登录自启。它与密码错误的返回码不同。 |
 | `0x8007052E`、`0x80070569` | 分别核对 Windows 账户密码和批处理登录权限。密码已变更时，移除并重新登记任务。 |
 
-可用微软的[任务计划程序结果码](https://learn.microsoft.com/windows/win32/taskschd/task-scheduler-error-and-success-constants)和[系统错误代码](https://learn.microsoft.com/windows/win32/debug/system-error-codes--1300-1699-)核对 Windows 返回值。40 至 50 为 FRP Pilot 自身的退出码。
+可用微软的[任务计划程序结果码](https://learn.microsoft.com/windows/win32/taskschd/task-scheduler-error-and-success-constants)和[系统错误代码](https://learn.microsoft.com/windows/win32/debug/system-error-codes--1300-1699-)核对 Windows 返回值。40 至 51 为 FRP Pilot 自身的退出码。
 
 ### Windows 安装被残留开机任务阻止
 

@@ -15,6 +15,46 @@ import time
 from boot_daemon_e2e import action, connection, descriptor, request
 
 
+def check_boot_imports(binary):
+    """Check the actual MSVC service PE, including ARM64. Skip delay imports.
+
+    A service that imports USER32 directly (or SHELL32 on Windows 10) can
+    fail DLL initialization before it can report its own startup result.
+    """
+    import struct
+
+    image = binary.read_bytes()
+    def unpack(fmt, offset):
+        return struct.unpack_from("<" + fmt, image, offset)
+
+    pe, = unpack("I", 0x3C)
+    assert image[pe:pe+4] == b"PE\0\0"
+    count, = unpack("H", pe + 6)
+    header_length, = unpack("H", pe + 20)
+    header = pe + 24
+    assert unpack("H", header) == (0x20B,), "Expected a PE32+ service"
+    sections = [unpack("III", header + header_length + 40*i + 12) for i in range(count)]
+
+    def offset(rva):
+        for address, size, raw in sections:
+            if address <= rva < address + size:
+                return raw + rva - address
+        raise AssertionError("Missing PE import section")
+
+    imports, length = unpack("II", header + 112 + 8)
+    names = set()
+    for index in range(length // 20):
+        name, = unpack("I", offset(imports) + index * 20 + 12)
+        if not name:
+            break
+        start = offset(name)
+        names.add(image[start:image.index(b"\0", start)].lower())
+    assert b"kernel32.dll" in names
+    forbidden = names & {b"user32.dll", b"shell32.dll"}
+    assert not forbidden, f"Interactive DLLs in early boot imports: {sorted(forbidden)}"
+    print("PASS Windows service has no eager USER32 or SHELL32 imports")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pilot", required=True, type=Path)
@@ -29,6 +69,7 @@ def main():
         command = [str(binary), "--desktop-background", "--bind", "127.0.0.1:0", "--data-dir", str(root), "--no-auto-download"]
         if os.name == "nt":
             import ctypes
+            check_boot_imports(binary)
             if ctypes.windll.shell32.IsUserAnAdmin():
                 denied = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL, timeout=20)

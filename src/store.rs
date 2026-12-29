@@ -318,6 +318,10 @@ pub fn desktop_background_preflight(
     win_privacy::boot::preflight(restricted_child)
 }
 #[cfg(windows)]
+pub fn windows_profile_directory() -> Result<PathBuf> {
+    win_privacy::profile_directory()
+}
+#[cfg(windows)]
 pub fn verify_desktop_background_owner(root: &Path) -> Result<()> {
     private_dir(root)?;
     win_privacy::check_current_owner(root, true)
@@ -438,6 +442,27 @@ mod win_privacy {
             return Err(last_error());
         }
         Ok(Handle(raw))
+    }
+    // Read the current token's profile without loading Explorer's known-folder
+    // APIs in a non-interactive worker. Do not trust USERPROFILE for this guard.
+    pub(super) fn profile_directory() -> Result<PathBuf> {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+        use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
+        let token = process_token(TOKEN_QUERY)?;
+        let mut buf = vec![0u16; 32768];
+        let mut size = buf.len() as u32;
+        if unsafe { GetUserProfileDirectoryW(token.0, buf.as_mut_ptr(), &mut size) } == 0 {
+            return Err(last_error());
+        }
+        let end = buf
+            .iter()
+            .position(|&v| v == 0)
+            .context("unterminated Windows profile path")?;
+        let path = PathBuf::from(OsString::from_wide(&buf[..end]));
+        if !path.is_absolute() {
+            bail!("invalid Windows profile directory");
+        }
+        Ok(path)
     }
     impl CurrentSid {
         fn new() -> Result<Self> {
@@ -975,6 +1000,15 @@ mod win_privacy {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn token_profile_matches_the_windows_home_folder() {
+            let profile = profile_directory().unwrap();
+            let dirs = directories::BaseDirs::new().unwrap();
+            assert_eq!(
+                fs::canonicalize(profile).unwrap(),
+                fs::canonicalize(dirs.home_dir()).unwrap()
+            );
+        }
         #[test]
         fn new_private_files_reject_broad_dacl() {
             let temp = tempfile::tempdir().unwrap();

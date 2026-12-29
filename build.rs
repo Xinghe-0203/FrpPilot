@@ -7,6 +7,20 @@ use std::{env, fs::File, io::Read, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=FRP_PILOT_BUNDLED_ARCHIVE");
+    // Only the Windows bootstrapper needs window-station APIs. A restricted
+    // Session 0 worker must be able to enter main without initializing USER32
+    // (also pulled in by SHELL32 on Windows 10). Apply to unbundled QA too.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        for arg in [
+            "delayimp.lib",
+            "/DELAYLOAD:user32.dll",
+            "/DELAYLOAD:shell32.dll",
+        ] {
+            println!("cargo:rustc-link-arg-bin=frp-pilot={arg}");
+        }
+    }
     if env::var_os("CARGO_FEATURE_BUNDLED_FRP").is_none() {
         return;
     }

@@ -1,7 +1,7 @@
 {
   "name": "frp-pilot-desktop-build",
   "private": true,
-  "version": "1.0.3",
+  "version": "1.0.4",
   "scripts": {
     "test:native": "node --test tests/native_bridge.test.mjs",
     "build:linux": "tauri build --bundles deb -- --locked",

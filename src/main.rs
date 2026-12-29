@@ -1524,7 +1524,14 @@ fn data_path(p: Option<PathBuf>) -> Result<PathBuf> {
     {
         bail!("refusing unsafe data root")
     }
-    if directories::BaseDirs::new().is_some_and(|x| x.home_dir() == p.as_path()) {
+    #[cfg(windows)]
+    let is_home = {
+        let home = store::windows_profile_directory()?;
+        home == p || home.as_os_str().eq_ignore_ascii_case(p.as_os_str())
+    };
+    #[cfg(not(windows))]
+    let is_home = directories::BaseDirs::new().is_some_and(|x| x.home_dir() == p.as_path());
+    if is_home {
         bail!("data directory must be dedicated to FRP Pilot, not home")
     }
     private_dir(&p)?;

@@ -95,6 +95,7 @@ def exercise_boot_check(native, startup, verify):
         (43, "运行身份不符合要求"), (44, "无法查询运行身份"), (45, "数据目录不可用"),
         (46, "数据目录归属"), (47, "锁定数据目录"), (48, "降低运行权限"),
         (49, "启动或监管受限后台"), (50, "无法创建独立后台桌面"),
+        (51, "受限子进程初始化失败"),
         (0xc0000142 - 2**32, "后台进程初始化失败"), (0x8007052E, "账户或密码错误"),
         (0x80070569 - 2**32, "批处理登录权限"), (0x80070002, "找不到文件"),
     ]:
@@ -105,6 +106,11 @@ def exercise_boot_check(native, startup, verify):
         expect(facts).to_contain_text(hint)
         expect(result).to_contain_text(raw)
         expect(result).to_contain_text(hint)
+        expect(startup.get_by_text("已启用 · 任务未运行", exact=True)).to_be_visible()
+        if code == 51 or (code & 0xffffffff) == 0xc0000142:
+            expect(result).to_contain_text("DLL")
+            expect(result).not_to_contain_text("请更新程序")
+            expect(result).not_to_contain_text("任务身份验证未通过")
     for reply, hint in [
         ("不支持的本机操作", "请更新桌面程序"),
         ({"ok":False,"message":"验证超时，请刷新"}, "验证超时"),
@@ -145,6 +151,7 @@ def exercise_boot_check(native, startup, verify):
     native.evaluate("""window.__fixtureBoot({state:'running',running:true});
         window.__fixtureHoldCheck=false; window.__fixtureReleaseCheck()""")
     expect(startup.get_by_text("本次验证结果已过期", exact=False)).to_be_visible()
+    expect(startup.get_by_text("任务运行中", exact=True)).to_be_visible()
     expect(result).to_have_count(0)
     expect(verify).to_have_count(0)
     for state in ("queued", "unknown", "ready"):

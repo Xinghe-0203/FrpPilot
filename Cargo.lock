@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "frp-pilot"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "aho-corasick",
  "anyhow",

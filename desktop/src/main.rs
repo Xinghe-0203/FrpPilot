@@ -1226,6 +1226,15 @@ fn write_desktop_diagnostic<R: tauri::Runtime>(
     event: &str,
     success: bool,
 ) {
+    write_desktop_result(app, event, success, None)
+}
+
+fn write_desktop_result<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    event: &str,
+    success: bool,
+    task_result: Option<i64>,
+) {
     if !matches!(
         event,
         "launch"
@@ -1285,7 +1294,14 @@ fn write_desktop_diagnostic<R: tauri::Runtime>(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let record = serde_json::json!({"time":now,"event":event,"success":success});
+        let mut record = serde_json::json!({"time":now,"event":event,"success":success});
+        // Only the native scheduler's numeric result, never raw errors, paths
+        // or command lines. Preserve the Windows bit pattern for signed HRESULTs.
+        if matches!(event, "test-boot-startup" | "boot-interactive-recovery") {
+            if let Some(code) = task_result {
+                record["task_result"] = serde_json::json!(format!("0x{:08X}", code as u32));
+            }
+        }
         let _ = writeln!(file, "{record}");
     }
 }
@@ -1680,7 +1696,7 @@ fn launch_or_attach(
     test: bool,
     recovery_test: bool,
     boot_test_id: &str,
-    recovery_notice: impl FnOnce(),
+    recovery_notice: impl FnOnce(i64, bool),
 ) -> Result<(Backend, Url), Box<dyn std::error::Error>> {
     use windows_boot_task::{call, Operation};
     if recovery_test {
@@ -1703,14 +1719,15 @@ fn launch_or_attach(
         if status.missing() || !status.enabled && !status.active() {
             return Err(std::io::Error::other("已登记后台任务未启用或不存在").into());
         }
-        let recover = || {
+        let recover = |code| {
             // launch() goes through the same exclusive service lock. It cannot
             // duplicate an instance that won a race after the last snapshot.
-            recovery_notice();
-            launch(root, false)
+            let result = launch(root, false);
+            recovery_notice(code, result.is_ok());
+            result
         };
         if recover_interactively(&status, boot_test_id) {
-            return recover();
+            return recover(status.result);
         }
         let start = if !status.active() {
             call(Operation::Start, &exe, root, boot_test_id, false).map(|_| ())
@@ -1724,7 +1741,7 @@ fn launch_or_attach(
             let latest =
                 call(Operation::Status, &exe, root, "", false).map_err(std::io::Error::other)?;
             if recover_interactively(&latest, "") {
-                return recover();
+                return recover(latest.result);
             }
         }
         let (endpoint, url) = ready
@@ -1920,8 +1937,8 @@ fn main() {
             let boot_id = if normal_boot_attach_test { String::new() } else { boot_test_id.clone() };
             thread::spawn(move || {
                 #[cfg(windows)]
-                let launched = launch_or_attach(&dir, test, recovery_test, &boot_id, || {
-                    write_desktop_diagnostic(&handle, "boot-interactive-recovery", true);
+                let launched = launch_or_attach(&dir, test, recovery_test, &boot_id, |code, ok| {
+                    write_desktop_result(&handle, "boot-interactive-recovery", ok, Some(code));
                 });
                 #[cfg(not(windows))]
                 let launched = launch(&dir, test || recovery_test);

@@ -55,7 +55,8 @@ const windowsBootResults: Partial<Record<number, [string, string?]>> = {
   48: ["无法降低运行权限", "计划任务无法建立受限身份。管理员账户建议改用「登录后启动」。"],
   49: ["无法启动或监管受限后台", "请检查程序安装和 Windows 事件日志，或改用「登录后启动」。"],
   50: ["无法创建独立后台桌面", "请检查 Windows 系统策略与资源，或改用「登录后启动」。"],
-  0xc0000142: ["后台进程初始化失败", "Windows 无法初始化后台进程所需的 DLL。请更新程序后重新验证。若仍失败，请先启用登录自启并检查 Windows 应用程序事件日志。"],
+  51: ["受限子进程初始化失败", "计划任务已启动，但降权后的后台进程在初始化 DLL 时退出（0xC0000142）。请记录验证时间，并检查 Windows 应用程序事件日志。"],
+  0xc0000142: ["后台进程初始化失败", "Windows 未能初始化所需的 DLL。仅凭此代码无法定位具体进程或 DLL，也不能判断账户密码有误。请按验证时间查看 Windows 应用程序事件日志。"],
   0x00041300: ["任务已就绪"],
   0x00041301: ["正在运行"],
   0x00041302: ["任务已禁用"],
@@ -85,10 +86,9 @@ function BootCheckResult({ result }: { result: BootCheck }) {
   const code = bootCode(result.code);
   const diagnosis = !result.ok && code !== undefined ? windowsBootResults[code] : undefined;
   return <div className={"banner startup-check " + (result.ok ? "success" : "error")} role={result.ok ? "status" : "alert"}>
-    <strong>{result.ok ? "任务身份验证通过" : "任务身份验证未通过"}
+    <strong>{result.ok ? "任务身份验证通过" : diagnosis?.[0] ?? "开机任务验证未完成"}
       {code !== undefined && "（0x" + code.toString(16).toUpperCase().padStart(8, "0") + "）"}</strong>
-    <span>{redactDiagnostic(result.message)}</span>
-    {diagnosis?.[1] && <span>{diagnosis[0]}。{diagnosis[1]}</span>}
+    <span>{diagnosis?.[1] ?? redactDiagnostic(result.message)}</span>
   </div>;
 }
 
@@ -218,15 +218,19 @@ export function StartupPanel({ active, profiles, saving, onAutoStart }: {
   const bootStateKnown = !!state && state.boot.state !== "unknown" && !state.boot.error;
   const windows = (state?.platform ?? desktopBridge()?.platform) === "windows";
   const blocked = windows && state?.login.blockedByWindows;
-  const dualStartup = windows && state?.login.enabled && state.boot.enabled;
+  const dualStartup = windows && state?.login.enabled && !state.login.error && !blocked && state.boot.enabled;
   const canAddLogin = windows && bootStateKnown && state?.boot.supported && state.boot.registered &&
     state.boot.enabled && state.login.supported && !state.login.error && !state.login.enabled && !blocked;
   const bootResult = bootStateKnown && state?.boot.registered ? state.boot.lastResult : undefined;
   const lastCode = bootCode(bootResult);
   const diagnosis = windows && lastCode !== undefined ? windowsBootResults[lastCode] : undefined;
   const testAvailable = canTestBoot(state);
-  const showLastHint = windows && bootResult && !state?.boot.running &&
-    (!check || check === "pending" || check.code === undefined) && (diagnosis?.[1] || !diagnosis);
+  const queued = state?.boot.state === "queued";
+  const taskRunning = !queued && state?.boot.running;
+  // An enabled registration or a successful identity check does not prove that
+  // the boot task is currently running, let alone that a tunnel is forwarding.
+  const showLastHint = windows && bootResult && !taskRunning && !queued &&
+    (!check || (check !== "pending" && check.code === undefined)) && (diagnosis?.[1] || !diagnosis);
   const autoCount = profiles.filter(p => p.enabled && p.auto_start).length;
   const testBoot = async () => {
     const bridge = desktopBridge();
@@ -327,13 +331,17 @@ export function StartupPanel({ active, profiles, saving, onAutoStart }: {
       </div>
       {state?.boot.supported ? <div className="startup-option">
         <div className="startup-option-heading"><h3>开机启动（登录前）</h3>
-          <Badge kind={!bootStateKnown ? "warn" : state.boot.enabled ? "good" : "neutral"}>
-            {!bootStateKnown ? "状态未知" : state.boot.enabled ? "已启用" : state.boot.registered ? "已登记，未启用" : "未登记"}
+          <Badge kind={!bootStateKnown ? "warn" : !state.boot.enabled ? "neutral" : taskRunning ? "good" : testAvailable && !!lastCode && lastCode !== 0x00041303 ? "warn" : "neutral"}>
+            {!bootStateKnown ? "状态未知" : !state.boot.enabled ? (state.boot.registered ? "已登记，未启用" : "未登记")
+              : queued ? "已启用 · 排队中" : taskRunning ? "任务运行中" : "已启用 · 任务未运行"}
           </Badge></div>
-        <p className="small muted">{windows ? "需要在无人登录时保持连接，可用 Windows 计划任务启动独立后台。首次登记须经管理员授权，并在系统凭据窗口输入 Windows 账户密码，不能使用 PIN。密码由 Windows 计划任务保管。" : "由本机后台服务在系统启动时运行，服务权限和生命周期由当前系统管理。"}</p>
+        <p className="small muted">{windows ? (state.boot.registered
+          ? "Windows 计划任务负责在用户登录前启动独立后台。登录后桌面连接正常，也可能是桌面程序接管了服务。"
+          : "需要在无人登录时保持连接，可用 Windows 计划任务启动独立后台。首次登记须经管理员授权，并在系统凭据窗口输入 Windows 账户密码，不能使用 PIN。密码由 Windows 计划任务保管。")
+          : "由本机后台服务在系统启动时运行，服务权限和生命周期由当前系统管理。"}</p>
         {bootStateKnown && <dl className="startup-facts">
           <div><dt>任务登记</dt><dd>{state.boot.registered ? "已登记" : "未登记"}</dd></div>
-          <div><dt>后台运行</dt><dd>{state.boot.state === "queued" ? "等待运行" : state.boot.running ? "正在运行" : "未运行"}</dd></div>
+          <div><dt>计划任务</dt><dd>{queued ? "等待运行" : taskRunning ? "正在运行" : "未运行"}</dd></div>
           <div><dt>上次任务结果</dt><dd>
             {diagnosis ? <><span>{diagnosis[0]}</span> <code>{bootResult}</code></> : bootResult || "暂无记录"}
           </dd></div>
@@ -352,7 +360,9 @@ export function StartupPanel({ active, profiles, saving, onAutoStart }: {
         </div>
         {testAvailable && <p className="small muted startup-check-help">验证只检查任务的运行身份，会更新上次任务结果，不会重启 FRP 或断开连接。要确认开机自启是否成功，请重启 Windows 后查看后台状态和连接记录。</p>}
         {check && check !== "pending" && <BootCheckResult result={check} />}
-        {testAvailable && <p className="small muted">开机任务未运行时，桌面程序会尝试接管服务。退出程序会停止由它接管的连接，请使用「隐藏到托盘」保持连接。</p>}
+        {testAvailable && <p className="small muted">{dualStartup
+          ? "登录自启已启用。若开机任务失败，桌面程序会在登录后尝试接管连接。"
+          : canAddLogin ? "如需在开机任务失败后自动恢复连接，请在上方选择「同时启用登录自启」。" : "若开机任务失败，可在登录后打开桌面程序，尝试恢复连接。"}</p>}
       </div> : state && <div className="startup-option"><h3>系统后台服务</h3><p className="small muted">Linux 桌面使用登录自启；服务器或 NAS 请安装对应 Web 发行包，由 systemd、OpenRC 或 NAS 套件管理后台和开机启动。</p></div>}
       {windows && <p className="small muted startup-footer">切换启动方式不会中断当前 FRP 连接。移除任务会停止独立系统后台。</p>}
       <div className="actions startup-storage"><Button onClick={() => {
