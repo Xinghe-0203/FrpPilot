@@ -168,17 +168,43 @@ struct Admin {
     password: String,
     ready: bool,
 }
+/// Facts about the current child, independent of lifetime connection counters
+/// and wall-clock timestamps exposed by RuntimeStatus.
+#[derive(Default)]
+struct RunHistory {
+    logged_in: bool,
+    login_failed: bool,
+    connected_since: Option<Instant>,
+    stable: bool,
+}
+impl RunHistory {
+    fn end_session(&mut self) {
+        // A network interruption before process exit must preserve a completed
+        // stable session. Time spent disconnected never counts toward stability.
+        self.stable |= self
+            .connected_since
+            .take()
+            .is_some_and(|since| since.elapsed() >= Duration::from_secs(60));
+    }
+}
 struct Record {
     admin: Option<Admin>,
     fatal_connection_error: Option<String>,
-    // Wall clock timestamps are for display only. Ownership and stable-session
-    // decisions use actor-local epoch/monotonic time.
     capture_epoch: u64,
-    connected_this_run: bool,
-    connected_since: Option<Instant>,
+    run: RunHistory,
     status: RuntimeStatus,
     logs: VecDeque<LogEntry>,
     log_bytes: usize,
+}
+impl Record {
+    fn can_recover(&self, unsuccessful_exit: bool) -> bool {
+        // A recovery child can crash while dialing. Only an actual login
+        // failure should end that retry sequence before the first login.
+        self.status.state == "running"
+            && self.fatal_connection_error.is_none()
+            && (self.run.logged_in
+                || (unsuccessful_exit && self.status.crash_restarts > 0 && !self.run.login_failed))
+    }
 }
 struct Entry {
     record: Mutex<Record>,
@@ -196,8 +222,7 @@ impl Entry {
                 admin: None,
                 fatal_connection_error: None,
                 capture_epoch: 0,
-                connected_this_run: false,
-                connected_since: None,
+                run: RunHistory::default(),
                 status: RuntimeStatus::stopped(id),
                 logs: VecDeque::new(),
                 log_bytes: 0,
@@ -387,8 +412,7 @@ impl Supervisor {
             r.admin = None;
             r.fatal_connection_error = None;
             r.capture_epoch = r.capture_epoch.wrapping_add(1);
-            r.connected_this_run = false;
-            r.connected_since = None;
+            r.run = RunHistory::default();
             r.status.login_fail_exit =
                 config::login_fail_exit(&profile.config_toml).unwrap_or(true);
             r.status.state = "starting".into();
@@ -823,7 +847,6 @@ async fn monitor(
     }
     let mut guard = Some(process_guard);
     let mut consecutive = 0u32;
-    let mut recovery_attempts_at_spawn = None;
     let end = 'supervise: loop {
         let exited = loop {
             tokio::select! {biased;
@@ -869,16 +892,10 @@ async fn monitor(
         let (eligible, stable) = {
             let mut r = e.lock();
             r.capture_epoch = r.capture_epoch.wrapping_add(1);
-            (
-                (r.connected_this_run
-                    || (recovery_attempts_at_spawn == Some(r.status.connect_attempts)
-                        && matches!(&exited, End::Exit(Ok(status)) if !status.success())))
-                    && r.fatal_connection_error.is_none()
-                    && r.status.state == "running",
-                r.status.process_ready
-                    && r.connected_since
-                        .is_some_and(|since| since.elapsed() >= Duration::from_secs(60)),
-            )
+            r.run.end_session();
+            let eligible =
+                matches!(&exited, End::Exit(Ok(status)) if r.can_recover(!status.success()));
+            (eligible, r.run.stable)
         };
         if let End::Exit(Ok(exit_status)) = &exited {
             if stable {
@@ -983,12 +1000,7 @@ async fn monitor(
                 };
                 {
                     let mut r = e.lock();
-                    r.connected_this_run = false;
-                    r.connected_since = None;
-                    // A recovered executable can crash before the first login
-                    // attempt. Keep the bounded budget across these early exits.
-                    // An actual first-login failure still honors loginFailExit.
-                    recovery_attempts_at_spawn = Some(r.status.connect_attempts);
+                    r.run = RunHistory::default();
                     r.status.pid = child.id();
                     r.status.started_at = Some(now());
                     r.status.state = "running".into();
@@ -1244,6 +1256,7 @@ fn record_line(
             }
             if let Some(message) = service {
                 if message.starts_with("try to connect to server...") {
+                    r.run.end_session();
                     r.status.connect_attempts = r.status.connect_attempts.saturating_add(1);
                     let state =
                         if r.status.last_connected_at.is_some() || r.status.connect_attempts > 1 {
@@ -1256,8 +1269,9 @@ fn record_line(
                     || message == "login to server success"
                 {
                     if r.fatal_connection_error.is_none() {
-                        r.connected_this_run = true;
-                        r.connected_since = Some(Instant::now());
+                        r.run.end_session();
+                        r.run.logged_in = true;
+                        r.run.connected_since = Some(Instant::now());
                         r.status.process_ready = true;
                         r.status.run_id = login_run_id(message);
                         r.status.last_connection_error = None;
@@ -1267,6 +1281,8 @@ fn record_line(
                 } else if message.starts_with("connect to server error:")
                     || message.starts_with("new control error:")
                 {
+                    r.run.end_session();
+                    r.run.login_failed = true;
                     r.status.last_connection_error = Some(if safe.len() <= MAX_LOG_LINE_BYTES {
                         safe.clone()
                     } else {
@@ -1301,6 +1317,7 @@ fn record_line(
             } else if control.is_some_and(|m| {
                 m.starts_with("heartbeat timeout") || m.starts_with("pong message contains error:")
             }) {
+                r.run.end_session();
                 r.status.last_connection_error = Some(if safe.len() <= MAX_LOG_LINE_BYTES {
                     safe.clone()
                 } else {
@@ -1413,14 +1430,89 @@ mod tests {
         let login = b"[client/service.go:389] login to server success, get run id [abc123]";
         record_line(&e, 6, &config::Redactor::Empty, "info", login, false);
         assert!(!e.status().process_ready);
-        assert!(!e.lock().connected_this_run);
+        assert!(!e.lock().run.logged_in);
         record_line(&e, 7, &config::Redactor::Empty, "info", login, false);
         let r = e.lock();
         // Wall clock is earlier than the reported start (clock correction),
         // but the current child has undeniably logged in.
         assert!(r.status.last_connected_at.unwrap() < r.status.started_at.unwrap());
-        assert!(r.connected_this_run && r.status.process_ready);
-        assert!(r.connected_since.unwrap().elapsed() < Duration::from_secs(5));
+        assert!(r.run.logged_in && r.status.process_ready);
+        assert!(r.run.connected_since.unwrap().elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn recovery_distinguishes_a_crash_while_dialing_from_a_login_failure() {
+        let e = Entry::new("fixture");
+        e.lock().status.state = "running".into();
+        let emit = |line: &str| {
+            record_line(
+                &e,
+                0,
+                &config::Redactor::Empty,
+                "info",
+                line.as_bytes(),
+                false,
+            )
+        };
+        let dialing = "[client/service.go:369] try to connect to server...";
+        emit(dialing);
+        assert!(!e.lock().can_recover(true), "no recovery on initial start");
+
+        {
+            let mut r = e.lock();
+            r.status.last_connected_at = Some(now());
+            r.status.crash_restarts = 1;
+            r.run = RunHistory::default();
+        }
+        emit(dialing);
+        assert_eq!(e.status().connect_attempts, 2);
+        assert!(e.lock().can_recover(true));
+        assert!(!e.lock().can_recover(false), "clean exit before login");
+        emit("[client/service.go:380] connect to server error: connection refused");
+        assert!(!e.lock().can_recover(true), "honor loginFailExit");
+
+        emit("[client/service.go:389] login to server success");
+        assert!(e.lock().can_recover(true));
+        e.lock().status.state = "stopping".into();
+        assert!(!e.lock().can_recover(true));
+        e.lock().status.state = "running".into();
+        emit(
+            "[client/control.go:272] pong message contains error: token in heartbeat doesn't match token from configuration",
+        );
+        assert!(!e.lock().can_recover(true), "authentication rejection wins");
+    }
+
+    #[test]
+    fn stable_session_resets_crash_budget_even_after_network_loss() {
+        let e = Entry::new("fixture");
+        e.lock().status.state = "running".into();
+        let emit = |line: &str| {
+            record_line(
+                &e,
+                0,
+                &config::Redactor::Empty,
+                "info",
+                line.as_bytes(),
+                false,
+            )
+        };
+        let login = "[client/service.go:389] login to server success";
+        let timeout = "[client/control.go:272] heartbeat timeout";
+        emit(login);
+        emit(timeout);
+        assert!(!e.lock().run.stable);
+        assert!(e.lock().run.connected_since.is_none());
+
+        emit(login);
+        e.lock().run.connected_since = Some(Instant::now() - Duration::from_secs(61));
+        emit(timeout);
+        emit("[client/service.go:369] try to connect to server...");
+        emit("[client/service.go:380] connect to server error: connection refused");
+        let mut r = e.lock();
+        r.run.end_session();
+        assert!(!r.status.process_ready);
+        assert!(r.can_recover(true));
+        assert!(r.run.stable);
     }
 
     #[test]

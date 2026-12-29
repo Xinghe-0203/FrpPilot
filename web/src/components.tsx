@@ -2,7 +2,7 @@ import {usePageVisible} from "./hooks";
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Activity, Network, Search, X } from "lucide-react";
-import { api, enc, date, size, type Runtime, type Metrics } from "./api";
+import { api, enc, date, size, type Runtime } from "./api";
 import { connectionFilterOptions, dashboardAddress, type ConnectionFilter } from "./operations";
 export type Notice = { kind: "error" | "success"; text: string };
 export type Sample = { t: number; input: number; output: number };
@@ -680,12 +680,3 @@ export const TrafficChart=React.memo(function TrafficChart({ samples, rate = fal
     </>
   );
 });
-export function sum(
-  m: Metrics | null,
-  k: "traffic_in_bytes" | "traffic_out_bytes" | "current_connections",
-) {
-  if (m?.source === "frps_dashboard") return m.totals?.[k] ?? null;
-  const rows = m?.proxies;
-  if (!rows?.length || rows.some((p) => p[k] == null)) return null;
-  return rows.reduce((a, b) => a + (b[k] ?? 0), 0);
-}

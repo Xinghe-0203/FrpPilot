@@ -1,7 +1,22 @@
-import type { NetworkInterface } from "./api";
+import type { LocalSnapshot, NetworkInterface } from "./api";
 import type { Sample } from "./components";
 
 export type Reading = { nic: NetworkInterface; at: number };
+export type LocalHistory = { reading?: Reading; samples: Sample[] };
+
+export function nextLocalHistory(previous: LocalHistory, snapshot: LocalSnapshot, selected: string, interval: number): LocalHistory {
+  const last = previous.reading;
+  const nic = pickInterface(snapshot.interfaces, selected, last?.nic.id);
+  const reading = nic && { nic, at: snapshot.sampled_at };
+  // The local endpoint caches a sample for one second. A quick return can
+  // legitimately yield the very same counters, with no new time interval.
+  if (last && nic?.up && last.nic.up && last.nic.id === nic.id && last.at === snapshot.sampled_at &&
+      last.nic.received_bytes === nic.received_bytes && last.nic.sent_bytes === nic.sent_bytes) {
+    return { reading, samples: previous.samples };
+  }
+  const rate = reading && rateBetween(last, reading, interval);
+  return { reading, samples: rate ? [...previous.samples.slice(-59), rate] : [] };
+}
 
 // Time deltas come from the service so a suspended or slow WebView cannot
 // create a fictitious spike. A counter reset starts a fresh observation.

@@ -1,17 +1,51 @@
 #!/usr/bin/env python3
 """Native owned desktop pipe reconnect regression (no GUI assumptions)."""
 import argparse
+import hashlib
 import http.cookiejar
 import json
 import os
 from pathlib import Path
 import queue
+import re
 import secrets
 import subprocess
 import tempfile
 import threading
 import urllib.error
 import urllib.request
+
+
+def check_public_update(opener, origin, csrf, package):
+    """Opt in with a trusted newer package. Compare streamed bytes, never install."""
+    package = package.resolve(strict=True)
+    assert re.fullmatch(r"FRP-Pilot-(windows-(x64|arm64)\.exe|linux-(x64|arm64)\.deb)", package.name)
+    with package.open("rb") as file:
+        expected = hashlib.file_digest(file, "sha256").hexdigest()
+
+    def fetch(suffix="", payload=None):
+        req = urllib.request.Request(origin + "/api/v1/app-update" + suffix,
+            headers={"Origin": origin, "X-CSRF-Token": csrf, "Content-Type": "application/json"},
+            data=json.dumps(payload).encode() if payload is not None else None)
+        return opener.open(req, timeout=360)
+
+    with fetch() as response:
+        update = json.load(response)
+    assert update["update_available"] and update["compatible_version"], update["status"]
+    version = update["compatible_version"]
+    assert update["asset"]["name"] == package.name and update["asset"]["sha256"] == expected
+    with fetch("/prepare", {"version": version}) as response:
+        prepared = json.load(response)
+    assert prepared["name"] == package.name and prepared["sha256"] == expected
+    assert re.fullmatch(r"[A-Za-z0-9_-]{43}", prepared["ticket"])
+    digest, size = hashlib.sha256(), 0
+    with fetch("/download/" + prepared["ticket"]) as response:
+        while chunk := response.read(65536):
+            size += len(chunk)
+            assert size <= prepared["size"]
+            digest.update(chunk)
+    assert digest.hexdigest() == expected and size == package.stat().st_size == prepared["size"]
+    print(f"PASS desktop {update['current_version']} -> {version}, {package.name}, {size} verified bytes, no install")
 
 
 def check_boot_identity(binary, directory, env):
@@ -55,6 +89,8 @@ def with_boot_challenge(directory, invoke):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--pilot", required=True, type=Path)
+    parser.add_argument("--check-update-against", type=Path,
+                        help="online opt-in: check an older desktop service against a verified current release package")
     parser.add_argument("--check-boot-identity", action="store_true",
                         help="also exercise boot checks as an unelevated Windows user")
     args = parser.parse_args()
@@ -101,6 +137,8 @@ def main():
                 assert p.poll() is None
                 assert json.loads(request("/api/v1/session"))["csrf_token"] == session["csrf_token"]
             csrf = session["csrf_token"]
+            if args.check_update_against:
+                check_public_update(opener, origin, csrf, args.check_update_against)
             request("/api/v1/logout", "POST", expect=403)
             request("/api/v1/logout", "POST", csrf=csrf)
             logged_out = json.loads(request("/api/v1/session"))

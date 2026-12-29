@@ -365,6 +365,14 @@ def main():
         page.get_by_role('tab',name='常规').click()
         page.get_by_role('button',name='夜间模式').click()
         page.get_by_role('tab',name='备份与更新').click()
+        expect(page.get_by_role('link',name='查看所有版本（含预发行版）')).to_have_attribute('href','https://github.com/Xinghe-0203/FrpPilot/releases')
+        page.route('**/api/v1/app-update',lambda route: route.fulfill(json={
+            'current_version':'1.0.4','latest_version':'1.0.0','status':'up_to_date',
+            'update_available':False,'release_url':'https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.0',
+        }),times=1)
+        page.get_by_role('button',name='检查软件更新').click()
+        expect(page.get_by_text('暂无更新的正式版',exact=True)).to_be_visible()
+        expect(page.get_by_role('button',name='下载并校验安装包')).to_have_count(0)
         page.get_by_role('button',name='检查软件更新').click()
         expect(page.get_by_role('link',name='官方直接下载')).to_have_attribute('href','https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/fixture.zip')
         expect(page.get_by_text('可下载兼容版本',exact=True)).to_be_visible()
@@ -499,6 +507,32 @@ def main():
         panel.get_by_label('筛选服务器代理').fill('stress-249')
         expect(panel.get_by_text('stress-249',exact=True)).to_be_visible()
         assert panel.get_by_role('row').count()==2
+        # Explicit source changes start an immediate read. Resuming only
+        # refreshes the visible source, and a short pause keeps chart history.
+        def resume_monitor(path):
+            page.evaluate("""async () => {
+                Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});
+                document.dispatchEvent(new Event('visibilitychange'));
+                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            }""")
+            with page.expect_response(lambda r: r.url.endswith(path),timeout=4000):
+                page.evaluate("Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'}); document.dispatchEvent(new Event('visibilitychange'))")
+
+        with page.expect_response(lambda r: r.url.endswith('/telemetry/local'),timeout=4000):
+            page.get_by_role('button',name='本机网卡',exact=True).click()
+        before=calls.count(('GET','/metrics'))
+        resume_monitor('/telemetry/local')
+        expect(page.get_by_text('Local LAN',exact=True)).to_be_visible()
+        assert calls.count(('GET','/metrics'))==before
+        with page.expect_response(lambda r: r.url.endswith('/metrics'),timeout=4000):
+            page.get_by_role('button',name='FRPS',exact=True).click()
+        chart=page.get_by_role('img',name='服务器累计流量采样趋势，入站实线，出站虚线')
+        expect(chart).to_be_visible()
+        before=calls.count(('GET','/telemetry/local'))
+        resume_monitor('/metrics')
+        expect(page.get_by_text('最新采样 · ',exact=False)).to_be_visible()
+        expect(chart).to_be_visible()
+        assert calls.count(('GET','/telemetry/local'))==before
         page.get_by_role('button',name='FRP 版本').click()
         release_panel=page.locator('.card').filter(has=page.get_by_role('heading',name='官方发布版本'))
         expect(page.get_by_role('button',name='内置 0.72.1 已安装')).to_be_disabled()

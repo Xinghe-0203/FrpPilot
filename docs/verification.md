@@ -1,5 +1,15 @@
 # 功能验收矩阵
 
+## v1.0.4 与后续修复
+
+发布提交 [b40b9be](https://github.com/Xinghe-0203/FrpPilot/commit/b40b9bef1d912ebe8e833d23747fa164be0a5b3c) 通过了[四平台原生构建](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52443879841)、[依赖审计](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52443879805)和[发布附件核验](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52446253428)。发布流程按预发行生成附件。下载页的 Latest 标记不代表已完成无人登录时的冷启动验收。
+
+- 在 Windows 10 x64 上，无触发器的临时 S4U 任务运行了 `noninteractive_admin_probe`。Session 0 中的管理员进程创建了独立桌面，并指定该桌面启动受限子进程。子进程通过账户、用户目录和作业对象检查，返回专用确认码 27。测试结束后清理了临时任务与程序。此项没有使用正式任务的密码登录，也没有重启系统。
+- 隔离的 Windows x64 桌面管理服务 v1.0.3 通过软件更新检查发现 v1.0.4，下载并校验了 20,161,457 字节。复测时先独立验证新版安装包，再执行 `python tests/desktop_reconnect_e2e.py --pilot <旧版管理服务路径> --check-update-against <新版安装包路径>`。仅显式传入该参数时才检查线上更新，测试不会运行安装器。
+- 后续修复的桌面单元测试覆盖排队后失败、延迟就绪和任务归属不明。Windows 独立测试窗口使用模拟计划任务状态和真实管理服务，验证了任务延迟失败后接管、关闭窗口保留任务栏、重新打开原窗口和收到维护退出请求后停止。浏览器测试覆盖验证结果过期、来源切换、暂停后恢复和升级入口。真实回环测试覆盖转发、认证拒绝、重连以及两台 FRPS 的流量归属。分支上的回归结果与已发布安装包分开记录。
+
+## 既往记录和复测入口
+
 本文区分源码功能、真实测试、模拟或回归测试和生产发布门槛。既往 Linux 云端结果是该功能的历史真实验收，不是当前提交的所有平台合格证明。v0.1 基线在 [四架构原生工作流](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51379195764) 和 [独立安全审计](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51379195712) 均已通过；这些是基线记录而不是 v1.0.0 的验收结果。正式发行必须核对同一提交的 [Native qualification](https://github.com/Xinghe-0203/FrpPilot/actions/workflows/build.yml) 和依赖安全审计、实际附件及 SHA-256。
 
 | 功能 | 可复现测试 | 已验证范围及剩余边界 |

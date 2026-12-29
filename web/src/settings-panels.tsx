@@ -306,7 +306,7 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
   return (
     <Card
       title="软件更新"
-      subtitle="从官方 GitHub Releases 检查管理程序版本；与 FRP 核心更新独立。"
+      subtitle="仅检查 FRP Pilot 正式版。FRP 核心请在「FRP 版本」中更新。"
       action={
         <Button disabled={busy || preparing} onClick={() => void check()}>
           <RefreshCw size={15} />
@@ -343,7 +343,7 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
                 {(
                   {
                     no_release: "暂无正式发行",
-                    up_to_date: "当前已是最新版",
+                    up_to_date: "暂无更新的正式版",
                     available: "可用新版本",
                     asset_unavailable: "该平台暂无安装包",
                   } as Record<string, string>
@@ -444,11 +444,12 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
         </>
       ) : (
         <p className="small muted">
-          点击检查后显示官网的实际发布版本及可用安装包。
+          点击检查可查看适用于当前系统的正式版安装包。
         </p>
       )}
       <p className="small muted" style={{ marginTop: 12 }}>
-        管理服务可下载并验证官方安装包，也保留官方直接下载链接。不会自动执行安装或提升权限；请停止客户端和管理服务后手动更新。
+        管理服务只下载并校验安装包，安装需手动启动。升级期间转发会短暂中断。
+        {" "}<a href="https://github.com/Xinghe-0203/FrpPilot/releases" target="_blank" rel="noopener noreferrer">查看所有版本（含预发行版）</a>
       </p>
       {desktop && (
         <div className="actions" style={{ marginTop: 8 }}>

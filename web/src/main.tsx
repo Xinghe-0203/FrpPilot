@@ -83,10 +83,9 @@ import {
   ClientRegistry,
   TrafficChart,
   monitorNote,
-  sum,
   type Notice,
-  type Sample,
 } from "./components";
+import { nextServerTraffic, type ServerTraffic } from "./server-traffic";
 import { ProfileEditor } from "./profile-editor";
 import {
   InspectorTabs,
@@ -180,9 +179,9 @@ function App() {
     [catalogLoaded, setCatalogLoaded] = useState(false),
     [catalogError, setCatalogError] = useState(""),
     [releases, setReleases] = useState<Version[]>([]),
-    [metrics, setMetrics] = useState<Metrics | null>(null),
+    [server, setServer] = useState<ServerTraffic | null>(null),
+    [serverPending, setServerPending] = useState(true),
     [health, setHealth] = useState<Health | null>(null),
-    [samples, setSamples] = useState<Sample[]>([]),
     [loadError, setLoadError] = useState(""),
     [loading, setLoading] = useState(true),
     [working, setWorking] = useState(""),
@@ -232,9 +231,16 @@ function App() {
     });
   const media = useMemo(() => window.matchMedia("(prefers-color-scheme: dark)"), []);
   const [view, setView] = useState<"local" | "remote" | null>(null);
-  const local = useLocalMonitor(!!session?.authenticated && foreground && (
-    page === "overview" || (page === "settings" && settingsTab === "monitor") ||
-    (page === "profiles" && inspectorTab === "telemetry")
+  const metrics = server?.metrics;
+  const dashboardTotals = metrics?.source === "frps_dashboard";
+  const metricAvailable = metrics?.source === "frps_prometheus" || dashboardTotals;
+  const localView = view ? view === "local" : !metricAvailable;
+  // Automatic mode still probes FRPS so it can discover a configured server
+  // or recover from a failed read. An explicit choice polls only that source.
+  const pollServer = !!session?.authenticated && foreground && page === "overview" && view !== "local";
+  const local = useLocalMonitor(!!session?.authenticated, foreground && (
+    (page === "overview" && localView) || (page === "settings" && settingsTab === "monitor") ||
+    (page === "profiles" && inspectorTab === "telemetry" && profiles.length > 0)
   ), sampling);
   const mounted = useRef(true);
   const catalogInFlight = useRef<{
@@ -337,7 +343,7 @@ function App() {
     setToken();setSession({authenticated:false,setup_required:false});
     setProfiles([]);setRuntime([]);setInstalled([]);setCatalogLoaded(false);
     setCatalogError("");setHealth(null);lastVersionStatus.current="";setVersionProblems(null);setProblemError("");setProblemBusy(false);
-    setMetrics(null);setSamples([]);setView(null);setLogs([]);setLogError("");
+    setServer(null);setView(null);setLogs([]);setLogError("");
     setTelemetrySettings(null);setTelemetrySettingsError("");
     // Never resurrect plaintext configuration, password fields or stale confirmations
     // from a previous login when a new session starts.
@@ -512,37 +518,23 @@ function App() {
     };
   }, [session?.authenticated, foreground, refresh, refreshCatalog]);
   useEffect(() => {
-    if (!session?.authenticated || page !== "overview" || !foreground) return;
+    if (!pollServer) {
+      setServerPending(true);
+      return;
+    }
     const ctrl = new AbortController();
-    let source = "";
-    setSamples([]);
     let timer: ReturnType<typeof setTimeout>;
     const run = async () => {
       try {
         const m = await api<Metrics>("/metrics", "GET", undefined, ctrl.signal);
         if (ctrl.signal.aborted) return;
-        setMetrics(m);
-        const a = sum(m, "traffic_in_bytes"),
-          b = sum(m, "traffic_out_bytes");
-        if (a !== null && b !== null && m.sampled_at) {
-          const t = new Date(
-            typeof m.sampled_at === "number" && m.sampled_at < 1e11
-              ? m.sampled_at * 1000
-              : m.sampled_at,
-          ).valueOf();
-          const key = JSON.stringify([m.source, m.server_started_at]);
-          const changed = key !== source;
-          source = key;
-          if (Number.isFinite(t)) setSamples(s => {
-            const last = s.at(-1), point = { t, input: a, output: b };
-            if (!last || changed || t < last.t || a < last.input || b < last.output) return [point];
-            return last.t === t ? s : [...s.slice(-59), point];
-          });
-        } else setSamples([]);
+        if (!Array.isArray(m?.proxies)) throw Error();
+        setServer(previous => nextServerTraffic(previous, m, sampling));
+        setServerPending(false);
       } catch (e) {
         if (!ctrl.signal.aborted) {
-          setMetrics(null);
-          setSamples([]);
+          setServer(null);
+          setServerPending(false);
           unauthorized(e);
         }
       }
@@ -553,7 +545,7 @@ function App() {
       ctrl.abort();
       clearTimeout(timer);
     };
-  }, [session?.authenticated, page, sampling,foreground]);
+  }, [pollServer, sampling]);
   useEffect(() => {
     if (page === "versions" && session?.authenticated) {
       const ctrl = new AbortController();
@@ -835,9 +827,6 @@ function App() {
     );
   const runtimeIndex=useMemo(()=>new Map(runtime.map(r=>[r.profile_id,r])),[runtime]);
   const rt=(p:Profile)=>runtimeIndex.get(p.id);
-  const dashboardTotals = metrics?.source === "frps_dashboard";
-  const metricAvailable = metrics?.source === "frps_prometheus" || dashboardTotals;
-  const localView = view ? view === "local" : !metricAvailable;
   const localTcp = local.snapshot?.profiles;
   const tcpCount = localTcp?.length && localTcp.every(p => p.tcp_connections !== null)
     ? localTcp.reduce((n, p) => n + (p.tcp_connections ?? 0), 0) : null;
@@ -1194,8 +1183,8 @@ function App() {
                     </h2>
                     <p className="small muted">
                       {localView ? local.reading?.nic.name || "本地网卡" : metricAvailable && metrics?.sampled_at
-                        ? "最新采样 · " + date(metrics.sampled_at)
-                        : "等待有效服务器统计"}
+                        ? (serverPending ? "正在刷新 · 上次采样 " : "最新采样 · ") + date(metrics.sampled_at)
+                        : serverPending ? "正在读取服务器统计…" : "等待有效服务器统计"}
                     </p>
                   </div>
                   <div className="monitor-switch" role="group" aria-label="切换流量来源">
@@ -1203,7 +1192,8 @@ function App() {
                     <button aria-pressed={!localView} onClick={() => setView("remote")}>FRPS</button>
                   </div>
                 </div>
-                {localView ? <LocalTraffic local={local}/> : !metricAvailable ? <Empty
+                {localView ? <LocalTraffic local={local}/> : !metricAvailable && serverPending ?
+                  <p className="small muted" role="status">正在连接 FRPS Dashboard…</p> : !metricAvailable ? <Empty
                   title={metrics?.source === "unconfigured" ? "尚未配置全局监控" : "暂无服务器读数"}
                   detail={monitorNote(metrics?.warning) || "可切换至本机网卡，或在设置中检查 Dashboard。"}
                   action={<Button onClick={() => { setSettingsTab("monitor"); go("settings"); }}>设置监控</Button>}
@@ -1212,17 +1202,17 @@ function App() {
                     <span className="metric-label">
                       <ArrowDown size={14} /> 服务器入站累计
                     </span>
-                    <strong>{size(sum(metrics, "traffic_in_bytes"))}</strong>
+                    <strong>{size(server?.input)}</strong>
                   </div>
                   <div className="usage-metric">
                     <span className="metric-label">
                       <ArrowUp size={14} /> 服务器出站累计
                     </span>
-                    <strong>{size(sum(metrics, "traffic_out_bytes"))}</strong>
+                    <strong>{size(server?.output)}</strong>
                   </div>
                 </div>
                 <div className="chart-region">
-                  <TrafficChart samples={samples} />
+                  <TrafficChart samples={server?.samples ?? []} />
                 </div>
                 <p className="chart-caption">
                   <Info
@@ -1290,7 +1280,7 @@ function App() {
                   <div>
                     <span>{localView ? "frpc 已建立 TCP" : "服务器活动连接"}</span>
                     <strong>
-                      {(localView ? tcpCount : sum(metrics, "current_connections")) ?? "—"}
+                      {(localView ? tcpCount : server?.connections) ?? "—"}
                     </strong>
                   </div>
                 </div>
@@ -1440,6 +1430,8 @@ function App() {
                   {!serverRows.length&&<p className="small muted">没有匹配的服务器代理。</p>}
                   <Pagination label="服务器代理分页" page={safeServerPage} total={serverRows.length} limit={12} onPage={setServerProxyPage}/>
                   </>
+                ) : serverPending ? (
+                  <p className="small muted" role="status">正在读取服务器代理信息…</p>
                 ) : (
                   <Empty
                     icon={Globe}
@@ -2280,8 +2272,7 @@ function App() {
                           has_password: !!m.password,
                           password: undefined,
                         }));
-                        setSamples([]);
-                        setMetrics(null);
+                        setServer(null);
                         setView(null);
                         setMetricCheck(null);
                       },
@@ -2371,8 +2362,7 @@ function App() {
                                   server_url: "",
                                   username: "",
                                 });
-                                setSamples([]);
-                                setMetrics(null);
+                                setServer(null);
                                 setView(null);
                                 setMetricCheck(null);
                               },

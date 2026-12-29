@@ -30,6 +30,10 @@ BRIDGE = r"""
         state.login={supported:true,enabled:false,registered:false,blockedByWindows:true};
         state.boot={...state.boot,enabled:true,registered:true,state:'ready',requiresElevation:false,lastResult:'0x00041303'};
       }
+      if (action==='get-startup' && window.__fixtureNextResult) {
+        state.boot.lastResult=window.__fixtureNextResult;
+        delete window.__fixtureNextResult;
+      }
       if (action==='open-startup-settings') {
         state.login.blockedByWindows=false;
         state.login.enabled=state.login.registered;
@@ -115,6 +119,8 @@ def exercise_boot_check(native, startup, verify):
         ("不支持的本机操作", "请更新桌面程序"),
         ({"ok":False,"message":"验证超时，请刷新"}, "验证超时"),
         ({"ok":True}, "无法识别验证结果"),
+        ({"ok":True,"message":"缺少本次结果码"}, "无法识别验证结果"),
+        ({"ok":False,"code":0,"message":"错误的成功码"}, "无法识别验证结果"),
         ({"ok":True,"code":42,"message":"矛盾的回复"}, "无法识别验证结果"),
     ]:
         native.evaluate("value=>{window.__fixtureCheck=value}", reply)
@@ -130,6 +136,14 @@ def exercise_boot_check(native, startup, verify):
     assert native.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Windows settings overflow at 320px"
     native.set_viewport_size({"width": 1280, "height": 820})
     refresh.click()
+    expect(result).to_have_count(0)
+
+    # A newer failed run can leave the registration idle again. Do not show
+    # the previous success next to the new error just because it is idle.
+    native.evaluate("window.__fixtureNextResult='0x00000033'")
+    verify.click()
+    expect(startup.get_by_text("本次验证结果已过期", exact=False)).to_be_visible()
+    expect(facts).to_contain_text("0x00000033")
     expect(result).to_have_count(0)
 
     # Leaving and returning during the operation must discard a late success.
@@ -262,8 +276,11 @@ def main():
             expect(automatic).to_be_checked()
             assert profile['auto_start'] and ('PUT', '/profiles/local-test/auto-start') in fixture.calls
             assert not any(path.endswith('/restart') for _,path in fixture.calls)
+            native_calls = "JSON.parse(sessionStorage.getItem('fixture-native-calls')).filter(c=>c.action==='get-startup').length"
+            reads = native.evaluate(native_calls)
             native.get_by_role("button", name="启用登录自启", exact=True).click()
             expect(native.get_by_role("button", name="关闭登录自启", exact=True)).to_be_visible()
+            assert native.evaluate(native_calls) == reads, "Successful mutation already returned the system snapshot"
             # A native focus event may immediately precede the accessibility
             # click. A status read must not disable/consume the user's action.
             native.evaluate("window.__fixtureSlowRead=true; window.__fixtureRejectBoot=true")

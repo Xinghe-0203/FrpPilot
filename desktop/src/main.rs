@@ -877,7 +877,7 @@ fn boot_operation<R: tauri::Runtime>(
             return Err("请先启用开机任务");
         }
         if prior.active() {
-            let endpoint = wait_background_endpoint(&root, 8)?;
+            let endpoint = wait_background_endpoint(&root, Duration::from_secs(8))?;
             let has_manual = app
                 .state::<Mutex<Option<Backend>>>()
                 .lock()
@@ -944,7 +944,7 @@ fn boot_operation<R: tauri::Runtime>(
                 }
             }
             call(Operation::Start, &exe, &root, "", false)?;
-            let endpoint = wait_background_endpoint(&root, 35)?;
+            let endpoint = wait_background_endpoint(&root, Duration::from_secs(35))?;
             *app.state::<Mutex<Option<Backend>>>().lock().unwrap() =
                 Some(background_backend(endpoint));
             Ok(true)
@@ -959,7 +959,7 @@ fn boot_operation<R: tauri::Runtime>(
             if !current.missing() {
                 call(Operation::Disable, &exe, &root, "", true)?;
                 if current.active() {
-                    let endpoint = wait_background_endpoint(&root, 8)?;
+                    let endpoint = wait_background_endpoint(&root, Duration::from_secs(8))?;
                     endpoint.stop()?;
                     wait_task_stopped(&exe, &root)?;
                 }
@@ -995,7 +995,7 @@ fn boot_operation<R: tauri::Runtime>(
             }
             let was_active = disabled.active();
             if was_active {
-                let endpoint = wait_background_endpoint(&root, 8)?;
+                let endpoint = wait_background_endpoint(&root, Duration::from_secs(8))?;
                 let has_manual = app
                     .state::<Mutex<Option<Backend>>>()
                     .lock()
@@ -1656,27 +1656,58 @@ fn background_backend(endpoint: windows_background::Endpoint) -> Backend {
 #[cfg(windows)]
 fn wait_background_endpoint(
     root: &Path,
-    seconds: u64,
+    timeout: Duration,
 ) -> Result<windows_background::Endpoint, &'static str> {
-    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(endpoint) = windows_background::read_endpoint(root) {
             if endpoint.probe() {
                 return Ok(endpoint);
             }
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250)),
+        );
     }
     Err("后台任务服务未通过身份与就绪验证")
 }
 #[cfg(windows)]
-fn wait_background(
-    root: &Path,
-    seconds: u64,
-) -> Result<(windows_background::Endpoint, Url), &'static str> {
-    let endpoint = wait_background_endpoint(root, seconds)?;
-    let url = endpoint.attach()?;
-    Ok((endpoint, url))
+enum BootOutcome<T> {
+    Attached(T),
+    Recover(i64),
+}
+
+// A task can still be queued at the first check and then fail while we wait
+// for its authenticated endpoint. Only a new, verified, idle snapshot permits
+// fallback. Keep expensive Scheduler queries off the normal attach path.
+#[cfg(windows)]
+fn await_boot<T>(
+    start: Result<(), &'static str>,
+    test_id: &str,
+    mut attach: impl FnMut(Duration) -> Result<T, &'static str>,
+    mut status: impl FnMut() -> Result<windows_boot_task::Snapshot, &'static str>,
+) -> Result<BootOutcome<T>, &'static str> {
+    let started = Instant::now();
+    let mut last_error = "后台任务服务未通过身份与就绪验证";
+    for seconds in [3, 10, 35] {
+        let until = Duration::from_secs(seconds);
+        match start.and_then(|_| attach(until.saturating_sub(started.elapsed()))) {
+            Ok(value) => return Ok(BootOutcome::Attached(value)),
+            Err(error) => last_error = error,
+        }
+        if test_id.is_empty() {
+            let latest = status()?;
+            if recover_interactively(&latest, test_id) {
+                return Ok(BootOutcome::Recover(latest.result));
+            }
+        }
+        if start.is_err() || started.elapsed() >= Duration::from_secs(35) {
+            break;
+        }
+    }
+    Err(last_error)
 }
 
 #[cfg(windows)]
@@ -1734,23 +1765,21 @@ fn launch_or_attach(
         } else {
             Ok(())
         };
-        // Detect quick preflight failures before waiting the entire startup
-        // grace period. Only a fresh, validated terminal state permits recovery.
-        let ready = start.and_then(|_| wait_background(root, 3));
-        if ready.is_err() && boot_test_id.is_empty() {
-            let latest =
-                call(Operation::Status, &exe, root, "", false).map_err(std::io::Error::other)?;
-            if recover_interactively(&latest, "") {
-                return recover(latest.result);
-            }
-        }
-        let (endpoint, url) = ready
-            .or_else(|_| {
-                start?;
-                wait_background(root, 32)
-            })
-            .map_err(std::io::Error::other)?;
-        return Ok((background_backend(endpoint), url));
+        let outcome = await_boot(
+            start,
+            boot_test_id,
+            |timeout| {
+                let endpoint = wait_background_endpoint(root, timeout)?;
+                let url = endpoint.attach()?;
+                Ok((endpoint, url))
+            },
+            || call(Operation::Status, &exe, root, "", false),
+        )
+        .map_err(std::io::Error::other)?;
+        return match outcome {
+            BootOutcome::Attached((endpoint, url)) => Ok((background_backend(endpoint), url)),
+            BootOutcome::Recover(code) => recover(code),
+        };
     }
     launch(root, false)
 }
@@ -2380,15 +2409,98 @@ fn main() {
 mod tests {
     use super::*;
     #[cfg(windows)]
+    fn task_snapshot(state: &str, result: i64) -> windows_boot_task::Snapshot {
+        windows_boot_task::Snapshot {
+            state: state.into(),
+            enabled: true,
+            result,
+            instances: u32::from(state == "running"),
+            created: false,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn late_boot_failure_requires_fresh_idle_result_at_each_checkpoint() {
+        let mut states = [
+            task_snapshot("queued", 0x41303),
+            task_snapshot("running", 51),
+            task_snapshot("ready", 51),
+        ]
+        .into_iter();
+        let result = await_boot(
+            Ok(()),
+            "",
+            |_| Err::<(), _>("not ready"),
+            || Ok(states.next().expect("extra status query")),
+        );
+        assert!(matches!(result, Ok(BootOutcome::Recover(51))));
+        assert_eq!(states.len(), 0);
+
+        for state in ["queued", "running", "disabled", "missing"] {
+            let result = await_boot(
+                Ok(()),
+                "",
+                |_| Err::<(), _>("timeout"),
+                || Ok(task_snapshot(state, 51)),
+            );
+            assert!(matches!(result, Err("timeout")));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn slow_healthy_boot_attaches_without_recovery_or_extra_queries() {
+        let mut attempts = 0;
+        let mut reads = 0;
+        let result = await_boot(
+            Ok(()),
+            "",
+            |_| {
+                attempts += 1;
+                if attempts == 2 {
+                    Ok(7)
+                } else {
+                    Err("waiting")
+                }
+            },
+            || {
+                reads += 1;
+                Ok(task_snapshot("running", 0))
+            },
+        );
+        assert!(matches!(result, Ok(BootOutcome::Attached(7))));
+        assert_eq!((attempts, reads), (2, 1));
+        let immediate = await_boot(Ok(()), "", |_| Ok(7), || panic!("unnecessary query"));
+        assert!(matches!(immediate, Ok(BootOutcome::Attached(7))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uncertain_or_isolated_boot_never_launches_another_manager() {
+        let result = await_boot(
+            Err("start failed"),
+            "",
+            |_| panic!("no successful start"),
+            || Err("ownership unknown"),
+        );
+        assert!(matches!(
+            result,
+            Err::<BootOutcome<()>, _>("ownership unknown")
+        ));
+        let result = await_boot(
+            Ok(()),
+            "fixture",
+            |_| Err::<(), _>("timeout"),
+            || panic!("must not inspect the normal registration in a fixture"),
+        );
+        assert!(matches!(result, Err("timeout")));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn recovery_requires_an_idle_failed_normal_task() {
-        let mut state = windows_boot_task::Snapshot {
-            state: "ready".into(),
-            enabled: true,
-            result: 42,
-            instances: 0,
-            created: false,
-        };
+        let mut state = task_snapshot("ready", 42);
         assert!(recover_interactively(&state, ""));
         assert!(!recover_interactively(&state, "normal"));
         for result in [0, 0x41300, 0x41301, 0x41302, 0x41303] {

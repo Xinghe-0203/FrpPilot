@@ -1,22 +1,24 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowDown, ArrowUp } from "lucide-react";
 import { api, size, type LocalProcess, type LocalSnapshot, type Profile } from "./api";
-import { Card, Empty, Field, Pagination, TrafficChart, type Sample } from "./components";
-import { pickInterface, rateBetween, type Reading } from "./local-rates";
+import { Card, Empty, Field, Pagination, TrafficChart } from "./components";
+import { nextLocalHistory, type LocalHistory } from "./local-rates";
 
-type Observation = {
+type Observation = LocalHistory & {
   snapshot?: LocalSnapshot;
-  reading?: Reading;
-  samples: Sample[];
   error?: string;
 };
 
-export function useLocalMonitor(active: boolean, interval: number) {
+export function useLocalMonitor(authenticated: boolean, active: boolean, interval: number) {
   const [selected, setSelected] = useState(() => localStorage.getItem("monitorInterface") || "");
   const [obs, setObs] = useState<Observation>({samples: []});
+  // Keep only the network history across pauses. Process rows always come
+  // from the new request, and a new session or adapter starts from scratch.
+  const history = useRef<LocalHistory>({samples: []});
+  useEffect(() => { history.current = {samples: []}; }, [authenticated, selected]);
   useEffect(() => {
     setObs({samples: []});
-    if (!active) return;
+    if (!authenticated || !active) return;
     const ctrl = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let priming = 2;
@@ -28,21 +30,21 @@ export function useLocalMonitor(active: boolean, interval: number) {
         if (!Array.isArray(snapshot?.interfaces) || !Array.isArray(snapshot.profiles)) throw Error();
         // Collect a baseline and two rate points on entry. Waiting for two
         // full intervals would leave the chart empty for up to two minutes.
-        if (priming > 0) { priming--; delay = 1500; }
-        setObs(previous => {
-          const nic = pickInterface(snapshot.interfaces, selected, previous.reading?.nic.id);
-          const reading = nic && { nic, at: snapshot.sampled_at };
-          const rate = reading && rateBetween(previous.reading, reading, interval);
-          return {snapshot, reading, samples: rate ? [...previous.samples.slice(-59), rate] : []};
-        });
+        const next = nextLocalHistory(history.current, snapshot, selected, interval);
+        history.current = next;
+        if (priming > 0 && next.samples.length < 2) { priming--; delay = 1500; }
+        setObs({snapshot, ...next});
       } catch {
-        if (!ctrl.signal.aborted) setObs({samples: [], error: "本地监控暂时不可用，将自动重试。"});
+        if (!ctrl.signal.aborted) {
+          history.current = {samples: []};
+          setObs({samples: [], error: "本地监控暂时不可用，将自动重试。"});
+        }
       }
       if (!ctrl.signal.aborted) timer = setTimeout(run, delay);
     };
     void run();
     return () => { ctrl.abort(); clearTimeout(timer); };
-  }, [active, interval, selected]);
+  }, [authenticated, active, interval, selected]);
   const select = (id: string) => {
     localStorage.setItem("monitorInterface", id);
     setSelected(id);

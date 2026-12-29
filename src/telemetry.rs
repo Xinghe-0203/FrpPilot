@@ -416,6 +416,10 @@ impl TelemetryManager {
             obs.previous.clear();
             obs.revision = Some(registry_guard.revision);
         }
+        // A cancelled refresh must neither expose an old snapshot under a new
+        // revision nor allow the next delta to bridge an interrupted sample.
+        obs.cache = None;
+        let baselines = std::mem::take(&mut obs.previous);
         // Retain only the registry snapshot and prederived specs while polling
         // network endpoints. Never hold the store/settings locks during I/O.
         let registry = registry_guard.clone();
@@ -650,7 +654,7 @@ impl TelemetryManager {
                     output: metric.traffic_out_bytes,
                 };
                 let series = (source_id.clone(), spec.profile_id.clone(), key.0, key.1);
-                if let Some(previous) = obs.previous.get(&series) {
+                if let Some(previous) = baselines.get(&series) {
                     let delta = observed_delta(previous, &baseline);
                     row.observed_delta_in_bytes = delta.0;
                     row.observed_delta_out_bytes = delta.1;
@@ -896,8 +900,12 @@ fn observed_delta(
     previous: &Baseline,
     current: &Baseline,
 ) -> (Option<u64>, Option<u64>, Option<u64>) {
+    // A slow peer can delay completion of the whole batch. Check this source's
+    // actual sample interval as well as elapsed time on the monotonic clock.
+    let interval = Duration::from_millis(current.sampled_at.saturating_sub(previous.sampled_at));
     if previous.generation != current.generation
-        || current.sampled_at <= previous.sampled_at
+        || interval.is_zero()
+        || interval > MAX_INTERVAL
         || current.seen.saturating_duration_since(previous.seen) > MAX_INTERVAL
     {
         return (None, None, None);
@@ -1416,6 +1424,14 @@ mod tests {
         let mut old = a.clone();
         old.seen = Instant::now() - Duration::from_secs(31);
         assert_eq!(observed_delta(&old, &b), (None, None, None));
+        let mut delayed = b.clone();
+        delayed.sampled_at = a.sampled_at + 30_000;
+        assert_eq!(
+            observed_delta(&a, &delayed),
+            (Some(100), Some(200), Some(100))
+        );
+        delayed.sampled_at += 1;
+        assert_eq!(observed_delta(&a, &delayed), (None, None, None));
     }
 
     #[test]
@@ -1791,6 +1807,36 @@ mod tests {
         assert_eq!(missing.last().unwrap().delta_coverage, 63);
         assert_eq!(missing.last().unwrap().observed_delta_in_bytes, None);
         eprintln!("synthetic 128x64 aggregation reference/full-scan={old:?}, single-pass={new:?}");
+    }
+
+    #[tokio::test]
+    async fn cancelled_refresh_cannot_reuse_snapshot_after_settings_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager =
+            TelemetryManager::new(temp.path().join("private").join("telemetry.json")).unwrap();
+        let supervisor = Supervisor::new(temp.path().join("runtime"));
+        let first = manager
+            .sample_with(&supervisor, || async { vec![spec("old", "client", "tcp")] })
+            .await;
+        assert_eq!(first.profiles[0].profile_id, "old");
+        manager
+            .create_source(input("http://127.0.0.1:10003"))
+            .await
+            .unwrap();
+
+        // Drop the future exactly when it starts loading the new revision.
+        let (started, loading) = tokio::sync::oneshot::channel();
+        tokio::select! {
+            _ = manager.sample_with(&supervisor, || async move {
+                started.send(()).unwrap();
+                std::future::pending().await
+            }) => panic!("refresh returned the old snapshot"),
+            result = loading => result.unwrap(),
+        }
+        let next = manager
+            .sample_with(&supervisor, || async { vec![spec("new", "client", "tcp")] })
+            .await;
+        assert_eq!(next.profiles[0].profile_id, "new");
     }
 
     #[tokio::test]

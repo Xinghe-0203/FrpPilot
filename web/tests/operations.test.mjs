@@ -1,6 +1,42 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {pickInterface,rateBetween} from '../src/local-rates.ts';
+import {nextLocalHistory,pickInterface,rateBetween} from '../src/local-rates.ts';
+import {nextServerTraffic} from '../src/server-traffic.ts';
+test('local sampling resumes from a cached reading without duplicating or losing the trend',()=>{
+ const snapshot=(t,id='eth0')=>({sampled_at:t,interfaces:[{id,up:true,received_bytes:t*4,sent_bytes:t*2}]});
+ let history={samples:[]};
+ for (const t of [1000,2500,4000]) history=nextLocalHistory(history,snapshot(t),'',5000);
+ assert.equal(history.samples.length,2);
+ const cached=nextLocalHistory(history,snapshot(4000),'',5000);
+ assert.equal(cached.samples,history.samples);
+ const resumed=nextLocalHistory(cached,snapshot(7000),'',5000);
+ assert.deepEqual(resumed.samples.at(-1),{t:7000,input:4000,output:2000});
+ assert.equal(resumed.samples.length,3);
+ for (const other of [snapshot(8000,'eth1'),snapshot(21000),snapshot(3000)])
+   assert.deepEqual(nextLocalHistory(resumed,other,'',5000).samples,[]);
+});
+test('FRPS trends keep short pauses and cached samples, reset after interrupted or changed series',()=>{
+ const start=1700000000000;
+ const sample=(ms,rx=1200)=>({sampled_at:start+ms,source:'frps_prometheus',server_started_at:123,
+   proxies:[{traffic_in_bytes:rx,traffic_out_bytes:200,current_connections:0}]});
+ const first=nextServerTraffic(null,sample(0,1000),5000);
+ const next=nextServerTraffic(first,sample(5000),5000);
+ assert.equal(next.samples.length,2);
+ assert.equal(next.connections,0);
+ assert.equal(nextServerTraffic(next,sample(5000),5000).samples,next.samples);
+ assert.equal(nextServerTraffic(next,sample(10000),5000).samples.length,3);
+ for(const changed of [sample(19000),sample(10000,100),sample(1000),{...sample(10000),server_started_at:456}])
+   assert.equal(nextServerTraffic(next,changed,5000).samples.length,1);
+ const dashboard=nextServerTraffic(next,{...sample(10000),source:'frps_dashboard',
+   totals:{traffic_in_bytes:3000,traffic_out_bytes:4000,current_connections:3}},5000);
+ assert.deepEqual(dashboard.samples,[{t:start+10000,input:3000,output:4000}]);
+ assert.equal(dashboard.connections,3);
+ for (const invalid of [sample(10000,null),{...sample(10000),sampled_at:'invalid'}, {...sample(10000),source:'unconfigured'}])
+   assert.deepEqual(nextServerTraffic(next,invalid,5000).samples,[]);
+ let history=next;
+ for(let i=2;i<80;i++) history=nextServerTraffic(history,sample(i*5000),5000);
+ assert.equal(history.samples.length,60);
+});
 test('network rates use actual intervals, stay on one adapter and reset on discontinuities',()=>{
  const nic={id:'nic-a',up:true,received_bytes:4000,sent_bytes:6000};
  const a={nic,at:1000}, b={nic:{...nic,received_bytes:8000},at:3000};

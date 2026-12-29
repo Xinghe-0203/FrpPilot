@@ -12,7 +12,9 @@
 
 FRP Pilot 使用官方 [frpc](https://github.com/fatedier/frp) 执行转发，通过 Rust 管理进程和配置，提供 React 界面与 Tauri 桌面客户端。可以管理多台服务器和多份连接配置，也可以部署到 Linux 服务器或 NAS。
 
-当前分支为 `v1.0.4`，改进了 Windows 登录前降权启动、任务验证和登录后接管。下载时以 [Releases](https://github.com/Xinghe-0203/FrpPilot/releases) 的实际附件和校验清单为准。Windows 登录前冷启动及 NAS 网关兼容性需要在对应实机验证。
+已发布的 [v1.0.4](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.4) 改进了 Windows 登录前降权启动、任务验证和登录后接管。下载时请核对同一版本的安装包与 `SHA256SUMS`。Windows 登录前冷启动及 NAS 网关兼容性需要在对应实机验证。
+
+本分支在 v1.0.4 之后继续修复后台延迟启动失败、frpc 恢复中断和监控数据错用。总览会按当前查看的流量来源采样。以上后续改动尚未包含在 v1.0.4 安装包中。
 
 ![运行概览](docs/screenshots/overview.png)
 

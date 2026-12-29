@@ -192,18 +192,27 @@ export function StartupPanel({ active, profiles, saving, onAutoStart }: {
     if (!bridge || operation.current) return;
     operation.current = true;
     setPending(true); setError(""); setNotice(""); setCheck(null);
+    let needsRead = true;
     try {
       const value = action === "set-login-fallback"
         ? await bridge.request<StartupState>(action)
         : await bridge.request<StartupState>(action, { enabled });
       if (!alive.current) return;
       setState(value);
-      if (action !== "set-boot-startup" && enabled && value.login.blockedByWindows) {
+      // The native mutation already reads back both registrations after
+      // releasing its guard. A duplicate query starts two more PowerShell
+      // processes and can leave the controls disabled for several seconds.
+      needsRead = value.busy || !!value.login.error || !!value.boot.error;
+      if (needsRead) {
+        setError("系统启动状态尚未确认，请核对刷新后的登记结果。");
+      } else if (action !== "set-boot-startup" && enabled && value.login.blockedByWindows) {
         // Windows owns the approval bit. Writing a Run value alone cannot enable it.
         setNotice("");
       } else if (action === "set-login-fallback") {
         if (value.login.enabled && value.boot.enabled) setNotice("已保留开机任务并启用登录自启。");
         else setError("未能同时启用两种启动方式，请核对系统登记状态。");
+      } else if ((action === "set-boot-startup" ? value.boot.enabled : value.login.enabled) !== enabled) {
+        setError("系统实际状态与请求不一致，请检查启动登记。");
       } else {
         setNotice(enabled ? "已更新系统启动登记。只有已启用且勾选「随服务启动」的连接会自动运行。" : "已关闭这项系统启动登记。");
       }
@@ -211,7 +220,7 @@ export function StartupPanel({ active, profiles, saving, onAutoStart }: {
       if (alive.current) setError(redactDiagnostic(String(e)));
     } finally {
       operation.current = false;
-      if (alive.current) { setPending(false); void read(true); }
+      if (alive.current) { setPending(false); if (needsRead) void read(true); }
     }
   };
   const busy = pending || state?.busy === true;
@@ -242,8 +251,9 @@ export function StartupPanel({ active, profiles, saving, onAutoStart }: {
     try {
       result = await bridge.request<BootCheck>("test-boot-startup");
       if (typeof result?.ok !== "boolean" || typeof result.message !== "string" ||
+          (result.ok && result.code !== 0) ||
           (result.code !== undefined && (!Number.isInteger(result.code) || bootCode(result.code) === undefined ||
-            (result.ok && result.code !== 0)))) {
+            (!result.ok && result.code === 0)))) {
         throw new Error("无法识别验证结果，请更新桌面程序后重试。");
       }
     } catch (e) {
@@ -258,7 +268,8 @@ export function StartupPanel({ active, profiles, saving, onAutoStart }: {
     // drop late replies if the page or the registration is no longer current.
     const latest = await read();
     if (!alive.current || page.current !== startedOn || !latest) return;
-    if (!canTestBoot(latest) || latest.busy) {
+    if (!canTestBoot(latest) || latest.busy ||
+        (result.code !== undefined && bootCode(result.code) !== bootCode(latest.boot.lastResult))) {
       setError("开机任务状态已变化，本次验证结果已过期。请刷新后核对。");
       return;
     }
@@ -269,14 +280,21 @@ export function StartupPanel({ active, profiles, saving, onAutoStart }: {
     if (!bridge || operation.current) return;
     operation.current=true;setPending(true);setError("");setCheck(null);
     setNotice("正在停止并移除系统后台任务，桌面可能自动重新打开，请勿重复操作。");
+    let needsRead = true;
     try {
       const value=await bridge.request<StartupState>("remove-boot-startup",{confirmed:true});
-      if (alive.current) { setState(value);setNotice("开机任务已移除。");setRemoveConfirm(false); }
+      if (!alive.current) return;
+      setState(value);
+      if (value.busy || value.boot.error || value.boot.registered || value.boot.state !== "missing") {
+        throw new Error("尚未确认开机任务已移除，请核对系统登记。");
+      }
+      needsRead = false;
+      setNotice("开机任务已移除。");setRemoveConfirm(false);
     } catch(e) {
       if (alive.current) { setError(redactDiagnostic(String(e)));setNotice("");setRemoveConfirm(false); }
     } finally {
       operation.current=false;
-      if(alive.current){setPending(false);void read(true);}
+      if(alive.current){setPending(false);if (needsRead) void read(true);}
     }
   };
   return <div className="startup-settings" id="desktop-startup-settings">
