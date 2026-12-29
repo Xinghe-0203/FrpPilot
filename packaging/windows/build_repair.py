@@ -7,6 +7,7 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import tomllib
 
 
 def find_makensis() -> Path:
@@ -25,12 +26,17 @@ def build(destination: Path) -> Path:
         raise RuntimeError("Build the repair tool on the Windows x64 qualification host")
     compiler = find_makensis()
     source = Path(__file__).resolve().with_name("repair.nsi")
+    manifest = source.parents[2] / "Cargo.toml"
+    version = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
     destination = destination.resolve()
     destination.mkdir(parents=True, exist_ok=True)
     output = destination / "FRP-Pilot-Repair.exe"
     with tempfile.TemporaryDirectory(dir=destination) as temporary:
         staged = Path(temporary) / output.name
-        subprocess.run([str(compiler), "/V2", f"/DOUTPUTFILE={staged}", str(source)], check=True)
+        subprocess.run(
+            [str(compiler), "/V2", f"/DOUTPUTFILE={staged}", f"/DAPPVERSION={version}", str(source)],
+            check=True,
+        )
         with staged.open("rb") as stream:
             if stream.read(2) != b"MZ":
                 raise RuntimeError("NSIS did not produce the expected Windows executable")

@@ -1,4 +1,4 @@
-﻿; Build with makensis /DOUTPUTFILE=<absolute-path> packaging\windows\repair.nsi
+﻿; Build with python packaging/windows/build_repair.py <destination>.
 Unicode true
 RequestExecutionLevel user
 Name "FRP Pilot · 安装前检查"
@@ -7,6 +7,12 @@ Icon "..\..\desktop\icons\icon.ico"
   !define OUTPUTFILE "FRP-Pilot-Repair.exe"
 !endif
 OutFile "${OUTPUTFILE}"
+VIProductVersion "${APPVERSION}.0"
+VIAddVersionKey "ProductName" "FRP Pilot"
+VIAddVersionKey "FileDescription" "FRP Pilot · 安装前检查"
+VIAddVersionKey "FileVersion" "${APPVERSION}"
+VIAddVersionKey "ProductVersion" "${APPVERSION}"
+VIAddVersionKey "LegalCopyright" "Copyright (c) FRP Pilot contributors"
 
 ; No installation, elevation or command-line forwarding. /S is audit-only.
 Function .onInit
