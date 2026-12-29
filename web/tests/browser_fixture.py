@@ -1,9 +1,19 @@
 """Browser integration test against a TEST-ONLY contract fixture. Never ships or contacts network."""
-import json, threading, time, os, tempfile, hashlib, secrets
+import json, threading, time, os, tempfile, hashlib, secrets, sys
 from pathlib import Path
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from playwright.sync_api import sync_playwright, expect
 ROOT = Path(__file__).resolve().parents[1] / "dist"
+
+
+class FixtureServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # Switching pages or cancelling a log refresh can close a socket
+        # while the local fixture is finishing a response.
+        if not isinstance(sys.exception(), (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):
+            super().handle_error(request, client_address)
+
+
 profiles, runtime, calls = [], {}, []
 telemetry_sources, telemetry_bindings = [], {}
 proxy_states = {}
@@ -163,7 +173,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
 def main():
     global desktop_mode,stress_tables,hold_next_profiles,hold_next_patch,authenticated,manifest_missing,bundle_mismatch
-    server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
+    server=FixtureServer(('127.0.0.1',0),Handler)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     try:
       with sync_playwright() as p:
@@ -171,6 +181,15 @@ def main():
         page=browser.new_page(viewport={'width':1360,'height':900})
         errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
         page.goto(f'http://127.0.0.1:{server.server_port}/apps/pilot/')
+        def resume_page(path):
+            page.evaluate("""async () => {
+                Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});
+                document.dispatchEvent(new Event('visibilitychange'));
+                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            }""")
+            with page.expect_response(lambda r: r.url.endswith(path),timeout=4000):
+                page.evaluate("Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'}); document.dispatchEvent(new Event('visibilitychange'))")
+
         expect(page.get_by_role('heading',name='连接总览')).to_be_visible()
         expect(page.get_by_text('服务已连接',exact=True)).to_be_visible()
         expect(page.get_by_role('heading',name='本机网速')).to_be_visible()
@@ -326,8 +345,41 @@ def main():
         page.get_by_role('button',name='立即刷新').click()
         page.wait_for_timeout(250)
         assert sum(method=='GET' and path.endswith('/logs') for method,path in calls)==paused_reads+1
+        # Hold a parsed body after transport completion so even an aborted
+        # request really does return a late result to the application.
+        def hold_log_read():
+            page.evaluate("""() => {
+                const read = Response.prototype.json;
+                Response.prototype.json = async function() {
+                    if (!this.url.endsWith('/logs')) return read.call(this);
+                    Response.prototype.json = read;
+                    const rows = await read.call(this);
+                    return new Promise(done => {
+                        window.releaseLogs = () => { delete window.releaseLogs; done(rows); };
+                    });
+                };
+            }""")
+            page.get_by_role('button',name='立即刷新').click()
+            page.wait_for_function("typeof window.releaseLogs === 'function'")
+
+        hold_log_read()
+        rows=[{'timestamp':1700000000000+i,'level':'INFO','message':f'follow {i:03d}'} for i in range(80)]
+        page.route('**/api/v1/profiles/profile-1/logs',lambda route:route.fulfill(json=rows),times=1)
+        resume_page('/profiles/profile-1/logs')
+        expect(page.locator('.log-line')).to_have_count(80)
+        page.evaluate('window.releaseLogs()')
+        expect(page.get_by_role('button',name='继续轮询')).to_be_visible()
+        page.get_by_label('跟随最新日志').check()
+        page.get_by_label('搜索日志').fill('follow 005')
+        expect(page.locator('.log-line')).to_have_count(1)
+        page.get_by_label('搜索日志').fill('')
+        expect(page.locator('.log-line')).to_have_count(80)
+        assert page.locator('.log-box').evaluate('e=>e.scrollTop>0 && e.scrollHeight-e.clientHeight-e.scrollTop<2')
+        hold_log_read()
         page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='清空日志').click()
         expect(page.get_by_text('没有日志记录。')).to_be_visible()
+        page.evaluate('window.releaseLogs()')
+        expect(page.locator('.log-line')).to_have_count(0)
         page.get_by_role('button',name='配置文件',exact=True).click()
         expect(page.get_by_role('region',name='脱敏配置预览')).to_contain_text('<redacted>')
         with page.expect_download() as masked:
@@ -509,19 +561,10 @@ def main():
         assert panel.get_by_role('row').count()==2
         # Explicit source changes start an immediate read. Resuming only
         # refreshes the visible source, and a short pause keeps chart history.
-        def resume_monitor(path):
-            page.evaluate("""async () => {
-                Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});
-                document.dispatchEvent(new Event('visibilitychange'));
-                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-            }""")
-            with page.expect_response(lambda r: r.url.endswith(path),timeout=4000):
-                page.evaluate("Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'}); document.dispatchEvent(new Event('visibilitychange'))")
-
         with page.expect_response(lambda r: r.url.endswith('/telemetry/local'),timeout=4000):
             page.get_by_role('button',name='本机网卡',exact=True).click()
         before=calls.count(('GET','/metrics'))
-        resume_monitor('/telemetry/local')
+        resume_page('/telemetry/local')
         expect(page.get_by_text('Local LAN',exact=True)).to_be_visible()
         assert calls.count(('GET','/metrics'))==before
         with page.expect_response(lambda r: r.url.endswith('/metrics'),timeout=4000):
@@ -529,7 +572,7 @@ def main():
         chart=page.get_by_role('img',name='服务器累计流量采样趋势，入站实线，出站虚线')
         expect(chart).to_be_visible()
         before=calls.count(('GET','/telemetry/local'))
-        resume_monitor('/metrics')
+        resume_page('/metrics')
         expect(page.get_by_text('最新采样 · ',exact=False)).to_be_visible()
         expect(chart).to_be_visible()
         assert calls.count(('GET','/telemetry/local'))==before

@@ -40,11 +40,37 @@ pub fn startup_status<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Value {
         let root = app.path().app_local_data_dir().map_err(|_| "无法定位数据目录")?.join("service");
         let exe = executable().map_err(|_| "无法定位程序")?;
         let state = windows_boot_task::call(windows_boot_task::Operation::Status, &exe, &root, "", false)?;
-        Ok(json!({"supported":true,"enabled":state.enabled,"registered":!state.missing(),"running":state.active(),"state":state.state,"lastResult":format!("0x{:08X}",state.result as u32),"requiresElevation":state.missing()}))
+        let history = if state.missing() { None } else { windows_background::last_startup(&root) };
+        Ok(json!({"supported":true,"enabled":state.enabled,"registered":!state.missing(),"running":state.active(),"state":state.state,"lastResult":format!("0x{:08X}",state.result as u32),"requiresElevation":state.missing(),"history":history}))
     })().unwrap_or_else(|error|json!({"supported":true,"enabled":false,"registered":false,"running":false,"state":"unknown","error":error,"requiresElevation":false}));
     #[cfg(not(windows))]
     let boot = json!({"supported":false,"enabled":false,"registered":false,"running":false,"state":"unsupported","requiresElevation":false});
-    json!({"platform":std::env::consts::OS,"login":login,"boot":boot,"busy":app.state::<ShutdownState>().boot_transition.load(Ordering::Acquire)})
+    let lifecycle = app.state::<ShutdownState>();
+    let busy = lifecycle.boot_transition.load(Ordering::Acquire);
+    // The bridge has authenticated the manager before dispatch. Use the
+    // actual backend attached to this window, never infer it from a task or file.
+    #[cfg(windows)]
+    let manager = if busy
+        || lifecycle.daemon_failed.load(Ordering::Acquire)
+        || lifecycle.phase.load(Ordering::Acquire) != 0
+    {
+        None
+    } else {
+        app.state::<Mutex<Option<Backend>>>().lock().ok().and_then(|slot| {
+            let backend = slot.as_ref()?;
+            match (&backend.child, &backend.background) {
+                (Some(_), None) => Some(json!({
+                    "kind":"desktop",
+                    "recoveryResult":backend.recovery_result.map(|code| format!("0x{:08X}",code as u32))
+                })),
+                (None, Some(_)) => Some(json!({"kind":"background"})),
+                _ => None,
+            }
+        })
+    };
+    #[cfg(not(windows))]
+    let manager = Value::Null;
+    json!({"platform":std::env::consts::OS,"login":login,"boot":boot,"busy":busy,"manager":manager})
 }
 
 fn enabled(payload: Option<Value>) -> Result<bool, &'static str> {

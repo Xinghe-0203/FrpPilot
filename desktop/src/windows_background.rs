@@ -61,6 +61,73 @@ pub fn read_endpoint(root: &Path) -> Result<Endpoint, &'static str> {
     Ok(endpoint)
 }
 
+// This file can outlive the process. It is never authority for a startup,
+// shutdown, liveness check, or verification of a scheduled task.
+pub fn last_startup(root: &Path) -> Option<serde_json::Value> {
+    super::windows_privacy::check_boot_directory(root).ok()?;
+    let bytes =
+        super::windows_privacy::read_private_file(&root.join("desktop-startup-status.json"), 4096)
+            .ok()?;
+    startup_summary(&bytes)
+}
+
+fn startup_summary(bytes: &[u8]) -> Option<serde_json::Value> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Record<'a> {
+        schema: u8,
+        phase: &'a str,
+        state: &'a str,
+        updated_at: u64,
+        reason: Option<&'a str>,
+        os_code: Option<i32>,
+    }
+    let r: Record<'_> = serde_json::from_slice(bytes).ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    if r.schema != 1 || r.updated_at == 0 || u128::from(r.updated_at) > now.as_millis() {
+        return None;
+    }
+    // Only fixed labels and integers cross the bridge. A diagnostic written
+    // by an incompatible version must never put free-form text in the UI.
+    let phase = match r.phase {
+        "auth" => "初始化认证",
+        "metrics" => "读取统计配置",
+        "listener" => "绑定本机端口",
+        "profile-store" => "读取连接配置",
+        "telemetry" => "初始化监控",
+        "version-store" => "检查核心目录",
+        "update-store" => "检查更新目录",
+        "publish" => "发布本机服务",
+        "ready" => "管理服务就绪",
+        "shutdown" => "关闭服务",
+        _ => return None,
+    };
+    let result = match (r.state, r.reason) {
+        ("ready", None) if r.phase == "ready" => "已就绪",
+        ("stopped", None) => "正常停止",
+        ("starting", None) if r.phase == "shutdown" => "正在关闭",
+        ("starting", None) if r.phase != "ready" => "启动中",
+        ("failed", Some("phase-failed")) => "阶段执行失败",
+        ("failed", Some("descriptor-owner-mismatch")) => "身份文件归属不符",
+        ("failed", Some("descriptor-publication-failed")) => "身份文件写入失败",
+        ("failed", Some("descriptor-cleanup-failed")) => "身份文件清理失败",
+        ("failed", Some("server-exit-error")) => "服务异常退出",
+        ("failed", Some("mutation-drain-timeout")) => "等待配置写入超时",
+        ("failed", Some("process-stop-unconfirmed")) => "未确认进程停止",
+        ("failed", Some("process-cleanup-timeout")) => "等待进程停止超时",
+        _ => return None,
+    };
+    if r.os_code.is_some() && r.state != "failed" {
+        return None;
+    }
+    Some(serde_json::json!({
+        "phase": phase, "result": result, "failed": r.state == "failed",
+        "updatedAt": r.updated_at, "osCode": r.os_code,
+    }))
+}
+
 impl Endpoint {
     fn validate(&self) -> Result<Url, &'static str> {
         let url = Url::parse(&self.origin).map_err(|_| "后台服务地址无效")?;
@@ -210,6 +277,38 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_history_is_bounded_and_never_forwards_untrusted_fields() {
+        let root = std::env::temp_dir().join(format!("pilot-history-{}", rand::random::<u64>()));
+        use super::super::windows_privacy;
+        windows_privacy::create_directory(&root).unwrap();
+        windows_privacy::own_fixture(&root, true).unwrap();
+        let file = root.join("desktop-startup-status.json");
+        assert!(last_startup(&root).is_none());
+        let record = serde_json::json!({"schema":1, "phase":"publish", "state":"failed",
+            "reason":"descriptor-publication-failed", "os_code":5, "updated_at":1700000000000u64});
+        std::fs::write(&file, record.to_string()).unwrap();
+        windows_privacy::own_fixture(&file, false).unwrap();
+        let summary = last_startup(&root).unwrap();
+        assert_eq!(summary["osCode"], 5);
+        assert_eq!(summary["failed"], true);
+        assert_eq!(summary["phase"], "发布本机服务");
+        for field in ["reason", "phase", "state", "raw_error"] {
+            let mut bad = record.clone();
+            bad[field] = serde_json::json!("private-fixture");
+            assert!(startup_summary(bad.to_string().as_bytes()).is_none());
+        }
+        for invalid in [0, u64::MAX] {
+            let mut bad = record.clone();
+            bad["updated_at"] = invalid.into();
+            assert!(startup_summary(bad.to_string().as_bytes()).is_none());
+        }
+        std::fs::write(&file, format!("{record}{}", " ".repeat(4096))).unwrap();
+        assert!(last_startup(&root).is_none());
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn endpoint_validation_and_role_proofs() {
         let e = Endpoint {

@@ -235,6 +235,9 @@ pub async fn sample(config: &MetricsConfig) -> Result<MetricsSnapshot> {
     .await?;
     let totals = serde_json::from_slice::<DashboardTotals>(&body)
         .map_err(|_| anyhow!("invalid FRPS Dashboard statistics"))?;
+    // The overview plots the server totals. Optional V2 pages can take up
+    // to three more seconds and must not shift this point on the timeline.
+    let sampled_at = now_ms();
     let (proxies, warning) = match tokio::time::timeout(
         Duration::from_secs(3),
         crate::telemetry::dashboard_rows(config, &client),
@@ -249,7 +252,7 @@ pub async fn sample(config: &MetricsConfig) -> Result<MetricsSnapshot> {
     };
     Ok(MetricsSnapshot {
         source: "frps_dashboard",
-        sampled_at: now_ms(),
+        sampled_at,
         proxies,
         totals: Some(totals),
         warning,
@@ -654,6 +657,7 @@ go_goroutines 3
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
+                let mut details_requested_at = None;
                 for (path, code, body) in [
                     ("/metrics", status, "<html>dashboard</html>"),
                     (
@@ -661,6 +665,7 @@ go_goroutines 3
                         "200 OK",
                         r#"{"totalTrafficIn":1234,"totalTrafficOut":0,"curConns":2,"other":"sensitive"}"#,
                     ),
+                    ("/api/v2/proxies?page=1&pageSize=200", "404 Not Found", ""),
                 ] {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let mut request = Vec::new();
@@ -675,6 +680,11 @@ go_goroutines 3
                             .to_lowercase()
                             .contains("authorization: basic dxnlcjpzzwnyzxq=")
                     );
+                    if path.starts_with("/api/v2/") {
+                        details_requested_at = Some(now_ms());
+                        // Ensure the delayed reply falls in a later clock tick.
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
                     stream
                         .write_all(
                             format!("HTTP/1.1 {code}\r\nConnection: close\r\n\r\n{body}")
@@ -683,6 +693,7 @@ go_goroutines 3
                         .await
                         .unwrap();
                 }
+                details_requested_at.unwrap()
             });
             let config = MetricsConfig {
                 server_url: format!("http://{addr}/metrics"),
@@ -692,12 +703,17 @@ go_goroutines 3
             let result = sample(&config).await.unwrap();
             assert_eq!(result.source, "frps_dashboard");
             assert!(result.proxies.is_empty());
+            assert!(result.warning.is_some());
+            let details_requested_at = tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(result.sampled_at <= details_requested_at);
             let json = serde_json::to_value(result).unwrap();
             assert_eq!(
                 json["totals"],
                 serde_json::json!({"traffic_in_bytes":1234,"traffic_out_bytes":0,"current_connections":2})
             );
-            server.await.unwrap();
         }
         for invalid in [
             r#"{}"#,

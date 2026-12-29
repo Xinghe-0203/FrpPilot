@@ -128,6 +128,7 @@ const settingsTabs = [
   ["about", "关于", Info],
 ] as const;
 type EditorSelection={id?:string;input:Input;focusProxy?:string;revision?:string};
+type LogSnapshot = { id: string; refresh: number; rows: Log[]; error?: string };
 const StableProfileEditor=React.memo(ProfileEditor);
 const LogLine=React.memo(function LogLine({timestamp,level,message}:Log){
   return (
@@ -192,8 +193,7 @@ function App() {
       run: () => Promise<void>;
     } | null>(null),
     [selectedLog, setSelectedLog] = useState(""),
-    [logs, setLogs] = useState<Log[]>([]),
-    [logError, setLogError] = useState(""),
+    [logSnapshot, setLogSnapshot] = useState<LogSnapshot | null>(null),
     [logSearch, setLogSearch] = useState(""),
     [logLevel, setLogLevel] = useState("all"),
     [logRefresh,setLogRefresh] = useState(0),
@@ -248,8 +248,14 @@ function App() {
     signal?: AbortSignal;
   } | null>(null);
   const lastVersionStatus = useRef("");
-  const lastLogRead=useRef({id:"",refresh:-1});
-  const currentLog=useRef(selectedLog);currentLog.current=selectedLog;
+  const logTarget = session?.authenticated && page === "logs" ? selectedLog : "";
+  const logView = logSnapshot?.id === logTarget ? logSnapshot : null;
+  // A paused manual refresh is fulfilled only by a completed read. If the
+  // window hides mid-request, restore that read without starting a poll loop.
+  const readLogs = !!logTarget && foreground && (!logPaused || logView?.refresh !== logRefresh);
+  const logFlight = useRef<AbortController | null>(null);
+  const currentLog = useRef(logTarget);
+  React.useLayoutEffect(() => { currentLog.current = logTarget; }, [logTarget]);
   const navToggle = useRef<HTMLButtonElement>(null),
     navClose = useRef<HTMLButtonElement>(null),
     logBox = useRef<HTMLDivElement>(null);
@@ -343,7 +349,7 @@ function App() {
     setToken();setSession({authenticated:false,setup_required:false});
     setProfiles([]);setRuntime([]);setInstalled([]);setCatalogLoaded(false);
     setCatalogError("");setHealth(null);lastVersionStatus.current="";setVersionProblems(null);setProblemError("");setProblemBusy(false);
-    setServer(null);setView(null);setLogs([]);setLogError("");
+    setServer(null);setView(null);logFlight.current?.abort();setLogSnapshot(null);
     setTelemetrySettings(null);setTelemetrySettingsError("");
     // Never resurrect plaintext configuration, password fields or stale confirmations
     // from a previous login when a new session starts.
@@ -591,52 +597,54 @@ function App() {
     }
   }, [page, session?.authenticated]);
   useEffect(() => {
-    if (!session?.authenticated || page !== "logs" || !selectedLog) {
-      setLogs([]);lastLogRead.current={id:"",refresh:-1};
+    if (!logTarget) {
+      setLogSnapshot(null);
       return;
     }
-    if(!foreground)return;
-    const previous=lastLogRead.current;
-    if(previous.id!==selectedLog){setLogs([]);setLogError("");}
-    if(logPaused&&previous.id===selectedLog&&previous.refresh===logRefresh)return;
-    lastLogRead.current={id:selectedLog,refresh:logRefresh};
+    if (!readLogs) return;
     const ctrl = new AbortController();
+    logFlight.current = ctrl;
     let timer: ReturnType<typeof setTimeout>;
     const run = async () => {
       try {
         const v = await api<Log[]>(
-          "/profiles/" + enc(selectedLog) + "/logs",
+          "/profiles/" + enc(logTarget) + "/logs",
           "GET",
           undefined,
           ctrl.signal,
         );
-        if (!ctrl.signal.aborted) {
-          const next = v.slice(-300).map(line => ({ ...line, level: logSeverity(line) }));
-          // Compare bounded fields directly instead of allocating and comparing
-          // two copies of the full log buffer on every poll.
-          setLogs(old => old.length === next.length && old.every((line, i) =>
-            line.timestamp === next[i].timestamp && line.level === next[i].level &&
-            line.message === next[i].message) ? old : next);
-          setLogError("");
+        if (ctrl.signal.aborted) return;
+        const next = Array.isArray(v) && v.length > 300 ? v.slice(-300) : v;
+        if (!Array.isArray(next) || next.some(line => !Number.isFinite(line?.timestamp) ||
+            typeof line.level !== "string" || typeof line.message !== "string")) {
+          throw Error("日志响应格式异常，请刷新后重试。");
         }
+        // Compare raw fields before severity detection and row allocation.
+        setLogSnapshot(old => {
+          const same = old?.id === logTarget && old.rows.length === next.length &&
+            old.rows.every((line, i) => line.timestamp === next[i].timestamp &&
+              line.level === next[i].level && line.message === next[i].message);
+          if (same && old.refresh === logRefresh && !old.error) return old;
+          return {id: logTarget, refresh: logRefresh, rows: same ? old.rows : next};
+        });
       } catch (e) {
-        if (!ctrl.signal.aborted&&!unauthorized(e)) setLogError(String(e));
+        if (!ctrl.signal.aborted && !unauthorized(e)) {
+          setLogSnapshot(old => ({id: logTarget, refresh: logRefresh,
+            rows: old?.id === logTarget ? old.rows : [], error: redactDiagnostic(String(e))}));
+        }
       }
       if (!ctrl.signal.aborted && !logPaused) timer = setTimeout(run, 2500);
     };
     void run();
     return () => {
       ctrl.abort();
+      logFlight.current = null;
       clearTimeout(timer);
     };
-  }, [page, selectedLog, session?.authenticated, logPaused,logRefresh,foreground]);
+  }, [logTarget, readLogs, logPaused, logRefresh]);
   useEffect(() => {
     localStorage.setItem("metricsInterval", String(sampling));
   }, [sampling]);
-  useEffect(() => {
-    if (logFollow && logBox.current)
-      logBox.current.scrollTop = logBox.current.scrollHeight;
-  }, [logs, logFollow]);
   useEffect(() => {
     if (!menu) return;
     navClose.current?.focus();
@@ -854,11 +862,17 @@ function App() {
   const [profileRevision,setProfileRevision]=useState(0);
   const selectedProfile=workspaceProfile;
   const detailOutsidePage=!!selectedProfile&&!visibleProfiles.some(p=>p.id===selectedProfile.id);
+  const logs = useMemo(() => logView?.rows.map(line => ({
+    ...line, level: logSeverity(line),
+  })) ?? [], [logView?.rows]);
   const visibleLogs = useMemo(() => {
     const search = logSearch.trim().toLowerCase();
     return logs.filter(l => (logLevel === "all" || l.level === logLevel) &&
       (!search || l.level.includes(search) || l.message.toLowerCase().includes(search)));
   }, [logs, logLevel, logSearch]);
+  React.useLayoutEffect(() => {
+    if (logFollow && logBox.current) logBox.current.scrollTop = logBox.current.scrollHeight;
+  }, [visibleLogs, logFollow]);
   const availableLevels = useMemo(() => {
     const levels = new Set(logs.map(l => l.level));
     if (logLevel !== "all") levels.add(logLevel);
@@ -896,6 +910,17 @@ function App() {
   const saveEditor=useCallback(async(v:Input)=>{
     if(editor)await saveEditorRef.current(editor,v);
   },[editor]);
+  const clearLogs = () => {
+    if (!logTarget || !window.confirm("清空当前客户端的日志缓冲区？")) return;
+    const epoch = authEpoch.current;
+    void action("clear-logs", async () => {
+      await api("/profiles/" + enc(logTarget) + "/logs/clear", "POST");
+      if (epoch !== authEpoch.current || currentLog.current !== logTarget) return;
+      logFlight.current?.abort();
+      setLogSnapshot(null);
+      setLogRefresh(x => x + 1);
+    }, "当前客户端日志已清空");
+  };
   const copyOrSaveLogs = async (save: boolean) => {
     try {
       const text = safeLogText(visibleLogs);
@@ -2070,7 +2095,6 @@ function App() {
                     value={selectedLog}
                     onChange={(e) => {
                       setSelectedLog(e.target.value);
-                      setLogs([]);
                       setLogPaused(false);
                       setLogLevel("all");
                     }}
@@ -2110,7 +2134,7 @@ function App() {
                     <strong>跟随最新日志</strong>
                   </label>
                   <Button disabled={!selectedLog} onClick={()=>setLogRefresh(x=>x+1)}>立即刷新</Button>
-                  <Button kind="danger" disabled={!selectedLog||!!working} onClick={()=>{if(!window.confirm("清空当前客户端的日志缓冲区？"))return;void action("clear-logs",async()=>{const id=selectedLog;await api("/profiles/"+enc(id)+"/logs/clear","POST");if(currentLog.current===id){setLogs([]);setLogRefresh(x=>x+1)}},"当前客户端日志已清空")}}>清空日志</Button>
+                  <Button kind="danger" disabled={!selectedLog||!!working} onClick={clearLogs}>清空日志</Button>
                   <Button
                     kind={logPaused ? "primary" : ""}
                     onClick={() => setLogPaused(!logPaused)}
@@ -2119,7 +2143,7 @@ function App() {
                   </Button>
                 </div>
               </div>
-              {logError && <div className="banner error">{logError}</div>}
+              {logView?.error && <div className="banner error">{logView.error}</div>}
               <div
                 ref={logBox}
                 className="log-box"
@@ -2131,7 +2155,8 @@ function App() {
                   logRows
                 ) : (
                   <span className="muted">
-                    {logs.length ? "没有匹配的日志记录。" : "没有日志记录。"}
+                    {logs.length ? "没有匹配的日志记录。" : !logTarget ? "请选择客户端。" :
+                      !logView ? "正在读取日志…" : logView.error ? "暂时无法读取日志。" : "没有日志记录。"}
                   </span>
                 )}
               </div>

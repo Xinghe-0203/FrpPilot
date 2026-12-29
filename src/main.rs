@@ -1563,10 +1563,12 @@ impl ShutdownSignals {
     fn register() -> Result<Self> {
         #[cfg(unix)]
         {
-            use tokio::signal::unix::{signal, SignalKind};
+            use tokio::signal::unix::{SignalKind, signal};
             Ok(Self {
-                terminate: signal(SignalKind::terminate()).context("Install TERM shutdown handler")?,
-                interrupt: signal(SignalKind::interrupt()).context("Install INT shutdown handler")?,
+                terminate: signal(SignalKind::terminate())
+                    .context("Install TERM shutdown handler")?,
+                interrupt: signal(SignalKind::interrupt())
+                    .context("Install INT shutdown handler")?,
             })
         }
         #[cfg(not(unix))]
@@ -1591,18 +1593,28 @@ impl ShutdownSignals {
                     }
                     // Even a refused issuance must resolve the exact private
                     // request, so the parent can retry explicitly later.
-                    let token = auth.issue_desktop_bootstrap().unwrap_or_else(|_| "ERROR".to_owned());
+                    let token = auth
+                        .issue_desktop_bootstrap()
+                        .unwrap_or_else(|_| "ERROR".to_owned());
                     let mut stdout = std::io::stdout().lock();
                     // A failed reply path is not a shutdown request.
                     // Continue until the actual inherited input reaches EOF.
-                    let _ = writeln!(stdout, "FRP_PILOT_RECONNECT {} {token}", std::str::from_utf8(&nonce).expect("checked ASCII")).and_then(|_| stdout.flush());
+                    let _ = writeln!(
+                        stdout,
+                        "FRP_PILOT_RECONNECT {} {token}",
+                        std::str::from_utf8(&nonce).expect("checked ASCII")
+                    )
+                    .and_then(|_| stdout.flush());
                 }
                 let _ = tx.send(());
             });
         }
         #[cfg(unix)]
         {
-            let Self { mut terminate, mut interrupt } = self;
+            let Self {
+                mut terminate,
+                mut interrupt,
+            } = self;
             tokio::select! {_=terminate.recv()=>{},_=interrupt.recv()=>{},_=rx,if desktop=>{}}
         }
         #[cfg(not(unix))]
@@ -1644,16 +1656,23 @@ impl Drop for OwnedUnixSocket {
     fn drop(&mut self) {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         match fs::symlink_metadata(&self.path) {
-            Ok(meta) if meta.file_type().is_socket() && meta.uid() == self.uid
-                && meta.dev() == self.device && meta.ino() == self.inode =>
+            Ok(meta)
+                if meta.file_type().is_socket()
+                    && meta.uid() == self.uid
+                    && meta.dev() == self.device
+                    && meta.ino() == self.inode =>
             {
                 if let Err(error) = fs::remove_file(&self.path) {
                     tracing::warn!(%error, "Could not remove owned Unix socket; manual inspection may be needed");
                 }
             }
-            Ok(_) => tracing::warn!("Unix socket pathname identity changed; leaving replacement untouched"),
+            Ok(_) => tracing::warn!(
+                "Unix socket pathname identity changed; leaving replacement untouched"
+            ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(%error, "Could not verify Unix socket pathname identity; leaving it untouched"),
+            Err(error) => {
+                tracing::warn!(%error, "Could not verify Unix socket pathname identity; leaving it untouched")
+            }
         }
     }
 }
@@ -1870,6 +1889,9 @@ async fn run(args: Args) -> Result<()> {
     // If stopped during private initialization, don't publish a listener or
     // start background work. No owned clients have been started yet.
     if *a.shutdown.borrow() {
+        if let Some(status) = boot_status.as_mut() {
+            status.finish(true, None);
+        }
         return Ok(());
     }
     let background;

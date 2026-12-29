@@ -2957,6 +2957,18 @@ body,
 :root[data-desktop-frame="true"] .shell { min-height: calc(100vh - 36px); }
 :root[data-desktop-frame="true"] .sidebar { top: 46px; height: calc(100vh - 56px); }
 .startup-settings { margin-top: 16px; scroll-margin-top: 48px; }
+.startup-owner {
+  display: flex; align-items: flex-start; gap: 10px; margin-top: 14px; padding: 12px 14px;
+  background: var(--accent); border-radius: 12px; overflow-wrap: anywhere;
+}
+.startup-owner > svg { flex: none; margin-top: 2px; color: var(--primary); }
+.startup-owner strong { font-size: 13px; }
+.startup-owner p, .startup-history p { margin: 4px 0 0; }
+.startup-history { margin: 10px 0; overflow-wrap: anywhere; }
+.startup-history summary { cursor: pointer; color: var(--primary); }
+.startup-history summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+.startup-history time { display: inline-block; color: var(--muted); font-variant-numeric: tabular-nums; }
+.startup-history .history-error { color: var(--danger); font-weight: 600; }
 .traffic-heading { flex-wrap: wrap; align-items: center; }
 .traffic-heading .small { overflow-wrap: anywhere; }
 .monitor-switch { display: flex; gap: 2px; padding: 3px; border: 1px solid var(--border); background: var(--surface); border-radius: 18px; }

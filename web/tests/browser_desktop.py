@@ -8,17 +8,20 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from playwright.sync_api import sync_playwright, expect
 import browser_fixture as fixture
+from browser_fixture import FixtureServer
 
 
 BRIDGE = r"""
 (() => {
   let state = {
     platform: 'windows',
+    manager: {kind:'desktop'},
     login: {supported:true,enabled:false},
     boot: {supported:true,enabled:false,registered:false,running:false,state:'missing',requiresElevation:true},
     busy:false
   };
   window.__fixtureBoot = changes => Object.assign(state.boot, changes);
+  window.__fixtureManager = manager => {state.manager=manager};
   window.__FRP_PILOT_DESKTOP__ = {
     platform:'windows', customTitlebar:true,
     request: async (action, payload) => {
@@ -80,13 +83,6 @@ BRIDGE = r"""
 """
 
 
-class FixtureServer(fixture.ThreadingHTTPServer):
-    def handle_error(self, request, client_address):
-        # Cancelling stale reads is expected browser behavior, including reload.
-        if not isinstance(sys.exception(), (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):
-            super().handle_error(request, client_address)
-
-
 def exercise_boot_check(native, startup, verify):
     """Use only the in-page task fixture, including signed Windows HRESULTs."""
     refresh = startup.get_by_role("button", name="刷新状态")
@@ -132,10 +128,38 @@ def exercise_boot_check(native, startup, verify):
     expect(result).to_contain_text("任务身份验证通过")
     expect(result).to_contain_text("仍需重启")
     expect(facts).to_contain_text("正常结束")
+    # A past independent manager record and the task's latest result cannot
+    # override current ownership. Identity verification can overwrite the
+    # task result without changing the reason the desktop took over.
+    native.evaluate("""() => {
+        window.__fixtureManager({kind:'desktop',recoveryResult:'0xC0000142'});
+        window.__fixtureBoot({history:{updatedAt:1700000000000,phase:'发布本机服务',
+          result:'身份文件写入失败',failed:true,osCode:5}});
+    }""")
+    refresh.click()
+    owner = startup.get_by_role("region", name="当前管理方式")
+    expect(owner).to_contain_text("桌面程序已接管连接")
+    expect(owner).to_contain_text("0xC0000142")
+    history = startup.locator(".startup-history")
+    history.locator("summary").click()
+    expect(history).to_contain_text("系统错误码 5")
+    expect(history).to_contain_text("发布本机服务")
+    verify.click()
+    expect(result).to_contain_text("任务身份验证通过")
+    expect(owner).to_contain_text("0xC0000142")
+    expect(facts).to_contain_text("0x00000000")
     native.set_viewport_size({"width": 320, "height": 760})
     assert native.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Windows settings overflow at 320px"
     native.set_viewport_size({"width": 1280, "height": 820})
+    native.evaluate("""window.__fixtureManager({kind:'background'});
+        window.__fixtureBoot({history:null})""")
     refresh.click()
+    expect(owner).to_contain_text("独立后台正在管理连接")
+    expect(history).to_have_count(0)
+    expect(verify).to_have_count(0)
+    native.evaluate("window.__fixtureManager({kind:'desktop'})")
+    refresh.click()
+    expect(owner).to_contain_text("桌面程序正在管理连接")
     expect(result).to_have_count(0)
 
     # A newer failed run can leave the registration idle again. Do not show

@@ -44,6 +44,10 @@ struct Backend {
     identity: Arc<()>,
     #[cfg(windows)]
     background: Option<windows_background::Endpoint>,
+    // Keep the cause of this session's fallback even when a later identity
+    // test overwrites Task Scheduler's LastTaskResult.
+    #[cfg(windows)]
+    recovery_result: Option<i64>,
 }
 // Keep the outer bound comfortably above the daemon's bounded HTTP drain and
 // parallel child cleanup. A second quit request never shortens this interval.
@@ -1584,6 +1588,8 @@ fn launch(data_dir: &Path, smoke_test: bool) -> Result<(Backend, Url), Box<dyn s
         identity: Arc::new(()),
         #[cfg(windows)]
         background: None,
+        #[cfg(windows)]
+        recovery_result: None,
     };
     let diagnostics = Arc::new(Mutex::new(VecDeque::<String>::new()));
     let stderr_buffer = diagnostics.clone();
@@ -1650,6 +1656,7 @@ fn background_backend(endpoint: windows_background::Endpoint) -> Backend {
         origin: None,
         identity: Arc::new(()),
         background: Some(endpoint),
+        recovery_result: None,
     }
 }
 
@@ -1753,7 +1760,10 @@ fn launch_or_attach(
         let recover = |code| {
             // launch() goes through the same exclusive service lock. It cannot
             // duplicate an instance that won a race after the last snapshot.
-            let result = launch(root, false);
+            let mut result = launch(root, false);
+            if let Ok((backend, _)) = &mut result {
+                backend.recovery_result = Some(code);
+            }
             recovery_notice(code, result.is_ok());
             result
         };

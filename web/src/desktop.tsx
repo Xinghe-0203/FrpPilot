@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowDownToLine, FolderOpen, Maximize2, Minus, Network, RefreshCw, Settings, X } from "lucide-react";
+import { ArrowDownToLine, FolderOpen, Maximize2, Minus, Monitor, Network, RefreshCw, Server, Settings, X } from "lucide-react";
 import { Badge, Button, Card, Modal } from "./components";
 import { redactDiagnostic } from "./operations";
 import type { Profile } from "./api";
 
 export type StartupState = {
   platform: string;
+  manager?: { kind: "desktop" | "background"; recoveryResult?: string | null } | null;
   login: { supported: boolean; enabled: boolean; registered?: boolean; blockedByWindows?: boolean; error?: string };
   boot: {
     supported: boolean;
@@ -14,6 +15,7 @@ export type StartupState = {
     running: boolean;
     state: string;
     lastResult?: string;
+    history?: { updatedAt: number; phase: string; result: string; failed: boolean; osCode: number | null } | null;
     error?: string;
     requiresElevation: boolean;
   };
@@ -71,8 +73,44 @@ const windowsBootResults: Partial<Record<number, [string, string?]>> = {
 
 function canTestBoot(state?: StartupState | null) {
   const boot = state?.boot;
-  return state?.platform === "windows" && boot?.supported && boot.registered &&
+  // Older launchers did not send manager information and still enforce
+  // eligibility natively. A known independent or uncertain owner cannot test.
+  return state?.platform === "windows" && (state.manager === undefined || state.manager?.kind === "desktop") &&
+    boot?.supported && boot.registered &&
     boot.enabled && !boot.running && boot.state === "ready" && !boot.error;
+}
+
+function ManagerStatus({ manager }: { manager: StartupState["manager"] }) {
+  if (manager === undefined) return null;
+  if (!manager) return <p className="small muted">当前管理方式尚未确认，请刷新状态后再退出程序。</p>;
+  const independent = manager.kind === "background";
+  const fallback = !independent && manager.recoveryResult && /^0x[\da-f]{8}$/i.test(manager.recoveryResult)
+    ? manager.recoveryResult : null;
+  const Icon = independent ? Server : Monitor;
+  return <section className="startup-owner" aria-label="当前管理方式">
+    <Icon size={17} aria-hidden="true" />
+    <div>
+      <strong>{independent ? "独立后台正在管理连接" : fallback ? "桌面程序已接管连接" : "桌面程序正在管理连接"}</strong>
+      <p className="small muted">
+        {fallback && <>本次接管时的任务结果为 <code>{fallback}</code>。</>}
+        {independent ? "退出桌面后，独立后台会继续运行。" : "从托盘退出程序会停止连接。关闭窗口或隐藏到托盘可保持连接。"}
+      </p>
+    </div>
+  </section>;
+}
+
+function BackgroundHistory({ record }: { record: StartupState["boot"]["history"] }) {
+  if (!record || !Number.isSafeInteger(record.updatedAt) || record.updatedAt <= 0) return null;
+  const at = new Date(record.updatedAt);
+  if (!Number.isFinite(at.valueOf())) return null;
+  return <details className="startup-history small">
+    <summary>
+      独立后台最近记录 · <span className={record.failed ? "history-error" : ""}>{record.result}</span>
+      {" "}<time dateTime={at.toISOString()}>{at.toLocaleString("zh-CN", { hour12: false })}</time>
+    </summary>
+    <p>记录阶段为{record.phase}{record.osCode != null && <>，系统错误码 <code>{record.osCode}</code></>}。</p>
+    <p className="muted">这里保留上次后台写入的状态。验证任务身份不会更新此记录，服务就绪也无法证明登录前已成功转发。</p>
+  </details>;
 }
 
 // HRESULTs may be signed i32 values. Don't turn malformed results into exit 0.
@@ -304,6 +342,7 @@ export function StartupPanel({ active, profiles, saving, onAutoStart }: {
       {!state && !error && <p className="small muted" role="status">正在读取系统启动状态…</p>}
       {error && <p className="banner error" role="alert">{error}</p>}
       {notice && <p className="banner success" role="status">{notice}</p>}
+      {windows && state && <ManagerStatus manager={state.manager} />}
       {profiles.length > 0 && <section className="startup-option" aria-label="随服务启动的连接">
         <div className="startup-option-heading"><h3>随服务启动的连接</h3>
           <Badge kind={autoCount ? "good" : "warn"}>已选 {autoCount} / {profiles.length}</Badge>
@@ -354,7 +393,7 @@ export function StartupPanel({ active, profiles, saving, onAutoStart }: {
               : queued ? "已启用 · 排队中" : taskRunning ? "任务运行中" : "已启用 · 任务未运行"}
           </Badge></div>
         <p className="small muted">{windows ? (state.boot.registered
-          ? "Windows 计划任务负责在用户登录前启动独立后台。登录后桌面连接正常，也可能是桌面程序接管了服务。"
+          ? "Windows 计划任务负责在用户登录前启动独立后台。登记变更在下次启动时生效。"
           : "需要在无人登录时保持连接，可用 Windows 计划任务启动独立后台。首次登记须经管理员授权，并在系统凭据窗口输入 Windows 账户密码，不能使用 PIN。密码由 Windows 计划任务保管。")
           : "由本机后台服务在系统启动时运行，服务权限和生命周期由当前系统管理。"}</p>
         {bootStateKnown && <dl className="startup-facts">
@@ -364,6 +403,7 @@ export function StartupPanel({ active, profiles, saving, onAutoStart }: {
             {diagnosis ? <><span>{diagnosis[0]}</span> <code>{bootResult}</code></> : bootResult || "暂无记录"}
           </dd></div>
         </dl>}
+        {bootStateKnown && state.boot.registered && <BackgroundHistory record={state.boot.history} />}
         {showLastHint &&
           <p className="small muted">{diagnosis?.[1] || "请在 Windows 任务计划程序中查看任务历史记录，核对上次运行时间和结果码。"}</p>}
         {state.boot.error && <p className="banner error">{state.boot.error}</p>}

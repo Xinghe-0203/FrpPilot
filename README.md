@@ -14,7 +14,7 @@ FRP Pilot 使用官方 [frpc](https://github.com/fatedier/frp) 执行转发，�
 
 已发布的 [v1.0.4](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.4) 改进了 Windows 登录前降权启动、任务验证和登录后接管。下载时请核对同一版本的安装包与 `SHA256SUMS`。Windows 登录前冷启动及 NAS 网关兼容性需要在对应实机验证。
 
-本分支在 v1.0.4 之后继续修复后台延迟启动失败、frpc 恢复中断和监控数据错用。总览会按当前查看的流量来源采样。以上后续改动尚未包含在 v1.0.4 安装包中。
+本分支在 v1.0.4 之后继续修复后台延迟启动失败、frpc 恢复中断和监控数据错用。Windows 启动面板会显示当前由谁管理连接，以及上次独立后台运行记录。总览根据当前查看的流量来源采样，日志页可在暂停时单次刷新。以上后续改动尚未包含在 v1.0.4 安装包中。
 
 ![运行概览](docs/screenshots/overview.png)
 
