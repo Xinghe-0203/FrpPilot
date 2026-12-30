@@ -7,6 +7,10 @@
 - Windows x64 的 v1.0.0 到 v1.0.4 在临时数据目录中分别检测并下载了 v1.0.5，核对了 20,170,912 字节的安装包及 SHA-256。v1.0.0 按当时的会话接口验证。检测结果可缓存 5 分钟，保存后需手动运行安装器。
 - [独立升级测试](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52578252075) 在 Windows 和 Linux 的 x64、ARM64 环境依次安装了 v1.0.4 和 v1.0.5。Windows 验证桌面启动、管理进程替换和用户目录标记保留。Linux 验证桌面启动和 Web 服务健康检查。未进行无人登录冷启动或实际 NAS 网关验收。
 
+### Linux、Web 与飞牛 FPK 云端验收
+
+根据 Dot 于 2026-12-30 提供的[云端验收摘要](cloud-qualification-v1.0.5.md)，独立 Debian 13 x64 虚拟机补测通过了 Web 用户服务重启恢复和 FPK 私有 Unix 套接字。桌面测试退出码均为 0，但仍须核查两条 WebKit 退出诊断。ARM64 用户态仿真、同提交的 GitHub 原生测试与 fnOS 真机验收分开记录。以下历史记录中的旧版数据不应用于推断 v1.0.5 或后续版本的性能。
+
 ## v1.0.4 与后续修复
 
 发布提交 [b40b9be](https://github.com/Xinghe-0203/FrpPilot/commit/b40b9bef1d912ebe8e833d23747fa164be0a5b3c) 通过了[四平台原生构建](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52443879841)、[依赖审计](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52443879805)和[发布附件核验](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52446253428)。发布流程按预发行生成附件。下载页的 Latest 标记不代表已完成无人登录时的冷启动验收。

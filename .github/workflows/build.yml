@@ -134,6 +134,16 @@ jobs:
           tar -xOf "baseline-out/FRP-Pilot-web-linux-$ARCH.tar.gz" ./frp-pilot > target/release/frp-pilot
           chmod 0755 target/release/frp-pilot
           python packaging/check_runtime.py target/release/frp-pilot
+      - name: Verify native WebKit shutdown in a clean Debian 13 container
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --init --env ARCH="${{ matrix.arch }}" \
+            --mount "type=bind,source=$PWD/baseline-out,target=/packages,readonly" \
+            --mount "type=bind,source=$PWD/tests,target=/checks,readonly" \
+            --mount "type=bind,source=$PWD/packaging/linux,target=/scripts,readonly" \
+            debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 bash /scripts/debian13-webkit.sh
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # official v4
         with:
           node-version: '24'

@@ -9,7 +9,7 @@ if len(sys.argv)>1:f.ROOT=f.Path(sys.argv[1]).resolve()
 f.desktop_mode=True
 for i in range(128):
  p={'id':f'profile-{i}','name':f'Profile {i}','version':'0.72.1','enabled':True,'auto_start':False,'server_addr':'127.0.0.1','server_port':7000,'protocol':'tcp','auth_method':'token','proxy_count':1,'proxy_types':['tcp']};f.bump(p);f.profiles.append(p)
- f.runtime[p['id']]={'profile_id':p['id'],'state':'running','process_ready':True,'connection_state':'connected','pid':1000+i}
+ f.runtime[p['id']]={'profile_id':p['id'],'state':'running','process_ready':True,'connection_state':'connected','pid':1000+i,'started_at':1700000000+i}
 server=f.ThreadingHTTPServer(('127.0.0.1',0),f.Handler);threading.Thread(target=server.serve_forever,daemon=True).start()
 with sync_playwright() as p:
  b=p.chromium.launch(executable_path=os.environ['CHROMIUM'],args=['--no-sandbox'])
@@ -30,6 +30,9 @@ with sync_playwright() as p:
  page.route('**/api/v1/profiles/*/logs',lambda route:route.fulfill(status=200,json=logs))
  page.goto(f'http://127.0.0.1:{server.server_port}/')
  expect(page.get_by_text('服务已连接',exact=True)).to_be_visible()
+ # A failed optional telemetry request must not silently make this benchmark cheaper.
+ telemetry=page.request.get(f'http://127.0.0.1:{server.server_port}/api/v1/telemetry/local')
+ assert telemetry.ok and len(telemetry.json()['profiles'])==len(f.profiles)
  page.get_by_role('button',name='运行日志').click()
  expect(page.locator('.log-line')).to_have_count(300)
  assert 'synthetic-secret' not in page.locator('.log-box').inner_text()

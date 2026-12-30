@@ -138,6 +138,36 @@ fn handle_window_close<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     });
 }
 
+// Linux WebKit must release its views while GTK is still dispatching events.
+// Run only on the shutdown worker. A regular close request is intercepted by
+// the dashboard and would minimize the window instead of releasing its view.
+#[cfg(target_os = "linux")]
+fn drain_linux_views<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for view in app.webview_windows().into_values() {
+        if view.destroy().is_err() && app.get_webview_window(view.label()).is_some() {
+            return false;
+        }
+    }
+    while !app.webview_windows().is_empty() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Tauri removes the managed window during the Destroyed callback. Wait
+    // for that dispatch to unwind before letting the exit request overtake it.
+    let (tx, rx) = mpsc::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(());
+    })
+    .is_ok()
+        && rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+        && app.webview_windows().is_empty()
+}
+
 fn request_shutdown_with_code<R: tauri::Runtime>(app: &tauri::AppHandle<R>, code: i32) {
     let closing = app.state::<ShutdownState>();
     if closing
@@ -175,6 +205,13 @@ fn request_shutdown_with_code<R: tauri::Runtime>(app: &tauri::AppHandle<R>, code
         {
             thread::sleep(Duration::from_millis(50));
         }
+        #[cfg(target_os = "linux")]
+        let drained = drain_linux_views(&app);
+        #[cfg(not(target_os = "linux"))]
+        let drained = true;
+        if !drained {
+            eprintln!("Linux WebView shutdown was not confirmed before the deadline");
+        }
         let backend = app.state::<Mutex<Option<Backend>>>().lock().unwrap().take();
         let startup_finished = !app
             .state::<ShutdownState>()
@@ -186,7 +223,7 @@ fn request_shutdown_with_code<R: tauri::Runtime>(app: &tauri::AppHandle<R>, code
         app.state::<ShutdownState>()
             .phase
             .store(2, Ordering::Release);
-        app.exit(if clean { code } else { 5 });
+        app.exit(if clean && drained { code } else { 5 });
     });
 }
 
@@ -2408,9 +2445,15 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("unable to start desktop runtime");
     app.run(|app, event| match event {
-        RunEvent::ExitRequested { api, .. } => {
+        RunEvent::ExitRequested { api, code, .. } => {
             let closing = app.state::<ShutdownState>();
             let phase = closing.phase.load(Ordering::Acquire);
+            // Destroying the final GTK window also requests an implicit exit.
+            // Only the worker's explicit exit may report the cleanup result.
+            if cfg!(target_os = "linux") && phase != 0 && code.is_none() {
+                api.prevent_exit();
+                return;
+            }
             if phase == 0
                 && (closing.recovering.load(Ordering::Acquire)
                     || closing.boot_transition.load(Ordering::Acquire))

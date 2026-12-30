@@ -37,6 +37,14 @@ deb=$(find desktop/target/release/bundle/deb -type f -name '*.deb')
 [[ -f "$deb" ]]
 [[ "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)" ]]
 apt-get install -y "$PWD/$deb"
+package=$(dpkg-deb -f "$deb" Package)
+launcher=$(dpkg -L "$package" | grep -E '/applications/[^/]+\.desktop$')
+# Verify package-manager and desktop-menu metadata in the installed artifact.
+test -n "$launcher" && test -f "$launcher"
+description=$(dpkg-deb -f "$deb" Description)
+test -n "$description" && [[ "$description" != *'(none)'* ]]
+grep -Eq '^Categories=([^;]+;)*Utility;' "$launcher"
+grep -Fxq 'Exec=frp-pilot-desktop' "$launcher"
 cmp target/release/frp-pilot /usr/bin/frp-pilot
 license_path=$(dpkg -L "$(dpkg-deb -f "$deb" Package)" | grep '/FRP-LICENSE.txt$')
 [[ -f "$license_path" ]]
