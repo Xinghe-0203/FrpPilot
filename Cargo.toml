@@ -1,6 +1,6 @@
 [package]
 name = "frp-pilot"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2024"
 license = "MIT"
 description = "Native FRP control plane for Windows, Linux and NAS"
