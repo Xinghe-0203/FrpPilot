@@ -27,7 +27,7 @@ FRP Pilot 使用官方 [frpc](https://github.com/fatedier/frp) 执行转发，�
 | Linux 服务器 | 浏览器登录，保留密码管理 | systemd 用户服务，可由管理员启用 lingering | 独立 Web 服务归档，不依赖图形组件 |
 | 飞牛 fnOS（开发测试） | 计划通过 NAS 应用入口访问，保留 Web 登录 | 提供包生命周期脚本和私有 Unix 套接字 | x86 与 ARM 未签名 FPK 仅供隔离测试，尚未正式发布 |
 
-[v1.0.5 云端验收记录](docs/cloud-qualification-v1.0.5.md) 说明了各平台的实测范围。在 Debian 13 x64 虚拟机中，Web 服务随系统重启恢复，桌面三项测试通过，但退出时出现两条 WebKit 诊断。ARM64 的云端测试使用 QEMU。飞牛仍需验证真实应用中心、统一网关和签名。
+[v1.0.5 云端验收记录](docs/cloud-qualification-v1.0.5.md) 说明了各平台的实测范围。Debian 13 x64 虚拟机中的 Web 服务随系统重启恢复，桌面测试退出时出现两条 WebKit 诊断。开发分支随后调整了退出顺序，在 Debian 13 x64 和 ARM64 容器中各复测 5 次，均未发现残留进程或新监听端口。原版在 x64 容器中也未复现该问题，详见[回归记录](docs/verification.md)。飞牛仍需验证真实应用中心、统一网关和签名。
 
 业务功能共用，系统集成按平台适配。桌面端的自动认证来自本机启动器的私密握手；用普通浏览器打开服务端口仍需要登录。不会因为请求来自 `localhost` 就允许匿名管理。
 

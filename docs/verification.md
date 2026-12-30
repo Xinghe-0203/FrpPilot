@@ -1,5 +1,34 @@
 # 功能验收矩阵
 
+## v1.0.5 之后的隔离回归
+
+以下结果属于开发分支。正式版安装包、版本标签和用户机器上的安装未变更。
+
+- 以 `cef51aa` 为基线，先验证 [`ddbe3f1` 的四个平台](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52684701719)，再合入 Dot 提供的两个补丁。三个目标文件应用前、后的 Git 对象短哈希均与补丁一致。原始归档未能读取，云端虚拟机数据引用 Dot 的[验收摘要](cloud-qualification-v1.0.5.md)。
+- Windows x64 隔离测试通过 117 项常规后端测试及 4 项单独运行的真实 FRP 回环测试。桌面 Rust 23 项、原生桥接 6 项、前端 14 项、打包和校验工具 17 项分别通过。另用临时数据目录验证后台就绪、单实例、会话重连和认证关停。未触发正式计划任务。
+- Chromium 使用编译后的页面和临时管理服务验证登录、创建、编辑回读、主题及删除。合成测试覆盖取消与重试、配置草稿、代理名称冲突、备份预演和安装包校验。补强后的性能测试要求 128 条本地遥测全部返回。300 行日志保持不变时新增脱敏调用为 0，滑动一行时新增 1 次。该指标仅衡量脚本处理次数。
+- [桌面依赖审计](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52684706964) 报告了 RUSTSEC-2026-0740 和 RUSTSEC-2026-0741。将 zbus、zvariant 分别锁定到 5.19.2 和 5.15.2 后，[`ee97532` 的六项依赖审计](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52702711917)全部通过。
+- [`ee97532` 的四平台原生验证](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52702706046)通过。Windows x64、ARM64 均验证登录启动设置写入与还原、异常恢复、重装和卸载。两架构均记录了修改相同配置时 PID 不变、管理服务重启后恢复实际 TCP 转发。没有进行 Windows 无人登录冷启动，也没有运行发行步骤。
+- [飞牛双架构隔离构建](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52703171628)使用 `e9f7376`，相对 `ee97532` 仅增加生命周期测试。fnpack 1.3.4 生成的两个测试包均通过结构、网关配置、内嵌程序和 SHA-256 检查，未上传未签名包。在原生 Linux 测试进程中复核套接字属主和 0600 权限，确认匿名读取配置返回 401、无 TCP 监听。每种架构均通过三次启动标记写入失败回滚。这些结果不涵盖真实 fnOS 应用中心和网关。
+
+### Linux 退出时序
+
+开发分支仅在 Linux 显式退出时销毁剩余 WebView，等待 GTK 主线程处理完销毁事件，再关闭受管后台。等待上限是 3 秒，超时仍会执行后台清理并返回失败。最后一个窗口销毁引起的隐式退出不能抢先覆盖清理结果。主窗口 × 的最小化行为不变。
+
+[原版 x64 对照](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52702804207)和开发版使用 Debian 13 容器、WebKitGTK 2.54.5、Xvfb 与 D-Bus。每组运行两次窗口测试、一次登录自启读回和还原、两次异常恢复。登录自启入口不创建 WebView。[测试脚本](../tests/linux_webkit_exit.py)在主程序退出后保持显示和会话服务运行，最多观察 5 秒，检查应用所在进程会话中的存活进程、新增 TCP 监听以及标准输出和错误中的 WebKit 异常信息。
+
+| 被测安装包 | 退出码为 0 | 未退出的同会话进程 | 新增 TCP 监听 | 匹配的 WebKit 诊断 |
+| --- | ---: | ---: | ---: | ---: |
+| v1.0.5 x64 | 5/5 | 0 | 0 | 0 |
+| [开发版 x64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52702706046/job/163105810112) | 5/5 | 0 | 0 | 0 |
+| [开发版 ARM64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52702706046/job/163105810274) | 5/5 | 0 | 0 | 0 |
+
+原版在这组容器中也未复现 Dot 虚拟机中的两条诊断。原始报错全文和虚拟机中的时序尚未核实，不能据此确认根因已消除。
+
+### Web 与转发
+
+开发版 Linux x64 的浏览器回归使用真实管理服务和回环 FRP，覆盖登录、配置、内核安装、转发、监控、备份导入及更新页面。4 逻辑核测试机持续运行 32 个 frpc，30.13 秒内完成 2,880 次 64 KiB 逐字节回显。状态查询 P95 为 7.857 ms，回环 P95 为 19.07 ms，停止后残留受管子进程为 0。测试也验证了重复应用相同配置和代理状态不会改变 frpc PID。该次短时结果与 Dot 的虚拟机测试分别记录，不能直接推算跨环境性能提升。
+
 ## v1.0.5 正式版和升级
 
 [正式版 v1.0.5](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.5) 对应提交 [cef51aa](https://github.com/Xinghe-0203/FrpPilot/commit/cef51aa0cf6b21b0e38194f4711ae2220fd59681)。[原生构建](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52562529063)、[依赖审计](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52562528969)和[附件校验](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52566125148)均已通过。转为正式版时沿用了原始文件，来源记录保留初次发布时的预发行标记。
