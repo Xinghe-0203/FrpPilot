@@ -261,6 +261,25 @@ transport.useEncryption = true
                         for p in snapshot["proxies"]
                     )
                 eventually(registered_proxy, timeout=30)
+                # Retrying an already applied edit must keep the live tunnel
+                # and the user's original TOML, even when restart was allowed.
+                def running_pid():
+                    return next(item["pid"] for item in api("GET", "/runtime") if item["profile_id"] == pid)
+                before_pid = running_pid()
+                assert before_pid
+                saved = api("GET", f"/profiles/{pid}")
+                fields = {k: saved[k] for k in ("name","enabled","auto_start","version","config_toml")}
+                for restart in (False, True):
+                    for path, payload in (
+                        ("proxies/batch", {"names":["echo"],"enabled":True}),
+                        ("config-apply", {"profile":fields}),
+                    ):
+                        receipt = api("POST", f"/profiles/{pid}/{path}", dict(payload,restart=restart), revision=saved["revision"])
+                        assert receipt["ok"] and not receipt["restarted"]
+                        assert running_pid() == before_pid
+                assert api("GET", f"/profiles/{pid}") == saved
+                assert forward()
+                print("PASS: identical proxy and profile edits preserve PID, configuration and live TCP forwarding")
                 def local_counters():
                     snapshot = api("GET", "/telemetry/local")
                     assert token not in json.dumps(snapshot) and dashboard_password not in json.dumps(snapshot)
@@ -406,7 +425,9 @@ transport.useEncryption = true
                 assert "id" not in preview["imported"][0]
                 assert len(api("GET", "/profiles")) == 1
                 request["dry_run"] = False
+                request["preview_revision"] = preview["preview_revision"]
                 applied = api("POST", "/backup/import", request)
+                api("POST", "/backup/import", request, expected=400)
                 restored_id = applied["imported"][0]["id"]
                 assert restored_id != pid
                 restored = api("GET", f"/profiles/{restored_id}")

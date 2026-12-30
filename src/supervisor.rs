@@ -15,6 +15,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tempfile::TempPath;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
@@ -30,6 +31,7 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(13);
 const STOP_ALL_TIMEOUT: Duration = Duration::from_secs(15);
+const CLEANUP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Initial retry is an explicit opt-in and bounded. Once connected, FRP may
 /// continue its own backed-off network recovery until the user stops it.
 const MAX_INITIAL_ATTEMPTS: u64 = 30;
@@ -47,7 +49,12 @@ fn file_digest(path: &Path, max: u64, private: bool) -> Result<[u8; 32]> {
     } else {
         store::check_regular(path)?;
     }
-    let mut file = std::fs::File::open(path)?.take(max + 1);
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > max {
+        bail!("managed launch file exceeds integrity size limit");
+    }
+    // Bound the read as well in case the file grows after the metadata check.
+    let mut file = file.take(max + 1);
     let mut hash = Sha256::new();
     let mut bytes = 0u64;
     let mut buf = [0u8; 64 * 1024];
@@ -206,14 +213,30 @@ impl Record {
                 || (unsuccessful_exit && self.status.crash_restarts > 0 && !self.run.login_failed))
     }
 }
+type ControlSlot = Option<mpsc::Sender<Control>>;
 struct Entry {
     record: Mutex<Record>,
     operation: tokio::sync::Mutex<()>,
-    control: tokio::sync::Mutex<Option<mpsc::Sender<Control>>>,
+    control: Arc<tokio::sync::Mutex<ControlSlot>>,
     fatal_connection: tokio::sync::Notify,
 }
 struct Control {
     response: oneshot::Sender<Result<()>>,
+}
+/// A cancelled start can leave the verifier without an owner. The command uses
+/// kill_on_drop, and this guard repairs the state while the profile is locked.
+struct PendingStart<'a>(&'a Entry);
+impl Drop for PendingStart<'_> {
+    fn drop(&mut self) {
+        let mut r = self.0.lock();
+        if r.status.state == "starting" && r.status.pid.is_none() {
+            r.capture_epoch = r.capture_epoch.wrapping_add(1);
+            r.status.state = "stopped".into();
+            r.status.disconnected("idle");
+            drop(r);
+            self.0.push("info", "managed frpc start cancelled".into());
+        }
+    }
 }
 impl Entry {
     fn new(id: &str) -> Self {
@@ -228,12 +251,19 @@ impl Entry {
                 log_bytes: 0,
             }),
             operation: tokio::sync::Mutex::new(()),
-            control: tokio::sync::Mutex::new(None),
+            control: Arc::new(tokio::sync::Mutex::new(None)),
             fatal_connection: tokio::sync::Notify::new(),
         }
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Record> {
         self.record.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    // Lifecycle calls are already serialized. Only a delayed file removal
+    // can still hold this slot after a previous stop released its caller.
+    async fn claim_control(&self) -> Result<tokio::sync::OwnedMutexGuard<ControlSlot>> {
+        timeout(CLEANUP_WAIT_TIMEOUT, self.control.clone().lock_owned())
+            .await
+            .context("previous runtime cleanup still pending; retry this profile")
     }
     fn status(&self) -> RuntimeStatus {
         self.lock().status.clone()
@@ -337,6 +367,9 @@ impl Supervisor {
         let dir = tokio::fs::canonicalize(dir).await?;
         let path = dir.join(format!("{}.toml", uuid::Uuid::new_v4()));
         store::write_private_atomic(&path, normalized.as_bytes())?;
+        // Take ownership only after the atomic write. Dropping a cancelled
+        // verification future must also remove its private copy.
+        let path = TempPath::try_from_path(path)?;
         let entry = Arc::new(Entry::new("configuration-check"));
         let secrets = Arc::new(config::Redactor::new(&config::secrets(raw)));
         let result = async {
@@ -385,8 +418,9 @@ impl Supervisor {
             Ok(())
         }
         .await;
-        let _ = tokio::fs::remove_file(path).await;
-        result
+        let cleanup = path.close();
+        result?;
+        cleanup.context("unable to remove private verification configuration")
     }
     pub async fn start(&self, profile: &Profile, executable: &Path) -> Result<RuntimeStatus> {
         store::validate_id(&profile.id)?;
@@ -401,7 +435,7 @@ impl Supervisor {
             bail!("profile is disabled");
         }
         let e = self.entry(&profile.id).await;
-        let mut control = e.control.lock().await;
+        let mut control = e.claim_control().await?;
         if e.status().pid.is_some() || control.as_ref().is_some_and(|sender| !sender.is_closed()) {
             bail!("profile already has a live or terminating process");
         }
@@ -418,6 +452,7 @@ impl Supervisor {
             r.status.state = "starting".into();
             r.status.connection_state = "connecting".into();
         }
+        let _pending = PendingStart(&e);
         let result = self.spawn(profile, executable, e.clone()).await;
         match result {
             Ok(sender) => {
@@ -464,6 +499,9 @@ impl Supervisor {
         let path = dir.join("frpc.toml");
         store::write_private_atomic(&path, runtime.as_bytes())
             .context("write private runtime configuration")?;
+        // Keep a single owner from the first fallible digest through config
+        // verification and every recovery attempt. All early exits clean up.
+        let path = TempPath::try_from_path(path)?;
         // Production executable was already receipt/hash-validated by
         // VersionManager. Pin those exact bytes plus generated private TOML
         // for the entire owned-child lifecycle, including crash recovery.
@@ -480,26 +518,19 @@ impl Supervisor {
         secret_values.push(password.clone());
         secret_values.push(user.clone());
         let secrets = Arc::new(config::Redactor::new(&secret_values));
-        let mut verifier = match command(&exe, &dir)
+        let mut verifier = command(&exe, &dir)
             .arg("verify")
             .arg("-c")
             .arg(&path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-        {
-            Ok(child) => child,
-            Err(_) => {
-                let _ = tokio::fs::remove_file(&path).await;
-                bail!("unable to execute frpc config verification");
-            }
-        };
+            .context("unable to execute frpc config verification")?;
         let verifier_guard = match attach_process_guard(&verifier) {
             Ok(guard) => Some(guard),
             Err(_) if verifier.try_wait().ok().flatten().is_some() => None,
             Err(_) => {
-                let _ = verifier.kill().await;
-                let _ = tokio::fs::remove_file(&path).await;
+                let _ = timeout(STOP_TIMEOUT, verifier.kill()).await;
                 bail!("unable to establish frpc verification process ownership");
             }
         };
@@ -529,50 +560,39 @@ impl Supervisor {
         match verify {
             Ok(Ok(s)) if s.success() => {}
             Ok(Ok(_)) => {
-                let _ = tokio::fs::remove_file(&path).await;
                 bail!("frpc config verification rejected this configuration");
             }
             Ok(Err(_)) => {
-                let _ = tokio::fs::remove_file(&path).await;
                 bail!("unable to execute frpc config verification");
             }
             Err(_) => {
-                let _ = tokio::fs::remove_file(&path).await;
                 bail!("frpc config verification timed out");
             }
         }
         let check_exe = exe.clone();
-        let check_path = path.clone();
+        let check_path = path.to_path_buf();
         let check = tokio::task::spawn_blocking(move || {
             verify_launch_integrity(&check_exe, &check_path, integrity, false)
         })
         .await;
         if !matches!(check, Ok(Ok(()))) {
-            let _ = tokio::fs::remove_file(&path).await;
             bail!("managed launch files changed during verification");
         }
         // Keep the reservation throughout strict config verification. FRP binds
         // its own listener before logging readiness; a lost port race makes it
         // exit rather than returning credentials for an unverified endpoint.
         drop(reservation);
-        let mut child = match command(&exe, &dir)
+        let mut child = command(&exe, &dir)
             .arg("-c")
             .arg(&path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => {
-                let _ = tokio::fs::remove_file(&path).await;
-                bail!("unable to start managed frpc process");
-            }
-        };
+            .context("unable to start managed frpc process")?;
         let process_guard = match attach_process_guard(&child) {
             Ok(guard) => guard,
             Err(_) => {
                 let _ = timeout(STOP_TIMEOUT, child.kill()).await;
-                let _ = tokio::fs::remove_file(&path).await;
                 bail!("unable to establish managed frpc process ownership");
             }
         };
@@ -635,7 +655,7 @@ impl Supervisor {
     async fn stop_inner(&self, id: &str) -> Result<RuntimeStatus> {
         store::validate_id(id)?;
         let e = self.entry(id).await;
-        let mut control = e.control.lock().await;
+        let mut control = e.claim_control().await?;
         if let Some(sender) = control.as_ref().filter(|s| !s.is_closed()) {
             // Both enqueue and acknowledgement share a single deadline. If the
             // caller disconnects after enqueue, the owned actor still stops the
@@ -675,16 +695,28 @@ impl Supervisor {
             r.status.admin_ready = false;
             r.admin = None;
         }
-        // A cancelled start may have written a private config but never spawned
-        // a persistent child. Remove that stale copy after confirmed shutdown.
+        // Retry stale copies from a previous failed cleanup. A blocking unlink
+        // can outlive the timeout or a cancelled request. Retain this profile's
+        // launch lock until it finishes so it cannot delete the next run's TOML.
         let path = self.root.join("runtime").join(id).join("frpc.toml");
-        match timeout(Duration::from_millis(500), tokio::fs::remove_file(path)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
-            _ => e.push(
-                "warn",
-                "unable to remove private runtime configuration after stop".into(),
-            ),
+        let cleanup = tokio::task::spawn_blocking(move || {
+            let _guard = control;
+            std::fs::remove_file(path)
+        });
+        match timeout(Duration::from_millis(500), cleanup).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) if err.kind() == std::io::ErrorKind::NotFound => {}
+            failure => {
+                // The process is stopped but deletion, restart and service
+                // shutdown must not report success before cleanup is confirmed.
+                let message = if failure.is_err() {
+                    "客户端已停止，运行配置仍在清理中，请稍后重试。"
+                } else {
+                    "客户端已停止，无法删除运行配置，请检查文件占用和目录权限后重试。"
+                };
+                e.push("warn", message.into());
+                bail!("{message}");
+            }
         }
         Ok(e.status())
     }
@@ -704,8 +736,8 @@ impl Supervisor {
         if let Some(e) = entries.get(id) {
             if e.status().pid.is_some()
                 || e.control
-                    .lock()
-                    .await
+                    .try_lock()
+                    .map_err(|_| anyhow!("cannot forget a profile during runtime cleanup"))?
                     .as_ref()
                     .is_some_and(|tx| !tx.is_closed())
             {
@@ -737,7 +769,9 @@ impl Supervisor {
         })
         .await;
         if !matches!(result, Ok(false)) {
-            bail!("one or more managed processes did not confirm stop within shutdown deadline");
+            bail!(
+                "one or more managed processes did not confirm stop or runtime cleanup within shutdown deadline"
+            );
         }
         Ok(())
     }
@@ -832,7 +866,7 @@ async fn monitor(
     mut child: Child,
     mut rx: mpsc::Receiver<Control>,
     e: Arc<Entry>,
-    path: PathBuf,
+    path: TempPath,
     mut readers: Vec<JoinHandle<()>>,
     process_guard: ProcessGuard,
     exe: PathBuf,
@@ -943,7 +977,7 @@ async fn monitor(
                 // requirements. A failed check deliberately ends recovery;
                 // never execute a substituted binary or modified runtime TOML.
                 let check_exe = exe.clone();
-                let check_path = path.clone();
+                let check_path = path.to_path_buf();
                 let check = tokio::task::spawn_blocking(move || {
                     verify_launch_integrity(&check_exe, &check_path, integrity, true)
                 });
@@ -1035,7 +1069,14 @@ async fn monitor(
         }
         break 'supervise exited;
     };
-    let _ = tokio::fs::remove_file(path).await;
+    match tokio::task::spawn_blocking(move || path.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => e.push(
+            "warn",
+            "unable to remove private runtime configuration after exit".into(),
+        ),
+    }
     let response = match end {
         End::Exit(status) => {
             let msg = match status {
@@ -1723,6 +1764,140 @@ mod tests {
         release.send(()).unwrap();
         actor.await.unwrap();
         assert!(s.stop(&id).await.unwrap().pid.is_none());
+    }
+
+    fn fixture_profile() -> Profile {
+        Profile {
+            id: Uuid::new_v4().to_string(),
+            name: "fixture".into(),
+            enabled: true,
+            auto_start: false,
+            version: "latest".into(),
+            config_toml: "serverAddr='localhost'\nauth.token='fixture-secret'\n".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_launch_digest_removes_private_runtime_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("oversized-fixture");
+        std::fs::File::create(&exe)
+            .unwrap()
+            .set_len(MAX_RECOVERY_BINARY_BYTES + 1)
+            .unwrap();
+        let s = Supervisor::new(d.path().join("data"));
+        let p = fixture_profile();
+        let path = s.root.join("runtime").join(&p.id).join("frpc.toml");
+        let error = s.start(&p, &exe).await.unwrap_err();
+        assert!(error.to_string().contains("integrity size limit"));
+        assert!(!path.try_exists().unwrap());
+        let status = s.statuses().await.remove(0);
+        assert_eq!(status.state, "error");
+        assert!(status.pid.is_none());
+        assert!(!status.last_error.unwrap().contains("fixture-secret"));
+    }
+
+    #[test]
+    fn failed_cleanup_is_reported_before_a_profile_can_be_deleted() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let d = tempfile::tempdir().unwrap();
+            let s = Supervisor::new(d.path().join("data"));
+            let p = fixture_profile();
+            let path = s.root.join("runtime").join(&p.id).join("frpc.toml");
+            // A directory where a file was expected fails even as root.
+            std::fs::create_dir_all(&path).unwrap();
+            assert!(s.stop(&p.id).await.is_err());
+            assert_eq!(s.statuses().await[0].state, "stopped");
+            assert!(s.stop_all().await.is_err());
+            std::fs::remove_dir(path).unwrap();
+            s.stop_all().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn cancelled_start_and_late_stop_cleanup_preserve_launch_ownership() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let d = tempfile::tempdir().unwrap();
+            let s = Supervisor::new(d.path().join("data"));
+            let p = fixture_profile();
+            let e = s.entry(&p.id).await;
+            let exe = d.path().join("fixture");
+            std::fs::write(&exe, b"never executed").unwrap();
+
+            // Hold the only blocking worker. Both canonicalization and unlink
+            // now remain pending until explicitly released, without sleeps.
+            let (release, blocked) = oneshot::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+            tokio::select! {biased;
+                _ = s.start(&p, &exe) => panic!("start unexpectedly completed"),
+                _ = async { assert_eq!(e.status().state, "starting") } => {}
+            }
+            let status = e.status();
+            assert_eq!(status.state, "stopped");
+            assert_eq!(status.connection_state, "idle");
+            assert!(status.pid.is_none());
+
+            let path = s.root.join("runtime").join(&p.id).join("frpc.toml");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"stale").unwrap();
+            tokio::select! {biased;
+                _ = s.stop(&p.id) => panic!("cleanup unexpectedly completed"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(path.try_exists().unwrap());
+            assert!(e.control.try_lock().is_err());
+            assert!(s.forget(&p.id).await.is_err());
+            release.send(()).unwrap();
+            worker.await.unwrap().unwrap();
+            let _control = e.claim_control().await.unwrap();
+            assert!(!path.try_exists().unwrap());
+        });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_running_verifier_cleans_both_config_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("fixture-frpc");
+        std::fs::write(&exe, "#!/bin/sh\n: > verifier-ready\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let s = Supervisor::new(d.path().join("data"));
+        let p = fixture_profile();
+        for verification in [true, false] {
+            let dir = if verification {
+                s.root.join("config-checks")
+            } else {
+                s.root.join("runtime").join(&p.id)
+            };
+            let operation = async {
+                if verification {
+                    s.verify_config(&p.config_toml, &exe).await.unwrap();
+                } else {
+                    s.start(&p, &exe).await.unwrap();
+                }
+            };
+            tokio::select! {
+                _ = operation => panic!("verifier unexpectedly exited"),
+                ready = timeout(Duration::from_secs(5), async {
+                    while !dir.join("verifier-ready").is_file() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }) => ready.unwrap()
+            }
+            std::fs::remove_file(dir.join("verifier-ready")).unwrap();
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+        }
+        assert_eq!(s.statuses().await[0].state, "stopped");
     }
 
     #[cfg(unix)]

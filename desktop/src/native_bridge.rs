@@ -270,10 +270,10 @@ pub fn navigate<R: tauri::Runtime>(
                     #[cfg(not(windows))]
                     return Err("此平台没有 Windows 开机任务");
                 }
-                "open-data-dir" => open_data_dir(&app),
+                "open-data-dir" if payload.is_none() => open_data_dir(&app)?,
                 "hide-to-tray" if payload.is_none() => w.hide().map_err(|_| "无法隐藏到托盘")?,
-                "reconnect" => {
-                    reconnect_window(&app, next_origin_url(&expected)?);
+                "reconnect" if payload.is_none() => {
+                    reconnect_window(&app, next_origin_url(&expected)?)?;
                 }
                 _ => return Err("不支持的本机操作"),
             }
@@ -393,39 +393,38 @@ fn set_boot_registration<R: tauri::Runtime>(
     }
     let prior = call(Operation::Status, &exe, &root, "", false);
     super::write_desktop_diagnostic(app, "boot-registration-status", prior.is_ok());
-    prior?;
+    let prior = prior?;
     if desired {
         let old_login = startup_enabled(app);
         super::write_desktop_diagnostic(app, "boot-registration-login-read", old_login.is_ok());
         let old_login = old_login?;
-        let login_disabled = set_autostart(app, false);
-        super::write_desktop_diagnostic(app, "boot-registration-login-disabled", login_disabled);
-        if !login_disabled {
-            return Err("无法关闭登录自启，未启用开机任务");
-        }
-        let enabled = call(Operation::Enable, &exe, &root, "", false);
-        super::write_desktop_diagnostic(
-            app,
-            "boot-registration-enable",
-            enabled
-                .as_ref()
-                .is_ok_and(|state| state.enabled && !state.missing()),
+        let result = switch_to_boot(
+            prior.enabled && !prior.missing(),
+            old_login,
+            |op| {
+                let active =
+                    call(op, &exe, &root, "", false).map(|state| state.enabled && !state.missing());
+                let event = if op == Operation::Enable {
+                    "boot-registration-enable"
+                } else {
+                    "boot-registration-status"
+                };
+                super::write_desktop_diagnostic(app, event, active == Ok(true));
+                active
+            },
+            |enabled| {
+                let result = windows_startup::set(&app.package_info().name, enabled);
+                let event = if enabled {
+                    "boot-registration-login-restored"
+                } else {
+                    "boot-registration-login-disabled"
+                };
+                super::write_desktop_diagnostic(app, event, result.is_ok());
+                result
+            },
         );
-        match enabled {
-            Ok(state) if state.enabled && !state.missing() => {}
-            Ok(_) => {
-                if old_login {
-                    let _ = set_autostart(app, true);
-                }
-                return Err("启用开机任务未确认，请刷新核对系统登记");
-            }
-            Err(error) => {
-                if old_login {
-                    let _ = set_autostart(app, true);
-                }
-                return Err(error);
-            }
-        }
+        refresh_startup_tray(app);
+        return result;
     } else {
         // Preserve an already running manager and its connections. This only
         // changes the next boot; the user may stop connections in the main UI.
@@ -435,6 +434,37 @@ fn set_boot_registration<R: tauri::Runtime>(
         }
     }
     refresh_startup_tray(app);
+    Ok(())
+}
+
+// Keep the existing approved login entry until Task Scheduler has actually
+// confirmed the new registration. A timeout may leave the task indeterminate.
+#[cfg(windows)]
+fn switch_to_boot(
+    old_boot: bool,
+    old_login: bool,
+    mut task: impl FnMut(windows_boot_task::Operation) -> Result<bool, &'static str>,
+    mut set_login: impl FnMut(bool) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    use windows_boot_task::Operation;
+    // A repeated enable must not remove an intentional dual startup choice.
+    if old_boot {
+        return Ok(());
+    }
+    if !task(Operation::Enable)? {
+        return Err("启用开机任务未确认，请刷新核对系统登记");
+    }
+    if !old_login {
+        return Ok(());
+    }
+    set_login(false).map_err(|_| "开机任务已启用，关闭登录自启未确认，请核对两项系统登记")?;
+    // If the task was disabled or disappeared concurrently, restore only our
+    // owned Run entry, respecting Windows Startup Apps approval as usual.
+    if task(Operation::Status) != Ok(true) {
+        set_login(true)
+            .map_err(|_| "开机任务状态已变化，登录自启恢复未确认，请核对两项系统登记")?;
+        return Err("开机任务状态已变化，已恢复登录自启，请刷新后重试");
+    }
     Ok(())
 }
 
@@ -542,6 +572,66 @@ mod tests {
         ] {
             assert!(enabled(payload).is_err());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn boot_switch_preserves_login_on_timeout_or_unconfirmed_enable() {
+        for response in [Err("timeout"), Ok(false)] {
+            let result = switch_to_boot(false, true, |_| response, |_| panic!("login removed"));
+            assert!(result.is_err());
+        }
+        // A disabled entry or a concurrent new login choice is left alone.
+        switch_to_boot(false, false, |_| Ok(true), |_| panic!("login changed")).unwrap();
+        switch_to_boot(
+            true,
+            true,
+            |_| panic!("already enabled"),
+            |_| panic!("fallback removed"),
+        )
+        .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn boot_switch_restores_login_if_new_task_is_lost() {
+        for status in [Err("timeout"), Ok(false), Ok(true)] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let result = switch_to_boot(
+                false,
+                true,
+                |op| {
+                    let enable = op == windows_boot_task::Operation::Enable;
+                    calls
+                        .borrow_mut()
+                        .push(if enable { "enable" } else { "verify" });
+                    if enable {
+                        Ok(true)
+                    } else {
+                        status
+                    }
+                },
+                |login| {
+                    calls
+                        .borrow_mut()
+                        .push(if login { "restore" } else { "disable" });
+                    Ok(())
+                },
+            );
+            let mut expected = vec!["enable", "disable", "verify"];
+            if status != Ok(true) {
+                expected.push("restore");
+            }
+            assert_eq!(calls.into_inner(), expected);
+            assert_eq!(result.is_ok(), status == Ok(true));
+        }
+        let result = switch_to_boot(
+            false,
+            true,
+            |op| Ok(op == windows_boot_task::Operation::Enable),
+            |login| if login { Err("blocked") } else { Ok(()) },
+        );
+        assert!(result.unwrap_err().contains("恢复未确认"));
     }
 
     #[cfg(windows)]

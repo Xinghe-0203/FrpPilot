@@ -704,6 +704,10 @@ async fn batch_proxy_selection(
         let mut p=a.store.get(&id).await?;
         check_revision(&p,&expected)?;
         let next=config::select_proxies(&p.config_toml,&req.names,req.enabled)?;
+        if next == p.config_toml {
+            let proxies = config::proxy_summaries(&next)?;
+            return response(json!({"ok":true,"saved":true,"restarted":false,"proxies":proxies}));
+        }
         let active=a.supervisor.statuses().await.iter().any(|s|s.profile_id==id&&(s.pid.is_some()||matches!(s.state.as_str(),"running"|"starting"|"stopping"|"restarting")));
         if active&&!req.restart{return Err(ApiError(StatusCode::CONFLICT,"Stop this profile or explicitly confirm restart to apply proxy selection".into()));}
         let executable=if active{
@@ -751,15 +755,15 @@ async fn apply_config(
         check_revision(&old,&expected)?;
         let mut input=req.profile;
         input.validate()?;
-        let active=a.supervisor.statuses().await.iter().any(|s|s.profile_id==id&&(s.pid.is_some()||matches!(s.state.as_str(),"running"|"starting"|"stopping"|"restarting")));
-        if active&&!req.restart{return Err(ApiError(StatusCode::CONFLICT,"Stop this profile or explicitly confirm restart to apply configuration".into()));}
         // No-op changes do not disrupt an active connection.
         if old.name==input.name.trim()&&old.enabled==input.enabled&&old.auto_start==input.auto_start&&old.version==input.version&&old.config_toml==input.config_toml{
             return response(json!({"ok":true,"saved":true,"restarted":false}));
         }
+        let active=a.supervisor.statuses().await.iter().any(|s|s.profile_id==id&&(s.pid.is_some()||matches!(s.state.as_str(),"running"|"starting"|"stopping"|"restarting")));
+        if active&&!req.restart{return Err(ApiError(StatusCode::CONFLICT,"Stop this profile or explicitly confirm restart to apply configuration".into()));}
         let exe=if active{
             if input.version=="latest"{
-                input.version=a.versions.installed().await?.first().context("No installed verified frpc version")?.version.clone();
+                input.version=a.versions.latest_installed_version().await?.version;
             }
             let exe=a.versions.executable(&input.version).await?;
             // Validate the proposed bytes before disconnecting any current

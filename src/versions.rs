@@ -1116,13 +1116,19 @@ fn http_failure(
     phase.failure(&format!("HTTP {code}; {reason}"))
 }
 
-fn transient_status(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> bool {
+pub(crate) fn transient_status(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> bool {
     !headers.contains_key(reqwest::header::RETRY_AFTER)
         && matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504)
 }
 
-fn transient_transport(error: &reqwest::Error) -> bool {
-    !error.is_redirect() && (error.is_timeout() || error.is_connect() || error.is_body())
+// Only used for send() and chunk(). reqwest classifies premature EOF while
+// reading a frame as Decode. JSON parsing and digest checks stay outside retries.
+pub(crate) fn transient_transport(error: &reqwest::Error) -> bool {
+    !error.is_redirect()
+        && (error.is_timeout() || error.is_connect() || error.is_body() || error.is_decode())
 }
 
 fn transport_failure(phase: FetchPhase, error: &reqwest::Error) -> anyhow::Error {
@@ -1132,7 +1138,7 @@ fn transport_failure(phase: FetchPhase, error: &reqwest::Error) -> anyhow::Error
         "HTTPS request timed out; retry when the network is available"
     } else if error.is_connect() {
         "could not establish verified HTTPS connection; check DNS, proxy and network"
-    } else if error.is_body() {
+    } else if error.is_body() || error.is_decode() {
         "HTTPS response was interrupted; retry when the network is available"
     } else {
         "HTTPS request failed"

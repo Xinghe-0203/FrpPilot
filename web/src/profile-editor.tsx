@@ -3,6 +3,8 @@ import { Plus, Trash2, Check } from "lucide-react";
 import { ApiError,exportText,type Input, type Version } from "./api";
 import {
   readConfig,
+  readConfigFile,
+  configFileLimit,
   cloneConfig,
   writeConfig,
   proxies,
@@ -36,8 +38,8 @@ export function ProfileEditor({
     [err, setErr] = useState(""),
     [busy, setBusy] = useState(false),
     [importing,setImporting]=useState(false);
-  const importFlight=React.useRef<{id:number;active:boolean}>({id:0,active:false});
-  React.useEffect(()=>()=>{importFlight.current={id:importFlight.current.id+1,active:false}},[]);
+  const importFlight=React.useRef<AbortController|null>(null);
+  React.useEffect(()=>()=>importFlight.current?.abort(),[]);
   const pageLimit=6;
   const [proxyPage,setProxyPage]=useState(()=>{try{return Math.max(0,Math.floor(proxies(draft??{}).findIndex(p=>p.name===focusProxy)/pageLimit))}catch{return 0}});
   const [visitorPage,setVisitorPage]=useState(0);
@@ -80,7 +82,7 @@ export function ProfileEditor({
   },[publish]);
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if(busy||importFlight.current.active)return;
+    if(busy||importFlight.current)return;
     setErr("");
     try {
       const source=currentToml();
@@ -172,22 +174,18 @@ export function ProfileEditor({
               onChange={async (e) => {
                 const f=e.currentTarget.files?.[0];
                 e.currentTarget.value=""; // allow retrying the very same file
-                if(!f||busy||importFlight.current.active)return;
-                if(f.size>262144){setErr("文件超出 256 KiB 限制");return;}
+                if(!f||busy||importFlight.current)return;
+                if(f.size>configFileLimit){setErr("文件超出 256 KiB 限制");return;}
                 if(!window.confirm("导入将替换当前编辑器的配置内容，继续？"))return;
-                const id=importFlight.current.id+1;
-                importFlight.current={id,active:true};setImporting(true);setErr("");
-                let timer:ReturnType<typeof setTimeout>|undefined;
+                const ctrl=new AbortController();
+                importFlight.current=ctrl;setImporting(true);setErr("");
                 try {
-                  const text=await Promise.race([f.text(),new Promise<string>((_,reject)=>{
-                    timer=setTimeout(()=>reject(Error("读取配置文件超时，请重试。")),10_000);
-                  })]);
-                  if(importFlight.current.id!==id)return;
+                  const text=await readConfigFile(f,ctrl.signal);
+                  if(ctrl.signal.aborted)return;
                   setV(x=>({...x,config_toml:text}));setDirty(false);setRaw(true);
-                }catch(e){if(importFlight.current.id===id)setErr(String(e))}
+                }catch(e){if(!ctrl.signal.aborted)setErr(String(e))}
                 finally{
-                  if(timer!==undefined)clearTimeout(timer);
-                  if(importFlight.current.id===id){importFlight.current.active=false;setImporting(false);}
+                  if(importFlight.current===ctrl){importFlight.current=null;if(!ctrl.signal.aborted)setImporting(false);}
                 }
               }}
             />

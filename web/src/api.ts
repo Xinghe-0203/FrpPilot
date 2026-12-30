@@ -137,19 +137,29 @@ export async function api<T>(
   // Bound both headers and response-body reads. A cancelled mutation may still
   // finish in the service: never retry automatically or report it as failed.
   const readOnly = method === "GET" || method === "HEAD";
+  // These POSTs do not commit changes to saved data or running clients.
+  // A cancelled probe, dry run or download must not lock the next attempt.
+  const canCommit = !readOnly && !(method === "POST" && (
+    /^\/profiles\/[^/]+\/probe$/.test(path) ||
+    path === "/exports/prepare" || path === "/app-update/prepare" ||
+    (path === "/backup/import" && (data as {dry_run?:unknown} | undefined)?.dry_run === true)
+  ));
+  if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted","AbortError");
   const writeKey=method+" "+path;
-  if(!readOnly&&uncertainWrites.has(writeKey))throw new ApiError(408,"上一次操作结果未知。请核对实际状态，重新打开管理界面后再决定是否提交。");
+  if(canCommit&&uncertainWrites.has(writeKey))throw new ApiError(408,"上一次操作结果未知。请核对实际状态，重新打开管理界面后再决定是否提交。");
   const deadline = readOnly ? (
     path === "/versions/releases" ? 165_000 :
     path === "/app-update" ? 90_000 : 30_000
   ) : path === "/profiles/batch" ? 600_000
-    : path === "/versions/install" || path === "/app-update/prepare" ? 240_000
+    : path === "/app-update/prepare" ? 315_000 // service deadline is 300s
+    : path === "/versions/install" ? 240_000
     : /\/(config-apply|proxies\/batch|restart|start|stop)$/.test(path) ? 90_000
     : 45_000;
+  // Serialization can fail locally, before any bytes could reach the service.
+  const payload = data === undefined ? undefined : JSON.stringify(data);
   const controller = new AbortController();
   const abort = () => controller.abort(signal?.reason);
-  if (signal?.aborted) abort();
-  else signal?.addEventListener("abort", abort, {once:true});
+  signal?.addEventListener("abort", abort, {once:true});
   let expired = false;
   const timer = setTimeout(() => {expired=true;controller.abort();},deadline);
   let receivedStatus:number|undefined;
@@ -160,7 +170,7 @@ export async function api<T>(
       cache:"no-store",
       headers,
       signal:controller.signal,
-      ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+      body: payload,
     });
     receivedStatus=r.status;
     const body = r.status === 204 ? null : await r.json().catch(error => {
@@ -172,11 +182,14 @@ export async function api<T>(
   } catch(error) {
     // A response with a definite 4xx status rejects the operation; transport
     // loss, malformed success and server-side 5xx are potentially post-commit.
-    if(!readOnly && (receivedStatus===undefined || receivedStatus<400 || receivedStatus>=500)){
+    if(canCommit && (receivedStatus===undefined || receivedStatus<400 || receivedStatus>=500)){
       uncertainWrites.add(writeKey);
       throw new ApiError(expired?408:502,"操作响应异常，结果未知；请先刷新并核对实际状态，不要重复提交。");
     }
     if(expired)throw new ApiError(408,"服务响应超时，请稍后刷新。");
+    if(signal?.aborted)throw error;
+    if(receivedStatus===undefined && error instanceof TypeError)
+      throw new ApiError(503,"与管理服务的连接中断，请检查服务状态后重试。");
     if(receivedStatus!==undefined&&receivedStatus<400&&!(error instanceof ApiError))throw new ApiError(502,"服务响应格式异常，请刷新后核对状态。");
     throw error;
   } finally {
@@ -216,6 +229,7 @@ export type Backup = {
 };
 export type BackupImport = {
   dry_run: boolean;
+  preview_revision: string;
   imported: { id?: string; name: string }[];
   skipped: { name: string; reason: string }[];
   warnings: string[];

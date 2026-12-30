@@ -1,6 +1,24 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {readConfig,writeConfig,cloneConfig,setConfigPath,configPath,versionSupports,setProxyType,setVisitorType} from "../src/config.ts";
+import {readConfig,readConfigFile,writeConfig,cloneConfig,setConfigPath,configPath,versionSupports,setProxyType,setVisitorType} from "../src/config.ts";
+test("TOML syntax feedback includes coordinates without adjacent credentials",()=>{
+  assert.throws(()=>readConfig('[auth]\ntoken="private-test-value"\nport = /bad'),error=>{
+    assert.match(error.message,/第 3 行，第 \d+ 列/);
+    assert.doesNotMatch(error.message,/private-test-value|bad/);
+    return true;
+  });
+});
+test("file import handles cancellation, read failure, blank and oversized input",async()=>{
+  const ctrl=new AbortController();
+  const read=f=>readConfigFile(f,ctrl.signal);
+  await assert.rejects(read({size:262145}),/256 KiB/);
+  await assert.rejects(read(new File(["\n\t"],"empty.toml")),/文件为空/);
+  await assert.rejects(read({size:42,text:async()=>{throw Error("private name")}}),/无法读取配置文件/);
+  assert.equal(await read(new File(["# 中文"],"input.toml")),"# 中文");
+  const stalled=read({size:10,text:()=>new Promise(()=>{})});
+  ctrl.abort();
+  await assert.rejects(stalled,{name:"AbortError"});
+});
 test("advanced leaf edits preserve imported unknown configuration and remove only touched leaf",()=>{
   const root=readConfig('serverAddr="127.0.0.1"\n[transport.quic]\nkeepalivePeriod=10\n[metadatas]\ncustom="unchanged"\n');
   setConfigPath(root,["transport","wireProtocol"],"v2");

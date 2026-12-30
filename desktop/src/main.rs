@@ -239,17 +239,18 @@ fn reconnect_reply(line: &str) -> Option<(String, String)> {
     }
     Some((nonce.to_owned(), token.to_owned()))
 }
-fn reconnect_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>, mut origin_url: Url) {
+fn reconnect_window<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    mut origin_url: Url,
+) -> Result<(), &'static str> {
     let lifecycle = app.state::<ShutdownState>();
-    let Some(_flight) = OpeningGuard::try_acquire(&lifecycle.reconnecting) else {
-        return;
-    };
+    let _flight =
+        OpeningGuard::try_acquire(&lifecycle.reconnecting).ok_or("正在恢复本机会话，请稍候")?;
     // Serialize against every production path that replaces the Backend.
-    let Some(_transition) = OpeningGuard::try_acquire(&lifecycle.boot_transition) else {
-        return;
-    };
+    let _transition = OpeningGuard::try_acquire(&lifecycle.boot_transition)
+        .ok_or("启动设置正在更新，请稍后重试")?;
     if !owned_daemon_running(app) {
-        return;
+        return Err("本机服务已停止");
     }
     let expected = origin_url.origin();
     let state = app.state::<Mutex<Option<Backend>>>();
@@ -327,32 +328,20 @@ fn reconnect_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>, mut origin_url
             return Ok((origin_url, identity));
         }
     })();
-    if let Some(w) = app.get_webview_window("main") {
-        let current = |identity: &Arc<()>| {
-            state
-                .lock()
-                .ok()
-                .and_then(|guard| guard.as_ref().map(|b| Arc::ptr_eq(&b.identity, identity)))
-                .unwrap_or(false)
-        };
-        match result {
-            Ok((url, identity))
-                if url.origin() == expected
-                    && current(&identity)
-                    && owned_daemon_running(app)
-                    && current(&identity) =>
-            {
-                if w.navigate(url).is_err() {
-                    let _ = native_window_title(&w, "FRP Pilot - 会话恢复失败，请重试");
-                } else {
-                    let _ = native_window_title(&w, "FRP Pilot");
-                }
-            }
-            _ => {
-                let _ = native_window_title(&w, "FRP Pilot - 会话恢复失败，请重试");
-            }
-        }
+    let (url, identity) = result?;
+    let w = app.get_webview_window("main").ok_or("主窗口不可用")?;
+    let current = || {
+        state.lock().ok().is_some_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|b| Arc::ptr_eq(&b.identity, &identity))
+        })
+    };
+    if url.origin() != expected || !current() || !owned_daemon_running(app) || !current() {
+        return Err("本机服务身份已变化，请重试");
     }
+    w.navigate(url).map_err(|_| "会话恢复失败，请重试")?;
+    let _ = native_window_title(&w, "FRP Pilot");
+    Ok(())
 }
 
 fn ready_url(line: &str) -> Option<Url> {
@@ -700,25 +689,35 @@ fn monitor_daemon<R: tauri::Runtime>(
     });
 }
 
-fn open_data_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+fn open_data_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(), &'static str> {
     // No path argument from the WebView. The dedicated daemon directory is
     // created by the authenticated service and never used as an installer target.
-    if let Ok(root) = app.path().app_local_data_dir() {
-        let path = root.join("service");
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if !meta.is_dir() || meta.file_type().is_symlink() {
-                return;
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if meta.file_attributes() & 0x400 != 0 {
-                    return;
-                } // FILE_ATTRIBUTE_REPARSE_POINT
-            }
-            let _ = tauri_plugin_opener::open_path(&path, None::<&str>);
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "无法定位本地数据目录")?;
+    open_service_dir(&root, |path| {
+        tauri_plugin_opener::open_path(path, None::<&str>).map_err(|_| "无法启动系统文件管理器")
+    })
+}
+
+fn open_service_dir(
+    root: &Path,
+    open: impl FnOnce(&Path) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let path = root.join("service");
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| "无法访问本地数据目录")?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err("本地数据目录类型异常，已拒绝打开");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err("本地数据目录为重解析点，已拒绝打开");
         }
     }
+    open(&path)
 }
 
 fn update_startup_window<R: tauri::Runtime>(
@@ -1258,9 +1257,11 @@ fn write_desktop_result<R: tauri::Runtime>(
             | "boot-registration-status"
             | "boot-registration-login-read"
             | "boot-registration-login-disabled"
+            | "boot-registration-login-restored"
             | "boot-registration-enable"
             | "remove-boot-startup"
             | "open-data-dir"
+            | "save-attachment"
             | "minimize"
             | "toggle-maximize"
             | "hide-to-tray"
@@ -2065,6 +2066,9 @@ fn main() {
                             if native_download::download_navigation(next) {
                                 let Some((url, kind)) = native_download::request_url(next, &allow_origin) else { return false; };
                                 if saving.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                                    if let Some(w) = navigation_app.get_webview_window("main") {
+                                        let _ = native_window_title(&w, "FRP Pilot - 上一个附件仍在保存，本次未保存，请稍后重新准备");
+                                    }
                                     return false;
                                 }
                                 let app = navigation_app.clone();
@@ -2073,7 +2077,9 @@ fn main() {
                                 let active = saving.clone();
                                 // WebView2 and GTK marshal cookie access onto their GUI thread.
                                 // Never call this synchronously from the navigation callback.
-                                thread::spawn(move || {
+                                let worker = thread::Builder::new().spawn(move || {
+                                    // Release the reservation on every exit, including unwinding.
+                                    let _save = OpeningGuard(&active);
                                     let result = (|| {
                                         if !owned_daemon_running(&app) { return Err("本地服务已停止"); }
                                         let w = app.get_webview_window("main").ok_or("下载窗口已关闭")?;
@@ -2086,11 +2092,11 @@ fn main() {
                                         if !owned_daemon_running(&app) { return Err("本地服务已停止"); }
                                         native_download::save(&url, &origin, kind, cookie, &root)
                                     })();
-                                    active.store(false, Ordering::Release);
+                                    write_desktop_diagnostic(&app, "save-attachment", result.is_ok());
                                     if let Some(w) = app.get_webview_window("main") {
                                         let title = match &result {
                                             Ok(_) => "FRP Pilot - 已保存至本地数据目录/downloads".to_owned(),
-                                            Err(reason) => format!("FRP Pilot - {reason}"),
+                                            Err(reason) => format!("FRP Pilot - 保存失败，{reason}"),
                                         };
                                         let _ = native_window_title(&w, &title);
                                     }
@@ -2118,12 +2124,24 @@ fn main() {
                                         }
                                     }
                                 });
+                                if worker.is_err() {
+                                    saving.store(false, Ordering::Release);
+                                    if let Some(w) = navigation_app.get_webview_window("main") {
+                                        let _ = native_window_title(&w, "FRP Pilot - 启动保存任务失败，请稍后重试");
+                                    }
+                                }
                                 return false;
                             }
                             if next.path() == "/__native/reconnect" && next.query().is_none() && next.fragment().is_none() {
                                 let app = navigation_app.clone();
                                 let url = next.clone();
-                                thread::spawn(move || reconnect_window(&app, url));
+                                thread::spawn(move || {
+                                    if reconnect_window(&app, url).is_err() {
+                                        if let Some(w) = app.get_webview_window("main") {
+                                            let _ = native_window_title(&w, "FRP Pilot - 会话恢复失败，请重试");
+                                        }
+                                    }
+                                });
                                 return false;
                             }
                             if next.path() == "/__native/startup" && next.query().is_none() && next.fragment().is_none() {
@@ -2132,7 +2150,13 @@ fn main() {
                             }
                             if next.path() == "/__native/data-dir" && next.query().is_none() && next.fragment().is_none() {
                                 let app = navigation_app.clone();
-                                thread::spawn(move || open_data_dir(&app));
+                                thread::spawn(move || {
+                                    if let Err(reason) = open_data_dir(&app) {
+                                        if let Some(w) = app.get_webview_window("main") {
+                                            let _ = native_window_title(&w, &format!("FRP Pilot - 打开失败，{reason}"));
+                                        }
+                                    }
+                                });
                                 return false;
                             }
                             if test && matches!(next.path(),"/__desktop_integrated_minimized"|"/__desktop_integrated_ok") && next.query().is_none() && next.fragment().is_none(){
@@ -2544,6 +2568,28 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(OpeningGuard::try_acquire(&flag).is_some());
+    }
+
+    #[test]
+    fn opening_data_directory_reports_missing_invalid_and_shell_failures() {
+        let root = std::env::temp_dir().join(format!("pilot-dir-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let service = root.join("service");
+        assert!(open_service_dir(&root, |_| panic!("opened missing directory")).is_err());
+        std::fs::write(&service, b"fixture").unwrap();
+        assert!(open_service_dir(&root, |_| panic!("opened regular file")).is_err());
+        std::fs::remove_file(&service).unwrap();
+        std::fs::create_dir(&service).unwrap();
+        assert_eq!(
+            open_service_dir(&root, |path| {
+                assert_eq!(path, service);
+                Err("shell unavailable")
+            }),
+            Err("shell unavailable")
+        );
+        assert!(open_service_dir(&root, |_| Ok(())).is_ok());
+        std::fs::remove_dir(&service).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

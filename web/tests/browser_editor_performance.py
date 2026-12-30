@@ -70,7 +70,7 @@ def main():
             assert stored["proxies"][-1]["metadatas"]["custom"]=="x"*250
             # Large redacted preview remains entirely readable with bounded DOM.
             redacted=config.replace('token="fixture"','token="<redacted>"')
-            page.route("**/api/v1/profiles/*/config-preview",lambda route:route.fulfill(json={"config_toml":redacted}))
+            page.route("**/api/v1/profiles/*/config-preview",lambda route:route.fulfill(json={"config_toml":redacted,"redacted":True}))
             page.get_by_role("button",name="配置文件",exact=True).click()
             preview=page.get_by_role("region",name="脱敏配置预览")
             expect(preview).to_contain_text("fixture-511")

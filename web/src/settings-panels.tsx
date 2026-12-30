@@ -75,14 +75,22 @@ export function BackupPanel({
     }
   };
   const checkBackup = async (file: File) => {
+    setBusy(true);
     setPreview(null);
     setBackup(null);
     setNotification(null);
     try {
       if (file.size > 16 * 1024 * 1024) throw Error("备份文件超过 16 MiB 限制");
-      const x = JSON.parse(await file.text()) as Backup;
+      const contents = await file.text();
+      let x: Backup;
+      try {
+        x = JSON.parse(contents);
+      } catch {
+        // SyntaxError can include an excerpt of the private file.
+        throw Error("备份不是有效的 JSON 文件，请检查文件是否完整。");
+      }
       if (
-        x.schema_version !== 1 ||
+        !x || x.schema_version !== 1 ||
         !Array.isArray(x.profiles) ||
         typeof x.redacted !== "boolean"
       )
@@ -99,10 +107,12 @@ export function BackupPanel({
       });
     } catch (e) {
       setNotification({ kind: "error", text: String(e) });
+    } finally {
+      setBusy(false);
     }
   };
   const run = async (dry: boolean) => {
-    if (!backup || (!dry && !preview)) return;
+    if (!backup || busy || (!dry && !preview?.dry_run)) return;
     if (
       !dry &&
       !window.confirm(
@@ -117,12 +127,16 @@ export function BackupPanel({
         backup,
         dry_run: dry,
         duplicates,
+        preview_revision: dry ? undefined : preview?.preview_revision,
       });
-      if (v.dry_run !== dry) throw Error("导入返回类型不匹配");
+      if (v.dry_run !== dry || !/^[a-f0-9]{64}$/.test(v.preview_revision) ||
+          (!dry && v.preview_revision !== preview?.preview_revision) ||
+          !Array.isArray(v.imported) || !Array.isArray(v.skipped) || !Array.isArray(v.warnings) ||
+          v.imported.length + v.skipped.length !== backup.profiles.length)
+        throw Error(dry ? "预演结果不完整，请重新检查备份。" : "无法确认导入结果，请刷新连接列表核对，避免重复导入。");
       setPreview(v);
       if (!dry) {
         setBackup(null);
-        await onImported();
         setNotification({
           kind: "success",
           text:
@@ -132,6 +146,11 @@ export function BackupPanel({
             v.skipped.length +
             "。",
         });
+        try {
+          await onImported();
+        } catch {
+          setNotification({kind:"error",text:"已完成导入，但连接列表刷新失败。请刷新查看，无需重复导入。"});
+        }
       }
     } catch (e) {
       setPreview(null);
@@ -200,7 +219,7 @@ export function BackupPanel({
           </Button>
           <Button
             kind="primary"
-            disabled={!backup || busy || !preview?.dry_run}
+            disabled={!backup || busy || !preview?.dry_run || !preview.imported.length}
             onClick={() => void run(false)}
           >
             确认导入
@@ -242,6 +261,34 @@ export function BackupPanel({
     </Card>
   );
 }
+function updateFailure(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/rate limit|HTTP 429/i.test(message)) return "GitHub 请求次数已达上限，请稍后再检查更新。";
+  if (/timed out|interrupted|establish HTTPS|HTTPS request failed/i.test(message))
+    return "连接 GitHub 超时或下载中断，请检查网络和代理后重试。";
+  if (/already in progress/i.test(message)) return "已有安装包正在下载，请稍后再试。";
+  if (/not enough free space/i.test(message)) return "磁盘空间不足，请清理数据目录所在磁盘后重试。";
+  if (/mismatch|disagrees|checksum|sha256sums/i.test(message))
+    return "安装包或校验清单未通过验证，已停止下载。请核对官方发行页面。";
+  if (/no matching newer/i.test(message)) return "可用版本已经变化，请重新检查软件更新。";
+  return message;
+}
+
+function checkedUpdate(value: AppUpdate): AppUpdate {
+  const asset = value?.asset;
+  if (typeof value?.current_version !== "string" || typeof value.update_available !== "boolean" ||
+      !["available","asset_unavailable","no_release","up_to_date"].includes(value.status) ||
+      [value.latest_version, value.compatible_version, value.published_at, value.release_url]
+        .some(v => v != null && typeof v !== "string") ||
+      (value.status === "available" && (!asset || !value.update_available || !value.latest_version)) ||
+      (asset && (value.status !== "available" || typeof asset.name !== "string" ||
+        !safeOfficialRelease(asset.url) || !Number.isSafeInteger(asset.size) || asset.size <= 0 ||
+        typeof asset.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(asset.sha256)))) {
+    throw Error("版本信息不完整，请重新检查软件更新。");
+  }
+  return value;
+}
+
 export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
   const [result, setResult] = useState<AppUpdate | null>(null),
     [busy, setBusy] = useState(false),
@@ -264,9 +311,9 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
     setResult(null);
     setPrepared(null);
     try {
-      setResult(await api<AppUpdate>("/app-update"));
+      setResult(checkedUpdate(await api<AppUpdate>("/app-update")));
     } catch (e) {
-      setError(String(e));
+      setError(updateFailure(e));
     } finally {
       setBusy(false);
     }
@@ -285,10 +332,10 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
         version: result.compatible_version ?? result.latest_version,
       });
       if (
-        !/^[A-Za-z0-9_-]{43}$/.test(v.ticket) ||
+        typeof v?.ticket !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(v.ticket) ||
         v.name !== result.asset.name ||
         v.size !== result.asset.size ||
-        v.sha256.toLowerCase() !== result.asset.sha256.toLowerCase() ||
+        typeof v.sha256 !== "string" || v.sha256.toLowerCase() !== result.asset.sha256.toLowerCase() ||
         !Number.isFinite(v.expires_in_seconds) ||
         v.expires_in_seconds <= 0
       )
@@ -298,7 +345,7 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
         expiresAt: Date.now() + v.expires_in_seconds * 1000,
       });
     } catch (e) {
-      setError(String(e));
+      setError(updateFailure(e));
     } finally {
       setPreparing(false);
     }
@@ -390,7 +437,7 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
                       href={
                         attachmentUrl("app-update",prepared.ticket,desktop).href
                       }
-                      onClick={() => setTimeout(() => setPrepared(null), 1000)}
+                      onClick={() => setTimeout(() => setPrepared(current => current === prepared ? null : current), 1000)}
                     >
                       <CloudDownload size={15} />
                       保存已校验安装包

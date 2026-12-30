@@ -100,7 +100,8 @@ class Handler(SimpleHTTPRequestHandler):
             result={'ticket':'a'*43,'name':'fixture.zip','size':123,'sha256':'a'*64,'expires_in_seconds':600}
         elif path.startswith('/backup?'):result={'schema_version':1,'redacted':path.endswith('true'),'profiles':[]}
         elif path=='/backup/import':
-            draft=body['backup']['profiles'][0];result={'dry_run':body['dry_run'],'imported':[{'name':draft['name']}],'skipped':[],'warnings':[]}
+            assert body.get('preview_revision') == (None if body['dry_run'] else 'a'*64)
+            draft=body['backup']['profiles'][0];result={'dry_run':body['dry_run'],'preview_revision':'a'*64,'imported':[{'name':draft['name']}],'skipped':[],'warnings':[]}
             if not body['dry_run']:profiles.append({**draft,'id':'backup-restore','enabled':False,'auto_start':False})
         elif path=='/versions/status':result={'state':'ready'}
         elif path=='/versions/problems':result=problem_rows
@@ -386,6 +387,16 @@ def main():
             page.get_by_role('button',name='导出脱敏').click()
         assert masked.value.suggested_filename=='frpc.redacted.toml'
         assert '<redacted>' in masked.value.path().read_text()
+        page.route('**/api/v1/profiles/*/config-preview',lambda r:r.fulfill(json={
+            'config_toml':'token="synthetic-plaintext"','redacted':False,
+        }),times=1)
+        page.get_by_role('button',name='刷新脱敏预览').click()
+        preview=page.get_by_role('region',name='脱敏配置预览')
+        expect(preview).to_contain_text('脱敏预览读取失败')
+        expect(preview).not_to_contain_text('synthetic-plaintext')
+        expect(page.get_by_role('button',name='导出脱敏')).to_be_disabled()
+        page.get_by_role('button',name='刷新脱敏预览').click()
+        expect(preview).to_contain_text('<redacted>')
         page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='查看 / 编辑完整 TOML').click()
         expect(page.get_by_label('完整 frpc.toml')).to_be_visible()
         original=profiles[0].get('config_toml');old=page.get_by_label('完整 frpc.toml').input_value()
@@ -398,7 +409,27 @@ def main():
             page.get_by_role('button',name='导出完整配置').click()
         assert raw_export.value.suggested_filename=='frpc.toml' and raw_export.value.path().read_text()==old
 
+        # The raw configuration page must stay hidden even if a file read
+        # resolves after the user has discarded the plaintext editor.
+        page.evaluate("""() => {
+            const original = File.prototype.text;
+            File.prototype.text = () => new Promise(resolve => {
+                window.finishConfigRead = () => {File.prototype.text=original;resolve('serverAddr="stale.example"')};
+            });
+        }""")
+        page.once('dialog',lambda d:d.accept())
+        page.locator('input[type=file][accept*=".toml"]').set_input_files(
+            {'name':'slow.toml','mimeType':'text/plain','buffer':b'# temporary'})
+        expect(page.get_by_text('正在读取配置文件…')).to_be_visible()
+        expect(page.get_by_role('button',name='保存配置',exact=True)).to_be_disabled()
+        page.get_by_role('button',name='隐藏 / 放弃编辑').click()
+        page.evaluate('window.finishConfigRead()')
+        expect(page.get_by_role('region',name='脱敏配置预览')).to_be_visible()
+        page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='查看 / 编辑完整 TOML').click()
+        expect(page.get_by_label('完整 frpc.toml')).to_have_value(old)
         page.get_by_label('完整 frpc.toml').fill(old+'\n# stale edit test')
+        page.once('dialog',lambda d:d.dismiss());page.get_by_role('button',name='刷新脱敏预览').click()
+        expect(page.get_by_label('完整 frpc.toml')).to_have_value(old+'\n# stale edit test')
         bump(profiles[0])
         page.once('dialog',lambda d:d.accept());page.get_by_role('button',name='保存配置',exact=True).click()
         expect(page.get_by_text('配置已在别处修改。',exact=False)).to_be_visible()
@@ -408,8 +439,35 @@ def main():
         page.get_by_role('button',name='代理管理',exact=True).click()
         expect(page.get_by_role('heading',name='代理管理',exact=True)).to_be_visible()
         expect(page.get_by_role('button',name='TCPMUX',exact=True)).to_be_visible()
+        # A cancelled probe is a read and must never lock the next probe.
+        held_probes=[]
+        page.route('**/api/v1/profiles/*/probe',lambda r:held_probes.append(r),times=1)
+        with page.expect_request('**/api/v1/profiles/*/probe'):
+            page.get_by_role('button',name='全部 TCP 检测').click()
+        page.get_by_role('button',name='取消检测',exact=True).click()
+        expect(page.get_by_role('button',name='全部 TCP 检测')).to_be_enabled()
+        for route in held_probes:
+            try: route.abort()
+            except Exception: pass
         page.get_by_role('button',name='全部 TCP 检测').click()
         expect(page.get_by_text('握手成功 · 0 ms',exact=True)).to_be_visible()
+        # Legal proxy names may overlap inherited JS properties.
+        page.route('**/api/v1/profiles/*/proxies',lambda r:r.fulfill(json={
+            'revision':'synthetic','proxies':[{'name':n,'type':'tcp','enabled':True,'local_ip':'127.0.0.1',
+                                                'local_port':9090,'remote_port':10090} for n in ['constructor','__proto__']]
+        }),times=1)
+        page.get_by_role('button',name='刷新代理列表').click()
+        for proxy_name in ['constructor','__proto__']:
+            row=page.get_by_role('row').filter(has_text=proxy_name)
+            expect(row.get_by_text('未核实',exact=True)).to_be_visible()
+            expect(row.get_by_text('未核实连通',exact=True)).to_have_count(0)
+        page.route('**/api/v1/profiles/*/proxies',lambda r:r.fulfill(json={
+            'revision':'synthetic','proxies':[{'name':'incomplete'}],
+        }),times=1)
+        page.get_by_role('button',name='刷新代理列表').click()
+        expect(page.get_by_text('代理列表或配置版本不完整',exact=False)).to_be_visible()
+        page.get_by_role('button',name='刷新代理列表').click()
+        expect(page.get_by_label('选择代理 fixture-proxy',exact=True)).to_be_visible()
         page.get_by_role('button',name='FRP 版本').click()
         expect(page.get_by_role('heading',name='已安装版本')).to_be_visible()
         expect(page.get_by_text('安装时校验官方清单',exact=True)).to_be_visible()
@@ -418,6 +476,14 @@ def main():
         page.get_by_role('button',name='夜间模式').click()
         page.get_by_role('tab',name='备份与更新').click()
         expect(page.get_by_role('link',name='查看所有版本（含预发行版）')).to_have_attribute('href','https://github.com/Xinghe-0203/FrpPilot/releases')
+        page.route('**/api/v1/app-update',lambda route: route.fulfill(json={
+            'current_version':'1.0.4','status':'available','update_available':True,'asset':{'name':{}},
+        }),times=1)
+        page.get_by_role('button',name='检查软件更新').click()
+        expect(page.get_by_text('版本信息不完整，请重新检查软件更新。')).to_be_visible()
+        page.route('**/api/v1/app-update',lambda route: route.fulfill(status=400,json={'error':'GitHub public release API rate limit reached; retry later'}),times=1)
+        page.get_by_role('button',name='检查软件更新').click()
+        expect(page.get_by_text('GitHub 请求次数已达上限，请稍后再检查更新。')).to_be_visible()
         page.route('**/api/v1/app-update',lambda route: route.fulfill(json={
             'current_version':'1.0.4','latest_version':'1.0.0','status':'up_to_date',
             'update_available':False,'release_url':'https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.0',
@@ -428,9 +494,19 @@ def main():
         page.get_by_role('button',name='检查软件更新').click()
         expect(page.get_by_role('link',name='官方直接下载')).to_have_attribute('href','https://github.com/Xinghe-0203/FrpPilot/releases/download/v0.2.0/fixture.zip')
         expect(page.get_by_text('可下载兼容版本',exact=True)).to_be_visible()
+        page.route('**/api/v1/app-update/prepare',lambda route:route.abort(),times=1)
+        page.get_by_role('button',name='下载并校验安装包').click()
+        expect(page.get_by_text('与管理服务的连接中断',exact=False)).to_be_visible()
         page.get_by_role('button',name='下载并校验安装包').click()
         expect(page.get_by_role('link',name='保存已校验安装包')).to_have_attribute('href',f'http://127.0.0.1:{server.server_port}/apps/pilot/api/v1/app-update/download/'+('a'*43))
+        page.get_by_label('选择 JSON 备份').set_input_files({'name':'broken.json','mimeType':'application/json','buffer':b'private-example-token invalid'})
+        expect(page.get_by_text('备份不是有效的 JSON 文件',exact=False)).to_be_visible()
+        assert 'private-example-token' not in page.locator('body').inner_text()
         page.get_by_label('选择 JSON 备份').set_input_files({'name':'fixture.json','mimeType':'application/json','buffer':json.dumps({'schema_version':1,'redacted':False,'profiles':[{'name':'Fixture restore','version':'0.72.1','enabled':True,'auto_start':True,'config_toml':'serverAddr="127.0.0.1"'}]}).encode()})
+        expect(page.get_by_role('button',name='确认导入')).to_be_disabled()
+        page.route('**/api/v1/backup/import',lambda route:route.abort(),times=1)
+        page.get_by_role('button',name='检查 / 预演').click()
+        expect(page.get_by_text('与管理服务的连接中断',exact=False)).to_be_visible()
         expect(page.get_by_role('button',name='确认导入')).to_be_disabled()
         page.get_by_role('button',name='检查 / 预演').click()
         expect(page.get_by_text('1 个待新增，0 个跳过。')).to_be_visible()

@@ -2,6 +2,7 @@
 //! are trusted. The returned hashes are expected download hashes, not a claim
 //! that installer bytes have already been downloaded/verified by this process.
 
+use crate::versions::{transient_status, transient_transport};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, StatusCode, Url, redirect};
 use semver::Version;
@@ -289,7 +290,7 @@ async fn fetch_bytes(
                 if allow_missing && status == StatusCode::NOT_FOUND {
                     return Ok(None);
                 }
-                if matches!(status.as_u16(), 502 | 503 | 504) && attempt < 2 {
+                if attempt < 2 && transient_status(status, response.headers()) {
                     tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
                     continue;
                 }
@@ -306,7 +307,7 @@ async fn fetch_bytes(
                     Ok(bytes) => return Ok(Some(bytes)),
                     Err(error) => {
                         if let Some(cause) = error.downcast_ref::<reqwest::Error>() {
-                            if attempt < 2 && transient(cause) {
+                            if attempt < 2 && transient_transport(cause) {
                                 tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
                                 continue;
                             }
@@ -316,17 +317,13 @@ async fn fetch_bytes(
                     }
                 }
             }
-            Err(error) if attempt < 2 && transient(&error) => {
+            Err(error) if attempt < 2 && transient_transport(&error) => {
                 tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
             }
             Err(error) => bail!("{}", network_failure(&error)),
         }
     }
     bail!("Official GitHub update check failed after bounded retries")
-}
-
-fn transient(error: &reqwest::Error) -> bool {
-    !error.is_redirect() && (error.is_connect() || error.is_timeout() || error.is_body())
 }
 
 fn network_failure(error: &reqwest::Error) -> &'static str {
@@ -336,7 +333,7 @@ fn network_failure(error: &reqwest::Error) -> &'static str {
         "Official GitHub HTTPS request timed out; retry when your network is available"
     } else if error.is_connect() {
         "Could not establish HTTPS connection to official GitHub; check DNS, proxy and network"
-    } else if error.is_body() {
+    } else if error.is_body() || error.is_decode() {
         "Official GitHub HTTPS response interrupted; retry when your network is available"
     } else {
         "Official GitHub HTTPS request failed"
@@ -570,6 +567,47 @@ fn parse_manifest(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn interrupted_metadata_body_is_retryable_without_exposing_the_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(request.len() < 4096);
+                request.push(socket.read_u8().await.unwrap());
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 80\r\nConnection: close\r\n\r\npartial",
+                )
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let mut res = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/test-only"))
+            .send()
+            .await
+            .unwrap();
+        let failure = loop {
+            match res.chunk().await {
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("incomplete body accepted"),
+                Err(err) => break err.without_url(),
+            }
+        };
+        server.await.unwrap();
+        assert!(transient_transport(&failure));
+        assert!(network_failure(&failure).contains("interrupted"));
+    }
 
     fn fixture() -> Release {
         serde_json::from_value(serde_json::json!({
@@ -1242,10 +1280,7 @@ async fn download_verified(
                     "Unsafe application package response location"
                 );
                 let status = res.status().as_u16();
-                if attempt < 2
-                    && matches!(status, 408 | 500 | 502 | 503 | 504)
-                    && !res.headers().contains_key(reqwest::header::RETRY_AFTER)
-                {
+                if attempt < 2 && transient_status(res.status(), res.headers()) {
                     tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
                     continue;
                 }
@@ -1256,7 +1291,7 @@ async fn download_verified(
                 response = Some(res);
                 break;
             }
-            Err(error) if attempt < 2 && transient(&error) => {
+            Err(error) if attempt < 2 && transient_transport(&error) => {
                 tokio::time::sleep(Duration::from_secs(1 << attempt)).await
             }
             Err(error) => bail!("{}", network_failure(&error)),

@@ -680,6 +680,7 @@ pub fn select_proxies(raw: &str, names: &[String], enabled: bool) -> Result<Stri
         .and_then(toml::Value::as_array_mut)
         .ok_or_else(|| anyhow!("no configured proxies"))?;
     let mut found = HashSet::new();
+    let mut changed = false;
     for p in proxies {
         let name = p
             .get("name")
@@ -687,6 +688,7 @@ pub fn select_proxies(raw: &str, names: &[String], enabled: bool) -> Result<Stri
             .unwrap()
             .to_owned();
         if requested.contains(&name) {
+            changed |= proxy_enabled(p, &prior) != enabled;
             found.insert(name.clone());
             if enabled {
                 // Explicitly enabling also clears newer FRP per-entry disabled
@@ -700,6 +702,11 @@ pub fn select_proxies(raw: &str, names: &[String], enabled: bool) -> Result<Stri
     }
     if found != requested {
         bail!("one or more selected proxies not found");
+    }
+    // Preserve the original start list, comments and formatting on a no-op.
+    // Still validate every requested name before treating the request as done.
+    if !changed {
+        return Ok(raw.to_owned());
     }
     if selected.is_empty() {
         selected.insert(NO_PROXY_SENTINEL.into());
@@ -1085,6 +1092,21 @@ transport.useEncryption = true
             redact("secret=my-private-token", &secrets(VALID)),
             "secret=[REDACTED]"
         );
+    }
+    #[test]
+    fn repeated_proxy_selection_preserves_original_bytes() {
+        let raw = "# user notes\nserverAddr='localhost'\n[[proxies]]\nname='a'\ntype='tcp'\nlocalPort=12\nremotePort=34";
+        let names = ["a".to_owned()];
+        assert_eq!(select_proxies(raw, &names, true).unwrap(), raw);
+        for disabled in [
+            format!("start=['other']\n{raw}"),
+            format!("{raw}\nenabled=false"),
+        ] {
+            assert_eq!(select_proxies(&disabled, &names, false).unwrap(), disabled);
+            let enabled = select_proxies(&disabled, &names, true).unwrap();
+            assert!(proxy_summaries(&enabled).unwrap()[0].enabled);
+        }
+        assert!(select_proxies(raw, &["a".into(), "missing".into()], true).is_err());
     }
     #[test]
     fn proxy_selection_preserves_unknown_fields_visitors_and_none() {

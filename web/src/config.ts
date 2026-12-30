@@ -1,4 +1,4 @@
-import { parse, stringify } from "smol-toml";
+import { parse, stringify, TomlError } from "smol-toml";
 export type Obj = Record<string, any>;
 export type Proxy = Obj & {
   name: string;
@@ -11,7 +11,35 @@ export type Proxy = Obj & {
   secretKey?: string;
 };
 export function readConfig(t: string): Obj {
-  return parse(t) as Obj;
+  try {
+    return parse(t) as Obj;
+  } catch (error) {
+    // TomlError.message includes nearby source lines, possibly even credentials.
+    const where = error instanceof TomlError ? `（第 ${error.line} 行，第 ${error.column} 列）` : "";
+    throw new Error(`无法解析 TOML${where}，请检查配置语法。`);
+  }
+}
+export const configFileLimit = 256 * 1024;
+export async function readConfigFile(file: File, signal: AbortSignal): Promise<string> {
+  if (file.size > configFileLimit) throw Error("文件超出 256 KiB 限制");
+  signal.throwIfAborted();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancel: (() => void) | undefined;
+  try {
+    const deadline = new Promise<never>((_, reject) => {
+      cancel = () => reject(signal.reason);
+      signal.addEventListener("abort", cancel, {once: true});
+      timer = setTimeout(() => reject(Error("读取配置文件超时，请重试。")), 10_000);
+    });
+    const text = await Promise.race([file.text().catch(() => {
+      throw Error("无法读取配置文件，请检查文件是否可用后重试。");
+    }), deadline]);
+    if (!text.trim()) throw Error("配置文件为空，已保留当前草稿。");
+    return text;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (cancel) signal.removeEventListener("abort", cancel);
+  }
 }
 export function writeConfig(v: Obj): string {
   return stringify(v);

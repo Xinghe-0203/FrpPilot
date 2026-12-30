@@ -8,10 +8,11 @@ const source = readFileSync(new URL('../src/native_bridge.js', import.meta.url),
   .replaceAll('__OWNED_ORIGIN__', JSON.stringify(origin))
   .replaceAll('__PLATFORM__', JSON.stringify('windows'))
   .replaceAll('__CUSTOM_TITLEBAR__', 'true');
-function fixture(currentOrigin = origin) {
+function fixture(currentOrigin = origin, seed = [0, 0]) {
   const timers = new Map();
   const context = {
-    window: {}, URL, location: {origin: currentOrigin, href: origin},
+    window: {}, URL, TextEncoder, location: {origin: currentOrigin, href: origin},
+    crypto: { getRandomValues(array) { array.set(seed); return array; } },
     setTimeout(callback) {const id = timers.size + 1; timers.set(id, callback); return id;},
     clearTimeout(id) {timers.delete(id);},
   };
@@ -65,4 +66,33 @@ test('timeouts reject once and late replies cannot resolve a newer request', asy
   state.timers.get(1)();
   await assert.rejects(pending, /超时/);
   state.window.__frpPilotNativeReply('1', {ok: true, value: 'late'});
+});
+
+test('reload cannot deliver a late reconnect result to the new page', async () => {
+  const old = fixture(origin, [1, 2]);
+  const current = fixture(origin, [0xffffffff, 0xffffffff]);
+  const reconnect = old.window.__FRP_PILOT_DESKTOP__.request('reconnect');
+  const status = current.window.__FRP_PILOT_DESKTOP__.request('get-startup');
+  const id = state => new URL(state.location.href).pathname.split('/')[3];
+  assert.match(id(current), /^\d{1,16}$/);
+  assert.notEqual(id(old), id(current));
+  current.window.__frpPilotNativeReply(id(old), {ok:true, value:null});
+  assert.equal(current.timers.size, 1);
+  current.window.__frpPilotNativeReply(id(current), {ok:true, value:'fresh'});
+  assert.equal(await status, 'fresh');
+  old.window.__frpPilotNativeReply(id(old), {ok:false, error:'本机服务恢复会话超时'});
+  await assert.rejects(reconnect, /恢复会话超时/);
+});
+
+test('serialization, native byte limit and navigation errors leave no pending timer', async () => {
+  const state = fixture();
+  const bridge = state.window.__FRP_PILOT_DESKTOP__;
+  const circular = {};
+  circular.self = circular;
+  await assert.rejects(bridge.request('set-login-startup', circular));
+  await assert.rejects(bridge.request('set-boot-startup', '中'.repeat(43)), /参数无效/);
+  assert.equal(state.timers.size, 0);
+  Object.defineProperty(state.location, 'href', {set() {throw Error('unavailable');}});
+  await assert.rejects(bridge.request('reconnect'), /无法提交/);
+  assert.equal(state.timers.size, 0);
 });

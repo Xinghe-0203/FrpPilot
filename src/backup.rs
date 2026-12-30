@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use toml::{Value, map::Map};
 
@@ -36,6 +37,8 @@ pub struct ImportRequest {
     pub backup: Backup,
     pub dry_run: bool,
     pub duplicates: DuplicatePolicy,
+    // Older API clients can still perform a single direct import.
+    pub preview_revision: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,6 +57,7 @@ pub struct Skipped {
 #[derive(Debug, Serialize)]
 pub struct ImportResult {
     pub dry_run: bool,
+    pub preview_revision: String,
     pub imported: Vec<Imported>,
     pub skipped: Vec<Skipped>,
     pub warnings: Vec<&'static str>,
@@ -286,6 +290,19 @@ fn preview(existing: &[Profile], req: ImportRequest) -> Result<(Vec<ProfileInput
     if req.backup.redacted {
         warnings.push("Redacted backup is a template only; original endpoint, names and credentials cannot be recovered.");
     }
+    // Bind confirmation to exactly the effective profiles and skips shown in
+    // the preview. A concurrently created name can change rename/skip results.
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, &(&inputs, &skipped, req.backup.redacted))
+        .map_err(|_| anyhow!("Unable to fingerprint import preview"))?;
+    let preview_revision = hex::encode(digest.finalize());
+    if req
+        .preview_revision
+        .as_ref()
+        .is_some_and(|expected| expected != &preview_revision)
+    {
+        bail!("备份内容或重复名称处理结果已变化，请重新预演。未写入任何配置。");
+    }
     let imported = inputs
         .iter()
         .map(|p| Imported {
@@ -297,6 +314,7 @@ fn preview(existing: &[Profile], req: ImportRequest) -> Result<(Vec<ProfileInput
         inputs,
         ImportResult {
             dry_run: req.dry_run,
+            preview_revision,
             imported,
             skipped,
             warnings,
@@ -357,7 +375,43 @@ transport.useCompression = true
             backup,
             dry_run,
             duplicates,
+            preview_revision: None,
         }
+    }
+    #[tokio::test]
+    async fn changed_import_plan_requires_new_confirmation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let full = Backup {
+            schema_version: 1,
+            redacted: false,
+            profiles: vec![profile("office")],
+        };
+        let preview = import(&store, request(full.clone(), true, DuplicatePolicy::Rename))
+            .await
+            .unwrap();
+        let mut edit = full.clone();
+        edit.profiles[0].version = "0.72.0".into();
+        let confirm = |backup, policy| ImportRequest {
+            preview_revision: Some(preview.preview_revision.clone()),
+            ..request(backup, false, policy)
+        };
+        assert!(
+            import(&store, confirm(edit, DuplicatePolicy::Rename))
+                .await
+                .is_err()
+        );
+        assert!(store.list().await.is_empty());
+        import(&store, confirm(full.clone(), DuplicatePolicy::Rename))
+            .await
+            .unwrap();
+        for policy in [DuplicatePolicy::Rename, DuplicatePolicy::Skip] {
+            let err = import(&store, confirm(full.clone(), policy))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("重新预演"));
+        }
+        assert_eq!(store.list().await.len(), 1);
     }
     #[tokio::test]
     async fn export_and_safe_roundtrip() {

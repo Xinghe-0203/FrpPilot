@@ -742,9 +742,15 @@ function App() {
     setWorking(key);
     setNotice(null);
     try {
-      await fn();
+      const receipt = await fn();
       if (key !== "logout") {if(epoch!==authEpoch.current)return;void refresh();}
-      if (key === "delete") void refreshTelemetrySettings().catch(() => {});
+      if (key === "delete") {
+        void refreshTelemetrySettings().catch(() => {});
+        if (receipt && typeof receipt === "object" && "warning" in receipt && receipt.warning) {
+          setNotice({kind:"error", text:"配置已删除，但监控绑定未能清理。请在监控设置中检查关联的监控源。"});
+          return;
+        }
+      }
       if (["latest", "install", "remove","quarantine"].includes(key))
         void refreshCatalog(undefined, true);
       if(epoch===authEpoch.current)setNotice({ kind: "success", text: message });

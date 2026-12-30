@@ -1,5 +1,12 @@
 # 功能验收矩阵
 
+## v1.0.5 正式版和升级
+
+[正式版 v1.0.5](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.5) 对应提交 [cef51aa](https://github.com/Xinghe-0203/FrpPilot/commit/cef51aa0cf6b21b0e38194f4711ae2220fd59681)。[原生构建](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52562529063)、[依赖审计](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52562528969)和[附件校验](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52566125148)均已通过。转为正式版时沿用了原始文件，来源记录保留初次发布时的预发行标记。
+
+- Windows x64 的 v1.0.0 到 v1.0.4 在临时数据目录中分别检测并下载了 v1.0.5，核对了 20,170,912 字节的安装包及 SHA-256。v1.0.0 按当时的会话接口验证。检测结果可缓存 5 分钟，保存后需手动运行安装器。
+- [独立升级测试](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52578252075) 在 Windows 和 Linux 的 x64、ARM64 环境依次安装了 v1.0.4 和 v1.0.5。Windows 验证桌面启动、管理进程替换和用户目录标记保留。Linux 验证桌面启动和 Web 服务健康检查。未进行无人登录冷启动或实际 NAS 网关验收。
+
 ## v1.0.4 与后续修复
 
 发布提交 [b40b9be](https://github.com/Xinghe-0203/FrpPilot/commit/b40b9bef1d912ebe8e833d23747fa164be0a5b3c) 通过了[四平台原生构建](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52443879841)、[依赖审计](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52443879805)和[发布附件核验](https://github.com/Xinghe-0203/FrpPilot/actions/runs/52446253428)。发布流程按预发行生成附件。下载页的 Latest 标记不代表已完成无人登录时的冷启动验收。
