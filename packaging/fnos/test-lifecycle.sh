@@ -49,11 +49,45 @@ marker_fault() {
   test ! -L "$TRIM_PKGVAR/pilot/service.pid.new"
   echo 'Injected post-bind marker failure recovered the owned service/socket'
 }
+check_private_endpoint() {
+  test "$(stat -c %a "$sock")" = 600
+  test "$(stat -c %u "$sock")" = "$(id -u)"
+  status=$(curl --noproxy '*' --max-time 5 --silent --show-error -o /dev/null -w '%{http_code}' \
+    --unix-socket "$sock" http://localhost/api/v1/profiles)
+  test "$status" = 401
+  # Match only sockets owned by this fixture's daemon. Other services in
+  # the runner share its network namespace and may have unrelated listeners.
+  python3 -I - "$TRIM_PKGVAR/pilot/service.pid" "$sock" <<'PY'
+import os
+from pathlib import Path
+import sys
+
+pid, stamp = Path(sys.argv[1]).read_text().split()
+proc = Path("/proc") / str(int(pid))
+assert (proc / "stat").read_text().rsplit(") ", 1)[1].split()[19] == stamp
+sockets = set()
+for fd in (proc / "fd").iterdir():
+    try:
+        sockets.add(os.readlink(fd))
+    except FileNotFoundError:
+        pass  # completed HTTP request
+rows = (proc / "net/unix").read_text().splitlines()[1:]
+assert any(len(row) == 8 and row[7] == sys.argv[2] and f"socket:[{row[6]}]" in sockets
+           for row in (line.split(maxsplit=7) for line in rows)), "missing owned management socket"
+for family in ("tcp", "tcp6"):
+    table = proc / "net" / family
+    if table.exists():
+        for line in table.read_text().splitlines()[1:]:
+            fields = line.split()
+            assert fields[3] != "0A" or f"socket:[{fields[9]}]" not in sockets, "unexpected TCP listener"
+print("PASS private owner-only socket, anonymous request rejected, no daemon TCP listener")
+PY
+}
 marker_fault
 "$main" start
 "$main" status
-test "$(stat -c %a "$sock")" = 600
-curl --fail --silent --unix-socket "$sock" http://localhost/api/v1/health >/dev/null
+curl --noproxy '*' --max-time 5 --fail --silent --unix-socket "$sock" http://localhost/api/v1/health >/dev/null
+check_private_endpoint
 # Idempotent start should retain the same process.
 first=$(cat "$TRIM_PKGVAR/pilot/service.pid")
 "$main" start
@@ -64,6 +98,7 @@ test ! -e "$sock"
 test -f "$TRIM_PKGVAR/pilot/admin-password.hash"
 "$main" start
 "$main" status
+check_private_endpoint
 "$main" stop
 # Previous launch diagnostics are bounded before starting another process.
 dd if=/dev/zero of="$TRIM_PKGVAR/pilot/service.log" bs=1024 count=400 2>/dev/null
