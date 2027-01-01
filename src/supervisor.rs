@@ -2,6 +2,7 @@
 //! uses the Child handle created by this manager. Output is bounded and redacted.
 use crate::{
     config,
+    diagnostics::{Code, Journal},
     store::{self, Profile},
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -24,6 +25,11 @@ use tokio::{
     time::timeout,
 };
 
+mod reconnect;
+#[cfg(test)]
+mod reconnect_tests;
+use reconnect::RetryReason;
+
 const MAX_LOG_LINES: usize = 1000;
 const MAX_LOG_LINE_BYTES: usize = 4096;
 const MAX_LOG_BYTES: usize = 256 * 1024;
@@ -32,8 +38,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(13);
 const STOP_ALL_TIMEOUT: Duration = Duration::from_secs(15);
 const CLEANUP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
-/// Initial retry is an explicit opt-in and bounded. Once connected, FRP may
-/// continue its own backed-off network recovery until the user stops it.
+/// Limit optional first-login retries unless this is a service auto-start
+/// that failed with a recognized, transient transport error.
 const MAX_INITIAL_ATTEMPTS: u64 = 30;
 
 const MAX_RECOVERY_BINARY_BYTES: u64 = 64 * 1024 * 1024;
@@ -107,7 +113,7 @@ fn now() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RuntimeStatus {
     /// FRPS falls back to the live control session ID when clientID is unset.
     /// Never publish that internal identifier in API responses.
@@ -131,6 +137,9 @@ pub struct RuntimeStatus {
     pub crash_restarts: u64,
     pub last_crash_at: Option<u64>,
     pub next_retry_at: Option<u64>,
+    pub retry_reason: Option<RetryReason>,
+    pub network_retry_enabled: bool,
+    pub network_retries: u64,
 }
 impl RuntimeStatus {
     pub fn stopped(id: &str) -> Self {
@@ -152,6 +161,9 @@ impl RuntimeStatus {
             crash_restarts: 0,
             last_crash_at: None,
             next_retry_at: None,
+            retry_reason: None,
+            network_retry_enabled: false,
+            network_retries: 0,
         }
     }
     fn disconnected(&mut self, state: &str) {
@@ -181,6 +193,7 @@ struct Admin {
 struct RunHistory {
     logged_in: bool,
     login_failed: bool,
+    transient_login_failure: bool,
     connected_since: Option<Instant>,
     stable: bool,
 }
@@ -202,8 +215,21 @@ struct Record {
     status: RuntimeStatus,
     logs: VecDeque<LogEntry>,
     log_bytes: usize,
+    log_revision: u128,
 }
 impl Record {
+    fn network_retry_on_exit(&self, code: Option<i32>) -> bool {
+        // Only the normal frpc login failure exit can trigger a network retry.
+        // A crash, signal, clean exit or unrelated error cannot borrow its budget.
+        self.status.network_retry_enabled
+            && self.status.login_fail_exit
+            && self.status.state == "running"
+            && self.fatal_connection_error.is_none()
+            && !self.run.logged_in
+            && self.run.transient_login_failure
+            && code == Some(1)
+    }
+
     fn can_recover(&self, unsuccessful_exit: bool) -> bool {
         // A recovery child can crash while dialing. Only an actual login
         // failure should end that retry sequence before the first login.
@@ -215,6 +241,8 @@ impl Record {
 }
 type ControlSlot = Option<mpsc::Sender<Control>>;
 struct Entry {
+    profile_id: String,
+    journal: Journal,
     record: Mutex<Record>,
     operation: tokio::sync::Mutex<()>,
     control: Arc<tokio::sync::Mutex<ControlSlot>>,
@@ -241,6 +269,8 @@ impl Drop for PendingStart<'_> {
 impl Entry {
     fn new(id: &str) -> Self {
         Self {
+            profile_id: id.to_owned(),
+            journal: Journal::default(),
             record: Mutex::new(Record {
                 admin: None,
                 fatal_connection_error: None,
@@ -249,6 +279,7 @@ impl Entry {
                 status: RuntimeStatus::stopped(id),
                 logs: VecDeque::new(),
                 log_bytes: 0,
+                log_revision: uuid::Uuid::new_v4().as_u128(),
             }),
             operation: tokio::sync::Mutex::new(()),
             control: Arc::new(tokio::sync::Mutex::new(None)),
@@ -268,6 +299,9 @@ impl Entry {
     fn status(&self) -> RuntimeStatus {
         self.lock().status.clone()
     }
+    fn event(&self, code: Code) {
+        self.journal.record(code, Some(&self.profile_id));
+    }
     fn push(&self, level: &str, msg: String) {
         let mut r = self.lock();
         while r.logs.len() >= MAX_LOG_LINES || r.log_bytes.saturating_add(msg.len()) > MAX_LOG_BYTES
@@ -279,6 +313,7 @@ impl Entry {
             }
         }
         r.log_bytes += msg.len();
+        r.log_revision = r.log_revision.wrapping_add(1);
         r.logs.push_back(LogEntry {
             timestamp: now(),
             level: level.into(),
@@ -294,9 +329,25 @@ impl Entry {
     }
 }
 
+#[derive(Default)]
+struct RuntimeView {
+    profiles: uuid::Uuid,
+    statuses: Vec<RuntimeStatus>,
+    revision: uuid::Uuid,
+}
+
+#[derive(Clone)]
+struct RecoveryGate {
+    shutdown: tokio::sync::watch::Sender<bool>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
 #[derive(Clone)]
 pub struct Supervisor {
     root: PathBuf,
+    recovery: RecoveryGate,
+    pub(crate) journal: Journal,
+    runtime_view: Arc<Mutex<RuntimeView>>,
     operations: Arc<tokio::sync::RwLock<()>>,
     entries: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<Entry>>>>,
 }
@@ -304,17 +355,48 @@ impl Supervisor {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
+            recovery: RecoveryGate {
+                shutdown: tokio::sync::watch::channel(false).0,
+                slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            },
+            journal: Journal::default(),
+            runtime_view: Default::default(),
             operations: Arc::new(tokio::sync::RwLock::new(())),
             entries: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
         }
+    }
+    pub fn with_journal(mut self, journal: Journal) -> Self {
+        self.journal = journal;
+        self
+    }
+    pub fn with_shutdown(mut self, shutdown: tokio::sync::watch::Sender<bool>) -> Self {
+        self.recovery.shutdown = shutdown;
+        self
     }
     async fn entry(&self, id: &str) -> Arc<Entry> {
         self.entries
             .lock()
             .await
             .entry(id.into())
-            .or_insert_with(|| Arc::new(Entry::new(id)))
+            .or_insert_with(|| {
+                Arc::new(Entry {
+                    journal: self.journal.clone(),
+                    ..Entry::new(id)
+                })
+            })
             .clone()
+    }
+    /// Called under the startup profile lock, before a child exists. Surface
+    /// preflight failures in runtime status as well as in the durable journal.
+    pub async fn startup_failure(&self, id: &str, code: Code) {
+        let e = self.entry(id).await;
+        let message = code.detail().1;
+        e.fail(message);
+        e.push("error", message.into());
+        e.event(code);
+    }
+    pub async fn contains(&self, id: &str) -> bool {
+        self.entries.lock().await.contains_key(id)
     }
     pub async fn statuses(&self) -> Vec<RuntimeStatus> {
         self.entries
@@ -323,6 +405,49 @@ impl Supervisor {
             .values()
             .map(|e| e.status())
             .collect()
+    }
+    // Compare only active records. Do not clone TOML or expand stopped rows
+    // during every unchanged dashboard poll. Random validators never contain
+    // session IDs and are invalidated on process restart.
+    pub async fn runtime_view(
+        &self,
+        profiles: &store::Snapshot,
+        previous: Option<uuid::Uuid>,
+    ) -> (uuid::Uuid, Option<Vec<RuntimeStatus>>) {
+        let mut statuses = self.statuses().await;
+        let revision = {
+            let mut memo = self.runtime_view.lock().unwrap_or_else(|e| e.into_inner());
+            if memo.profiles != profiles.revision || memo.statuses != statuses {
+                memo.profiles = profiles.revision;
+                memo.statuses.clone_from(&statuses);
+                memo.revision = uuid::Uuid::new_v4();
+            }
+            memo.revision
+        };
+        if Some(revision) == previous {
+            return (revision, None);
+        }
+        let active = statuses.len();
+        for status in &mut statuses {
+            if status.state == "stopped" {
+                status.network_retry_enabled = false;
+                if let Some(profile) = profiles.summaries.get(&status.profile_id) {
+                    status.login_fail_exit = profile.login_fail_exit;
+                }
+            }
+        }
+        // entries and summaries are both ordered by profile ID.
+        for p in profiles.summaries.values() {
+            if statuses[..active]
+                .binary_search_by(|s| s.profile_id.cmp(&p.id))
+                .is_err()
+            {
+                let mut status = RuntimeStatus::stopped(&p.id);
+                status.login_fail_exit = p.login_fail_exit;
+                statuses.push(status);
+            }
+        }
+        (revision, Some(statuses))
     }
     /// Internal manager API only. Credentials are not part of RuntimeStatus or
     /// ordinary logs and are usable only on the loopback admin listener.
@@ -348,8 +473,27 @@ impl Supervisor {
         let count = r.logs.len();
         r.logs.clear();
         r.log_bytes = 0;
+        r.log_revision = r.log_revision.wrapping_add(1);
         count
     }
+    pub async fn log_view(
+        &self,
+        id: &str,
+        previous: Option<uuid::Uuid>,
+    ) -> (uuid::Uuid, Option<Vec<LogEntry>>) {
+        let entry = self.entries.lock().await.get(id).cloned();
+        let Some(entry) = entry else {
+            let rev = uuid::Uuid::nil();
+            return (rev, (previous != Some(rev)).then(Vec::new));
+        };
+        let r = entry.lock();
+        let rev = uuid::Uuid::from_u128(r.log_revision);
+        (
+            rev,
+            (previous != Some(rev)).then(|| r.logs.iter().cloned().collect()),
+        )
+    }
+    #[cfg(test)]
     pub async fn logs(&self, id: &str) -> Vec<LogEntry> {
         let e = self.entries.lock().await.get(id).cloned();
         e.map(|e| e.lock().logs.iter().cloned().collect())
@@ -423,13 +567,36 @@ impl Supervisor {
         cleanup.context("unable to remove private verification configuration")
     }
     pub async fn start(&self, profile: &Profile, executable: &Path) -> Result<RuntimeStatus> {
+        self.start_with_policy(profile, executable, false).await
+    }
+    pub async fn start_automatic(
+        &self,
+        profile: &Profile,
+        executable: &Path,
+    ) -> Result<RuntimeStatus> {
+        if !profile.auto_start {
+            bail!("profile is not configured for automatic startup");
+        }
+        self.start_with_policy(profile, executable, true).await
+    }
+    async fn start_with_policy(
+        &self,
+        profile: &Profile,
+        executable: &Path,
+        automatic: bool,
+    ) -> Result<RuntimeStatus> {
         store::validate_id(&profile.id)?;
         let _guard = self.operations.read().await;
         let entry = self.entry(&profile.id).await;
         let _profile = entry.operation.lock().await;
-        self.start_inner(profile, executable).await
+        self.start_inner(profile, executable, automatic).await
     }
-    async fn start_inner(&self, profile: &Profile, executable: &Path) -> Result<RuntimeStatus> {
+    async fn start_inner(
+        &self,
+        profile: &Profile,
+        executable: &Path,
+        automatic: bool,
+    ) -> Result<RuntimeStatus> {
         store::validate_id(&profile.id)?;
         if !profile.enabled {
             bail!("profile is disabled");
@@ -447,8 +614,11 @@ impl Supervisor {
             r.fatal_connection_error = None;
             r.capture_epoch = r.capture_epoch.wrapping_add(1);
             r.run = RunHistory::default();
-            r.status.login_fail_exit =
-                config::login_fail_exit(&profile.config_toml).unwrap_or(true);
+            // An omitted loginFailExit uses the official frpc default (true),
+            // but permits a managed retry at boot. Explicit true always wins.
+            let policy = config::login_fail_exit(&profile.config_toml).unwrap_or(Some(true));
+            r.status.login_fail_exit = policy.unwrap_or(true);
+            r.status.network_retry_enabled = automatic && policy != Some(true);
             r.status.state = "starting".into();
             r.status.connection_state = "connecting".into();
         }
@@ -463,6 +633,7 @@ impl Supervisor {
                 // All lower-level errors are generated from safe, fixed messages.
                 let msg = err.to_string();
                 e.fail(&msg);
+                e.event(Code::StartFailed);
                 e.push("error", msg);
                 Err(err)
             }
@@ -582,6 +753,9 @@ impl Supervisor {
         // its own listener before logging readiness; a lost port race makes it
         // exit rather than returning credentials for an unverified endpoint.
         drop(reservation);
+        if *self.recovery.shutdown.borrow() {
+            bail!("Service is shutting down");
+        }
         let mut child = command(&exe, &dir)
             .arg("-c")
             .arg(&path)
@@ -627,6 +801,7 @@ impl Supervisor {
                 "stderr",
             )));
         }
+        e.event(Code::Launched);
         e.push(
             "info",
             "managed frpc process launched; waiting for server login".into(),
@@ -642,6 +817,7 @@ impl Supervisor {
             dir,
             secrets,
             integrity,
+            self.recovery.clone(),
         ));
         Ok(tx)
     }
@@ -714,6 +890,7 @@ impl Supervisor {
                 } else {
                     "客户端已停止，无法删除运行配置，请检查文件占用和目录权限后重试。"
                 };
+                e.event(Code::CleanupFailed);
                 e.push("warn", message.into());
                 bail!("{message}");
             }
@@ -726,7 +903,7 @@ impl Supervisor {
         let entry = self.entry(&profile.id).await;
         let _profile = entry.operation.lock().await;
         self.stop_inner(&profile.id).await?;
-        self.start_inner(profile, executable).await
+        self.start_inner(profile, executable, false).await
     }
     /// Delete runtime diagnostics only after confirmed process shutdown.
     pub async fn forget(&self, id: &str) -> Result<()> {
@@ -873,6 +1050,7 @@ async fn monitor(
     dir: PathBuf,
     secrets: Arc<config::Redactor>,
     integrity: LaunchIntegrity,
+    recovery: RecoveryGate,
 ) {
     enum End {
         Exit(std::io::Result<std::process::ExitStatus>),
@@ -881,6 +1059,7 @@ async fn monitor(
     }
     let mut guard = Some(process_guard);
     let mut consecutive = 0u32;
+    let mut network_streak = 0u32;
     let end = 'supervise: loop {
         let exited = loop {
             tokio::select! {biased;
@@ -923,56 +1102,91 @@ async fn monitor(
         drop(guard.take());
         // Even if an aborted reader has not yet been scheduled to finish, its
         // old actor epoch can no longer change connection state.
-        let (eligible, stable) = {
+        let (eligible, network_retry, stable, logged_in) = {
             let mut r = e.lock();
             r.capture_epoch = r.capture_epoch.wrapping_add(1);
             r.run.end_session();
             let eligible =
                 matches!(&exited, End::Exit(Ok(status)) if r.can_recover(!status.success()));
-            (eligible, r.run.stable)
+            let network_retry =
+                matches!(&exited, End::Exit(Ok(status)) if r.network_retry_on_exit(status.code()));
+            (eligible, network_retry, r.run.stable, r.run.logged_in)
         };
         if let End::Exit(Ok(exit_status)) = &exited {
+            if *recovery.shutdown.borrow() {
+                break 'supervise End::Stop(None);
+            }
             if stable {
                 consecutive = 0;
             }
-            if eligible && consecutive < 7 {
-                let delay = Duration::from_secs((1u64 << consecutive).min(60));
-                consecutive += 1;
+            if logged_in {
+                network_streak = 0;
+            }
+            if network_retry || (eligible && consecutive < 7) {
+                // Both paths use the same cancellable actor, process-ownership
+                // guard and pinned executables. Network outages do not count as
+                // crashes and can never replenish a depleted crash budget.
+                let (reason, delay, message) = if network_retry {
+                    let delay = reconnect::network_delay(network_streak);
+                    network_streak = network_streak.saturating_add(1);
+                    (
+                        RetryReason::Network,
+                        delay,
+                        format!(
+                            "自动启动时暂时无法连接 FRPS，{} 秒后进行第 {network_streak} 次网络重试。",
+                            delay.as_secs()
+                        ),
+                    )
+                } else {
+                    let delay = Duration::from_secs((1u64 << consecutive).min(60));
+                    consecutive += 1;
+                    (
+                        RetryReason::Crash,
+                        delay,
+                        format!(
+                            "Unexpected frpc exit ({exit_status}); owned recovery attempt {consecutive} in {}s",
+                            delay.as_secs()
+                        ),
+                    )
+                };
                 {
                     let mut r = e.lock();
                     r.status.pid = None;
                     r.status.state = "restarting".into();
                     r.status.disconnected("reconnecting");
                     r.status.admin_ready = false;
-                    r.status.last_crash_at = Some(now());
+                    if network_retry {
+                        r.status.network_retries = r.status.network_retries.saturating_add(1);
+                    } else {
+                        r.status.last_crash_at = Some(now());
+                    }
+                    r.status.retry_reason = Some(reason);
                     r.status.next_retry_at = Some(now().saturating_add(delay.as_millis() as u64));
-                    r.status.last_error = Some(format!(
-                        "Unexpected frpc exit ({exit_status}); recovery scheduled"
-                    ));
+                    r.status.last_error = Some(message.clone());
                     if let Some(admin) = r.admin.as_mut() {
                         admin.ready = false;
                     }
                 }
-                e.push(
-                    "warn",
-                    format!(
-                        "Unexpected frpc exit; owned recovery attempt {consecutive} in {}s",
-                        delay.as_secs()
-                    ),
-                );
+                e.push("warn", message);
+                e.event(match reason {
+                    RetryReason::Network => crate::diagnostics::Code::NetworkRetry,
+                    RetryReason::Crash => crate::diagnostics::Code::CrashRetry,
+                });
                 tokio::select! {biased;
                     msg=rx.recv()=>break 'supervise End::Stop(msg.map(|c|c.response)),
+                    _=crate::cancelled(&recovery.shutdown)=>break 'supervise End::Stop(None),
                     _=tokio::time::sleep(delay)=>{}
                 }
-                // Check for an enqueued stop once more before spawning. The same
-                // actor retains exclusive ownership throughout the backoff window.
-                match rx.try_recv() {
-                    Ok(msg) => break 'supervise End::Stop(Some(msg.response)),
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        break 'supervise End::Stop(None);
+                // A common outage may release many timers at once. Do not charge
+                // queueing time against the individual integrity-check timeout.
+                let permit = tokio::select! {biased;
+                    msg=rx.recv()=>break 'supervise End::Stop(msg.map(|c|c.response)),
+                    _=crate::cancelled(&recovery.shutdown)=>break 'supervise End::Stop(None),
+                    slot=recovery.slots.clone().acquire_owned()=>match slot {
+                        Ok(permit)=>permit,
+                        Err(_)=>break 'supervise End::Stop(None),
                     }
-                    Err(mpsc::error::TryRecvError::Empty) => {}
-                }
+                };
                 // Recovery re-checks both exact bytes and private regular-file
                 // requirements. A failed check deliberately ends recovery;
                 // never execute a substituted binary or modified runtime TOML.
@@ -980,14 +1194,16 @@ async fn monitor(
                 let check_path = path.to_path_buf();
                 let check = tokio::task::spawn_blocking(move || {
                     verify_launch_integrity(&check_exe, &check_path, integrity, true)
+                        .map(|_| permit)
                 });
                 let result = tokio::select! {biased;
                     msg=rx.recv()=>break 'supervise End::Stop(msg.map(|c|c.response)),
+                    _=crate::cancelled(&recovery.shutdown)=>break 'supervise End::Stop(None),
                     v=timeout(Duration::from_secs(5),check)=>v
                 };
-                if !matches!(result, Ok(Ok(Ok(())))) {
+                let Ok(Ok(Ok(_permit))) = result else {
                     break 'supervise End::Fatal("FRP recovery refused because verified executable or private runtime configuration integrity could not be confirmed; review installation and start manually".into());
-                }
+                };
                 // A stop may have arrived just after the integrity read.
                 match rx.try_recv() {
                     Ok(msg) => break 'supervise End::Stop(Some(msg.response)),
@@ -995,6 +1211,9 @@ async fn monitor(
                         break 'supervise End::Stop(None);
                     }
                     Err(mpsc::error::TryRecvError::Empty) => {}
+                }
+                if *recovery.shutdown.borrow() {
+                    break 'supervise End::Stop(None);
                 }
                 let next = match command(&exe, &dir)
                     .arg("-c")
@@ -1028,6 +1247,7 @@ async fn monitor(
                             let mut r = e.lock();
                             r.status.pid = child.id();
                             r.status.next_retry_at = None;
+                            r.status.retry_reason = None;
                         }
                         continue 'supervise;
                     }
@@ -1040,7 +1260,10 @@ async fn monitor(
                     r.status.state = "running".into();
                     r.status.connection_state = "connecting".into();
                     r.status.next_retry_at = None;
-                    r.status.crash_restarts = r.status.crash_restarts.saturating_add(1);
+                    r.status.retry_reason = None;
+                    if !network_retry {
+                        r.status.crash_restarts = r.status.crash_restarts.saturating_add(1);
+                    }
                     r.status.last_error = None;
                 }
                 if let Some(out) = child.stdout.take() {
@@ -1072,11 +1295,24 @@ async fn monitor(
     match tokio::task::spawn_blocking(move || path.close()).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
-        _ => e.push(
-            "warn",
-            "unable to remove private runtime configuration after exit".into(),
-        ),
+        _ => {
+            e.event(Code::CleanupFailed);
+            e.push(
+                "warn",
+                "unable to remove private runtime configuration after exit".into(),
+            );
+        }
     }
+    e.event(match &end {
+        End::Stop(_) => Code::Stopped,
+        End::Fatal(reason) => Code::failure(reason).unwrap_or(Code::ProcessFailed),
+        End::Exit(_) => e
+            .lock()
+            .fatal_connection_error
+            .as_deref()
+            .and_then(Code::failure)
+            .unwrap_or(Code::ProcessFailed),
+    });
     let response = match end {
         End::Exit(status) => {
             let msg = match status {
@@ -1090,6 +1326,7 @@ async fn monitor(
             r.status.disconnected("failed");
             r.status.admin_ready = false;
             r.status.next_retry_at = None;
+            r.status.retry_reason = None;
             r.status.pid = None;
             if let Some(reason) = r.fatal_connection_error.clone() {
                 r.status.last_error = Some(reason);
@@ -1106,6 +1343,7 @@ async fn monitor(
             r.status.admin_ready = false;
             r.status.last_error = Some(reason);
             r.status.next_retry_at = None;
+            r.status.retry_reason = None;
             r.admin = None;
             None
         }
@@ -1117,6 +1355,7 @@ async fn monitor(
             r.status.admin_ready = false;
             r.status.last_error = None;
             r.status.next_retry_at = None;
+            r.status.retry_reason = None;
             r.admin = None;
             response
         }
@@ -1276,6 +1515,7 @@ fn record_line(
         })
         .unwrap_or_else(|| "FRP diagnostic omitted (redaction limit)".into());
     if level != "verify" {
+        let mut network_retry = false;
         let service = source_message(raw, "client/service.go");
         let control = source_message(raw, "client/control.go");
         let mut r = e.lock();
@@ -1297,7 +1537,11 @@ fn record_line(
             }
             if let Some(message) = service {
                 if message.starts_with("try to connect to server...") {
+                    if r.status.process_ready {
+                        e.event(Code::Disconnected);
+                    }
                     r.run.end_session();
+                    r.run.transient_login_failure = false;
                     r.status.connect_attempts = r.status.connect_attempts.saturating_add(1);
                     let state =
                         if r.status.last_connected_at.is_some() || r.status.connect_attempts > 1 {
@@ -1312,6 +1556,17 @@ fn record_line(
                     if r.fatal_connection_error.is_none() {
                         r.run.end_session();
                         r.run.logged_in = true;
+                        e.event(
+                            if r.status.last_connected_at.is_some()
+                                || r.status.connect_attempts > 1
+                                || r.status.network_retries > 0
+                            {
+                                Code::Reconnected
+                            } else {
+                                Code::Connected
+                            },
+                        );
+                        r.run.transient_login_failure = false;
                         r.run.connected_since = Some(Instant::now());
                         r.status.process_ready = true;
                         r.status.run_id = login_run_id(message);
@@ -1329,29 +1584,45 @@ fn record_line(
                     } else {
                         "FRP connection error (oversized diagnostic omitted)".into()
                     });
-                    let fatal = if known_auth_rejection(message) {
+                    let automatic = r.status.network_retry_enabled;
+                    let transient = automatic && reconnect::temporary_network_failure(message);
+                    let rejection = if known_auth_rejection(message) {
                         Some("FRP authentication rejected; correct credentials and start manually")
-                    } else if r.status.last_connected_at.is_none()
-                        && !r.status.login_fail_exit
-                        && r.status.connect_attempts >= MAX_INITIAL_ATTEMPTS
-                    {
-                        Some(
-                            "Initial FRP connection retry limit reached; review settings and start manually",
-                        )
+                    } else if automatic {
+                        reconnect::rejected(message)
                     } else {
                         None
                     };
+                    let exhausted = !transient
+                        && r.status.last_connected_at.is_none()
+                        && !r.status.login_fail_exit
+                        && r.status.connect_attempts >= MAX_INITIAL_ATTEMPTS;
+                    let fatal = rejection.or(exhausted.then_some(
+                        "Initial FRP connection retry limit reached; review settings and start manually",
+                    ));
+                    r.run.transient_login_failure = transient && fatal.is_none();
                     if let Some(reason) = fatal {
                         r.status.disconnected("failed");
                         r.fatal_connection_error = Some(reason.into());
                         e.fatal_connection.notify_one();
                     } else {
-                        let state =
-                            if r.status.last_connected_at.is_none() && r.status.login_fail_exit {
-                                "failed"
-                            } else {
-                                "reconnecting"
-                            };
+                        if !transient {
+                            e.event(Code::LoginFailed);
+                        }
+                        // With loginFailExit=false (or after login), frpc owns
+                        // reconnection. Never start a competing child or timer.
+                        if transient && (r.run.logged_in || !r.status.login_fail_exit) {
+                            r.status.network_retries = r.status.network_retries.saturating_add(1);
+                            network_retry = true;
+                        }
+                        let state = if !transient
+                            && r.status.last_connected_at.is_none()
+                            && r.status.login_fail_exit
+                        {
+                            "failed"
+                        } else {
+                            "reconnecting"
+                        };
                         r.status.disconnected(state);
                     }
                 }
@@ -1372,8 +1643,14 @@ fn record_line(
                             .into(),
                     );
                     e.fatal_connection.notify_one();
+                } else {
+                    e.event(Code::Disconnected);
                 }
             }
+        }
+        drop(r);
+        if network_retry {
+            e.event(crate::diagnostics::Code::NetworkRetry);
         }
     }
     if safe.len() > MAX_LOG_LINE_BYTES {

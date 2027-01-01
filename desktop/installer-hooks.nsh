@@ -10,9 +10,20 @@
 !delfile "${FRP_TEMP_HASH}"
 !undef FRP_TEMP_HASH
 
-; Tauri invokes the previously installed uninstaller *before* PREINSTALL
-; when its first upgrade option is selected. Default to updating in place
-; for older versions, while keeping explicit uninstall and repair available.
+; Tauri loads this file before the MUI pages and the product defines.
+!define MUI_WELCOMEPAGE_TITLE "欢迎安装 FRP Pilot"
+!define MUI_WELCOMEPAGE_TEXT "管理 FRP 隧道、查看网络流量和运行日志。$\r$\n$\r$\n安装程序会为这台电脑上的所有用户安装 FRP Pilot。每个 Windows 账户独立保存配置和登录设置。$\r$\n$\r$\n单击“下一步”选择安装位置。"
+!define MUI_DIRECTORYPAGE_TEXT_TOP "建议使用默认目录。需要登录前启动时，请安装到系统的 Program Files 目录下的 FRP Pilot 文件夹。"
+!define MUI_FINISHPAGE_TITLE "FRP Pilot 安装完成"
+!define MUI_FINISHPAGE_TEXT "单击“完成”关闭安装程序。启动后可在“设置”中配置随系统启动，在“运行日志”中查看连接诊断。"
+!define MUI_FINISHPAGE_RUN_TEXT "立即启动 FRP Pilot"
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "卸载会停止受管连接并移除本账户的启动登记。默认保留配置和日志，如需一并删除，请先导出备份。"
+
+; Tauri's interactive upgrade choice can launch the old uninstaller *before*
+; PREINSTALL. Both flags are needed: PassiveMode skips wizard pages and
+; UpdateMode forces PageLeaveReinstall to retain the existing installation.
+; Keep the progress page visible. The desktop also passes /R to reopen as
+; the logged-in user only after successful completion.
 !define MUI_CUSTOMFUNCTION_GUIINIT FrpDefaultUpgrade
 !macro NSIS_HOOK_PREFINISHPAGE
   Function FrpDefaultUpgrade
@@ -21,15 +32,27 @@
     StrCmp $0 "" frp_upgrade_done
     nsis_tauri_utils::SemverCompare "${VERSION}" $0
     Pop $0
-    StrCmp $0 1 frp_newer
-    StrCmp $0 0 frp_passive frp_upgrade_done
-frp_newer:
-    StrCpy $ReinstallPageCheck 2
-frp_passive:
-    ; /P skips creating the radio buttons. Tauri can read a zero from
-    ; the missing first button as "uninstall" on a same-version repair.
-    ; Keep interactive Add/Reinstall and explicit Uninstall unchanged.
-    StrCmp $PassiveMode 1 0 frp_upgrade_done
+    StrCmp $0 1 frp_upgrade
+    StrCmp $0 0 frp_same_version
+    ; The template checks /S, /P and /UPDATE. Refuse interactive downgrades
+    ; as well, instead of inviting users to uninstall a working newer build.
+    MessageBox MB_OK|MB_ICONSTOP "已安装更高版本，或无法核对版本。请使用最新的 FRP Pilot 安装包。"
+    SetErrorLevel 1
+    Quit
+frp_same_version:
+    ; Keep the interactive repair/uninstall page. A passive repair must
+    ; never infer "uninstall" from a radio button that wasn't created.
+    StrCmp $PassiveMode 1 frp_upgrade
+    StrCmp $UpdateMode 1 frp_upgrade frp_upgrade_done
+frp_upgrade:
+    ; The WiX migration branch would invoke an unrelated uninstaller before
+    ; the update flag is consulted. Never silently migrate overlapping keys.
+    Call FindWixInstall
+    StrCmp $WixSearchResult "" +4
+    MessageBox MB_OK|MB_ICONSTOP "检测到多个安装登记，无法安全覆盖。请在 Windows 的已安装应用中核对 FRP Pilot。"
+    SetErrorLevel 1
+    Quit
+    StrCpy $PassiveMode 1
     StrCpy $UpdateMode 1
 frp_upgrade_done:
     Pop $0
@@ -101,17 +124,25 @@ frp_${phase}_ok:
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
+  StrCmp $UpdateMode 1 0 frp_install_prepare
+  !insertmacro MUI_HEADER_TEXT "正在更新 FRP Pilot" "保留现有配置和启动设置，更新期间连接将短暂中断。"
+  DetailPrint "正在安全停止后台服务和受管连接…"
+frp_install_prepare:
   StrCpy $FrpResume ""
   !insertmacro FRP_MAINTAIN Install
+  DetailPrint "正在安装 FRP Pilot ${VERSION}…"
 !macroend
 !macro NSIS_HOOK_POSTINSTALL
   StrCmp $FrpResume "" frp_post_done
   StrCmp $FrpResume "orphan" 0 +3
   MessageBox MB_OK|MB_ICONINFORMATION "已修复缺失的程序文件，原登录前任务已保留并停用。若需开机连接，请在“启动与后台运行”中重新启用并验证任务。" /SD IDOK
   Goto frp_post_done
+  DetailPrint "正在恢复原有的开机启动登记…"
   !insertmacro FRP_MAINTAIN Restore
 frp_post_done:
+  DetailPrint "FRP Pilot ${VERSION} 安装完成。"
 !macroend
 !macro NSIS_HOOK_PREUNINSTALL
+  DetailPrint "正在停止受管连接并清理启动登记…"
   !insertmacro FRP_MAINTAIN Uninstall
 !macroend

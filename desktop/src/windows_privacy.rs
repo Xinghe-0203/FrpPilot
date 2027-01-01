@@ -173,6 +173,14 @@ fn create_with_descriptor(path: &Path, descriptor: &LocalAllocation) -> Result<(
     Ok(())
 }
 fn open_security(path: &Path, directory: bool, access: u32) -> Result<Handle> {
+    open_with_sharing(
+        path,
+        directory,
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+}
+fn open_with_sharing(path: &Path, directory: bool, access: u32, sharing: u32) -> Result<Handle> {
     let flags = FILE_FLAG_OPEN_REPARSE_POINT
         | if directory {
             FILE_FLAG_BACKUP_SEMANTICS
@@ -183,7 +191,7 @@ fn open_security(path: &Path, directory: bool, access: u32) -> Result<Handle> {
         CreateFileW(
             wide(path).as_ptr(),
             access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            sharing,
             null(),
             OPEN_EXISTING,
             flags,
@@ -292,6 +300,54 @@ pub(crate) fn check_boot_directory(path: &Path) -> Result<()> {
     }
     let handle = open_security(path, true, READ_CONTROL)?;
     check_handle(&handle, true, true)
+}
+
+/// Deny rename/delete of the managed directories, and writes, renames and
+/// deletion of the exact executable while it is rehashed and passed to Windows.
+pub(crate) struct InstallerLock {
+    _directories: Vec<Handle>,
+    pub file: std::fs::File,
+}
+
+pub(crate) fn lock_installer(root: &Path, path: &Path) -> Result<InstallerLock> {
+    use std::os::windows::io::FromRawHandle;
+    let downloads = root.join("downloads");
+    let transfer = path.parent().context("missing transfer directory")?;
+    if !root.is_absolute() || transfer.parent() != Some(downloads.as_path()) {
+        bail!("unexpected managed transfer directory");
+    }
+    let mut directories = Vec::new();
+    for dir in [root, downloads.as_path(), transfer] {
+        let handle = open_with_sharing(
+            dir,
+            true,
+            READ_CONTROL | GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0
+            || info.dwFileAttributes & (0x10 | 0x400) != 0x10
+        {
+            bail!("unsafe installer directory");
+        }
+        check_handle(&handle, true, false)?;
+        directories.push(handle);
+    }
+    let raw = open_with_sharing(path, false, READ_CONTROL | GENERIC_READ, FILE_SHARE_READ)?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(raw.0, &mut info) } == 0
+        || info.dwFileAttributes & (0x10 | 0x400) != 0
+        || info.nNumberOfLinks != 1
+    {
+        bail!("unsafe installer file");
+    }
+    check_handle(&raw, false, false)?;
+    let handle = raw.0;
+    std::mem::forget(raw);
+    Ok(InstallerLock {
+        _directories: directories,
+        file: unsafe { std::fs::File::from_raw_handle(handle) },
+    })
 }
 
 pub(crate) fn read_private_file(path: &Path, limit: u64) -> Result<Vec<u8>> {

@@ -299,7 +299,7 @@ export function Status({ runtime }: { runtime?: Runtime }) {
         {
           stopped: "已停止",
           starting: "启动中",
-          restarting: "等待崩溃恢复",
+          restarting: runtime.retry_reason === "network" ? "等待网络重试" : "等待崩溃恢复",
           running: "进程运行",
           stopping: "停止中",
           failed: "失败",
@@ -310,7 +310,7 @@ export function Status({ runtime }: { runtime?: Runtime }) {
     </Badge>
   );
 }
-export function ProcessStatus({ state }: { state?: string }) {
+export function ProcessStatus({ state, reason }: { state?: string; reason?: Runtime["retry_reason"] }) {
   const st = state?.toLowerCase() ?? "stopped";
   return (
     <Badge
@@ -329,7 +329,7 @@ export function ProcessStatus({ state }: { state?: string }) {
           stopped: "进程已停止",
           running: "进程运行",
           starting: "进程启动",
-          restarting: "等待崩溃恢复",
+          restarting: reason === "network" ? "等待网络重试" : "等待崩溃恢复",
           stopping: "进程停止中",
           failed: "进程失败",
           error: "进程异常",
@@ -563,7 +563,23 @@ export function monitorNote(text?: string | null) {
     return "导入配置已分配新 ID 且处于禁用状态；启用前请检查配置并安装匹配核心。";
   return text;
 }
+const sampleClock = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+});
+
 export const TrafficChart=React.memo(function TrafficChart({ samples, rate = false }: { samples: Sample[]; rate?: boolean }) {
+  const [focusTime, setFocusTime] = useState<number>();
+  const [width, setWidth] = useState(560);
+  const graph = useRef<SVGSVGElement>(null);
+  const visible = samples.length >= 2;
+  useEffect(() => {
+    if (!visible || !graph.current || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width) setWidth(Math.max(240, Math.round(entry.contentRect.width)));
+    });
+    observer.observe(graph.current);
+    return () => observer.disconnect();
+  }, [visible]);
   const format = (n: number) => size(n) + (rate ? "/s" : "");
   if (samples.length < 2)
     return (
@@ -573,7 +589,7 @@ export const TrafficChart=React.memo(function TrafficChart({ samples, rate = fal
         detail={rate ? "连续采样后显示网卡收发速率趋势。" : "至少两次有效服务器读数后显示流量趋势。"}
       />
     );
-  const w = 640,
+  const w = width,
     h = 164,
     left = rate ? 78 : 57,
     right = 15,
@@ -592,9 +608,32 @@ export const TrafficChart=React.memo(function TrafficChart({ samples, rate = fal
     samples.map((s, i) => x(s, i) + "," + y(s, k)).join(" ");
   const inputPoints = series("input");
   const outputPoints = series("output");
+  const before = samples.findIndex(s => s.t === focusTime);
+  const index = before < 0 ? samples.length - 1 : before;
+  const active = samples[index];
+  const inputLabel = rate ? "接收" : "入站";
+  const outputLabel = rate ? "发送" : "出站";
+  const inspect = (e: React.PointerEvent) => {
+    const transform = graph.current?.getScreenCTM();
+    if (!transform?.a) return;
+    const px = (e.clientX - transform.e) / transform.a;
+    const t = first + (last - first) * (px - left) / (w - left - right);
+    // Samples are not equally spaced during warm-up and network recovery.
+    const nearest = samples.reduce((best, s) => Math.abs(s.t - t) < Math.abs(best.t - t) ? s : best);
+    setFocusTime(nearest.t);
+  };
+  const seek = (event: React.KeyboardEvent) => {
+    const position = {ArrowRight: index + 1, ArrowUp: index + 1, ArrowLeft: index - 1,
+      ArrowDown: index - 1, Home: 0, End: samples.length - 1}[event.key];
+    if (position === undefined) return;
+    event.preventDefault();
+    setFocusTime(samples[Math.max(0, Math.min(samples.length - 1, position))].t);
+  };
   return (
     <>
+      <div className="chart-inspector">
       <svg
+        ref={graph}
         className="chart"
         role="img"
         aria-label={rate ? "本机网卡速率趋势，接收实线，发送虚线" : "服务器累计流量采样趋势，入站实线，出站虚线"}
@@ -656,26 +695,36 @@ export const TrafficChart=React.memo(function TrafficChart({ samples, rate = fal
                 fill="var(--chart-out)"
                 transform={`rotate(45 ${x(s, i)} ${y(s, "output")})`}
               />
-              <title>
-                {new Date(s.t).toLocaleTimeString("zh-CN")} · 入站{" "}
-                {format(s.input)} · 出站 {format(s.output)}
-              </title>
             </g>
           ))}
+        {before >= 0 && <g className="sample-crosshair">
+          <line x1={x(active,index)} x2={x(active,index)} y1={top} y2={h - bottom}
+            stroke="var(--muted)" opacity=".55" strokeDasharray="2 3" />
+          <circle cx={x(active,index)} cy={y(active,"input")} r="4" fill="var(--chart-in)"/>
+          <circle cx={x(active,index)} cy={y(active,"output")} r="4" fill="var(--chart-out)"/>
+        </g>}
         <text x={left} y={h - 5}>
-          {new Date(first).toLocaleTimeString("zh-CN")}
+          {sampleClock.format(first)}
         </text>
         <text x={w - right} y={h - 5} textAnchor="end">
-          {new Date(last).toLocaleTimeString("zh-CN")}
+          {sampleClock.format(last)}
         </text>
       </svg>
+        <div className="sample-slider" role="slider" tabIndex={0} aria-label="查看历史采样"
+          aria-valuemin={1} aria-valuemax={samples.length} aria-valuenow={index+1}
+          aria-valuetext={`${sampleClock.format(active.t)}，${inputLabel} ${format(active.input)}，${outputLabel} ${format(active.output)}`}
+          onPointerMove={inspect} onPointerDown={inspect}
+          onPointerLeave={e => {if (e.pointerType === "mouse") setFocusTime(undefined);}}
+          onBlur={() => setFocusTime(undefined)} onKeyDown={seek}/>
+      </div>
       <div className="chart-legend">
         <span>
-          <span className="legend-line" /> {rate ? "接收速率" : "入站累计"}
+          <span className="legend-line" /> {inputLabel} {format(active.input)}
         </span>
         <span>
-          <span className="legend-line out" /> {rate ? "发送速率" : "出站累计"}
+          <span className="legend-line out" /> {outputLabel} {format(active.output)}
         </span>
+        <span className="sample-clock">{before < 0 ? "最新" : "采样"} {sampleClock.format(active.t)}</span>
       </div>
     </>
   );

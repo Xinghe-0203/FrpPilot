@@ -10,6 +10,9 @@ use std::{
 };
 use url::{Origin, Url};
 
+#[cfg(windows)]
+pub mod install;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Export,
@@ -234,6 +237,17 @@ pub fn save(
     cookie: header::HeaderValue,
     root: &Path,
 ) -> Result<PathBuf, &'static str> {
+    let response = fetch(selected, expected_origin, kind, cookie)?;
+    let (name, size, sha) = metadata(response.headers(), kind).ok_or("附件响应校验失败")?;
+    publish(response, kind, root, name, size, sha.as_deref())
+}
+
+fn fetch(
+    selected: &Url,
+    expected_origin: &Origin,
+    kind: Kind,
+    cookie: header::HeaderValue,
+) -> Result<reqwest::blocking::Response, &'static str> {
     let (url, actual_kind) = request_url(selected, expected_origin).ok_or("非法下载地址")?;
     if actual_kind != kind || &url != selected {
         return Err("非法下载地址");
@@ -255,10 +269,20 @@ pub fn save(
     if response.status() != StatusCode::OK || response.url() != &url {
         return Err("附件授权已失效或下载请求失败，请重新准备");
     }
-    let (name, size, sha) = metadata(response.headers(), kind).ok_or("附件响应校验失败")?;
+    Ok(response)
+}
+
+fn publish(
+    response: reqwest::blocking::Response,
+    kind: Kind,
+    root: &Path,
+    name: &str,
+    size: u64,
+    sha: Option<&str>,
+) -> Result<PathBuf, &'static str> {
     let destination = super::reserve_download_destination(root, kind, Path::new(name))
         .ok_or("无法创建私有下载目录")?;
-    if let Err(error) = write_verified(response, &destination, size, sha.as_deref()) {
+    if let Err(error) = write_verified(response, &destination, size, sha) {
         if let Some(parent) = destination.parent() {
             let _ = fs::remove_dir(parent);
         }

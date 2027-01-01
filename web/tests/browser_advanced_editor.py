@@ -2,9 +2,10 @@
 UI-generated TOML to the official native frpc verify when FRPC_VERIFY is supplied.
 No real server is contacted; all credentials and domains are disposable fixture values.
 """
-import os, re, pathlib, subprocess, tempfile, threading, tomllib
+import os, re, pathlib, subprocess, sys, tempfile, threading, tomllib
 from http.server import ThreadingHTTPServer
 from playwright.sync_api import sync_playwright, expect
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from browser_fixture import Handler, profiles
 
 server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

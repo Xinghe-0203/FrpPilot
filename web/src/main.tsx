@@ -85,7 +85,7 @@ import {
   monitorNote,
   type Notice,
 } from "./components";
-import { nextServerTraffic, type ServerTraffic } from "./server-traffic";
+import { latestInterval, nextServerTraffic, type ServerTraffic } from "./server-traffic";
 import { ProfileEditor } from "./profile-editor";
 import {
   InspectorTabs,
@@ -101,6 +101,7 @@ import {
   canOperate,
 } from "./profile-manager";
 import { BackupPanel, AppUpdatePanel } from "./settings-panels";
+import { DiagnosticsPanel } from "./diagnostics-panel";
 import {
   TelemetrySourcesPanel,
   ProfileTelemetryPanel,
@@ -192,6 +193,7 @@ function App() {
       detail: string;
       run: () => Promise<void>;
     } | null>(null),
+    [diagnostics, setDiagnostics] = useState(false),
     [selectedLog, setSelectedLog] = useState(""),
     [logSnapshot, setLogSnapshot] = useState<LogSnapshot | null>(null),
     [logSearch, setLogSearch] = useState(""),
@@ -232,6 +234,7 @@ function App() {
   const media = useMemo(() => window.matchMedia("(prefers-color-scheme: dark)"), []);
   const [view, setView] = useState<"local" | "remote" | null>(null);
   const metrics = server?.metrics;
+  const serverChange = server && latestInterval(server.samples);
   const dashboardTotals = metrics?.source === "frps_dashboard";
   const metricAvailable = metrics?.source === "frps_prometheus" || dashboardTotals;
   const localView = view ? view === "local" : !metricAvailable;
@@ -248,7 +251,7 @@ function App() {
     signal?: AbortSignal;
   } | null>(null);
   const lastVersionStatus = useRef("");
-  const logTarget = session?.authenticated && page === "logs" ? selectedLog : "";
+  const logTarget = session?.authenticated && page === "logs" && !diagnostics ? selectedLog : "";
   const logView = logSnapshot?.id === logTarget ? logSnapshot : null;
   // A paused manual refresh is fulfilled only by a completed read. If the
   // window hides mid-request, restore that read without starting a poll loop.
@@ -349,7 +352,7 @@ function App() {
     setToken();setSession({authenticated:false,setup_required:false});
     setProfiles([]);setRuntime([]);setInstalled([]);setCatalogLoaded(false);
     setCatalogError("");setHealth(null);lastVersionStatus.current="";setVersionProblems(null);setProblemError("");setProblemBusy(false);
-    setServer(null);setView(null);logFlight.current?.abort();setLogSnapshot(null);
+    setServer(null);setView(null);logFlight.current?.abort();setLogSnapshot(null);setDiagnostics(false);
     setTelemetrySettings(null);setTelemetrySettingsError("");
     // Never resurrect plaintext configuration, password fields or stale confirmations
     // from a previous login when a new session starts.
@@ -534,7 +537,9 @@ function App() {
       try {
         const m = await api<Metrics>("/metrics", "GET", undefined, ctrl.signal);
         if (ctrl.signal.aborted) return;
-        if (!Array.isArray(m?.proxies)) throw Error();
+        if (!Array.isArray(m?.proxies) || m.proxies.some(p => typeof p?.name !== "string" ||
+          (p.status != null && typeof p.status !== "string")) ||
+          (m.warning != null && typeof m.warning !== "string")) throw Error();
         setServer(previous => nextServerTraffic(previous, m, sampling));
         setServerPending(false);
       } catch (e) {
@@ -1223,7 +1228,7 @@ function App() {
                     <button aria-pressed={!localView} onClick={() => setView("remote")}>FRPS</button>
                   </div>
                 </div>
-                {localView ? <LocalTraffic local={local}/> : !metricAvailable && serverPending ?
+                {localView ? <LocalTraffic local={local} interval={sampling} onInterval={setSampling}/> : !metricAvailable && serverPending ?
                   <p className="small muted" role="status">正在连接 FRPS Dashboard…</p> : !metricAvailable ? <Empty
                   title={metrics?.source === "unconfigured" ? "尚未配置全局监控" : "暂无服务器读数"}
                   detail={monitorNote(metrics?.warning) || "可切换至本机网卡，或在设置中检查 Dashboard。"}
@@ -1234,16 +1239,22 @@ function App() {
                       <ArrowDown size={14} /> 服务器入站累计
                     </span>
                     <strong>{size(server?.input)}</strong>
+                    <span className="small muted">{serverChange
+                      ? `近 ${serverChange.seconds.toFixed(1)} 秒 +${size(serverChange.input)}` : "本次增量 —"}</span>
                   </div>
                   <div className="usage-metric">
                     <span className="metric-label">
                       <ArrowUp size={14} /> 服务器出站累计
                     </span>
                     <strong>{size(server?.output)}</strong>
+                    <span className="small muted">{serverChange
+                      ? `近 ${serverChange.seconds.toFixed(1)} 秒 +${size(serverChange.output)}` : "本次增量 —"}</span>
                   </div>
                 </div>
                 <div className="chart-region">
-                  <TrafficChart samples={server?.samples ?? []} />
+                  {server?.input == null || server.output == null
+                    ? <p className="small muted" role="status">服务器未返回完整的双向计数。已有读数仍可查看，补齐后恢复趋势。</p>
+                    : <TrafficChart samples={server.samples} />}
                 </div>
                 <p className="chart-caption">
                   <Info
@@ -1370,7 +1381,7 @@ function App() {
                             </td>
                             <td>{p.version}</td>
                             <td>
-                              <ProcessStatus state={rt(p)?.state} />
+                              <ProcessStatus state={rt(p)?.state} reason={rt(p)?.retry_reason} />
                             </td>
                             <td>
                               <Status runtime={rt(p)} />
@@ -1574,7 +1585,7 @@ function App() {
                       }
                       action={
                         <div className="line">
-                          <ProcessStatus state={r?.state} />
+                          <ProcessStatus state={r?.state} reason={r?.retry_reason} />
                           <Status runtime={r} />
                         </div>
                       }
@@ -1629,6 +1640,7 @@ function App() {
                         <Button
                           onClick={() => {
                             setSelectedLog(p.id);
+                            setDiagnostics(false);
                             go("logs");
                           }}
                         >
@@ -1732,7 +1744,9 @@ function App() {
                                 <div className="info-row">
                                   <span className="muted">初次登录失败</span>
                                   <strong>
-                                    {r.login_fail_exit === false
+                                    {r.network_retry_enabled
+                                      ? "临时网络故障持续重试"
+                                      : r.login_fail_exit === false
                                       ? "按客户端机制自动重试"
                                       : r.login_fail_exit === true
                                         ? "退出客户端"
@@ -1740,6 +1754,12 @@ function App() {
                                   </strong>
                                 </div>
                               </>
+                            )}
+                            {r?.network_retries !== undefined && (
+                              <div className="info-row">
+                                <span className="muted">网络重试次数</span>
+                                <strong>{r.network_retries}</strong>
+                              </div>
                             )}
                             {r?.crash_restarts !== undefined && (
                               <>
@@ -1752,7 +1772,8 @@ function App() {
                                   <strong>{date(r.last_crash_at)}</strong>
                                 </div>
                                 <div className="info-row">
-                                  <span className="muted">下次恢复尝试</span>
+                                  <span className="muted">{r.retry_reason === "network" ? "下次网络重试" :
+                                    r.retry_reason === "crash" ? "下次崩溃恢复" : "下次恢复尝试"}</span>
                                   <strong>{date(r.next_retry_at)}</strong>
                                 </div>
                               </>
@@ -1773,8 +1794,8 @@ function App() {
                             )}
                           </div>
                           <p className="small muted" style={{ marginTop: 8 }}>
-                            崩溃恢复：曾成功登录的客户端意外退出后按退避机制重启，最多连续
-                            7 次。手动停止、认证或首次登录失败不会触发此恢复。
+                            {r?.network_retry_enabled && "随服务启动后，临时网络故障会触发自动重试，不占用崩溃恢复次数。"}
+                            已登录的客户端意外退出后，最多连续恢复 7 次。手动停止或认证被拒会终止重试。
                           </p>
                           <ProfileProbe
                             key={p.id}
@@ -2080,9 +2101,15 @@ function App() {
           <>
             <Head
               title="运行日志"
-              detail="查看客户端运行日志，定位配置、认证及网络问题。"
+              detail="客户端原始日志仅保留在内存中。启动与诊断只持久化脱敏事件。"
+              action={<div className="monitor-switch log-modes" role="group" aria-label="选择日志视图">
+                <button aria-pressed={!diagnostics} onClick={() => setDiagnostics(false)}>实时日志</button>
+                <button aria-pressed={diagnostics} onClick={() => setDiagnostics(true)}>启动与诊断</button>
+              </div>}
             />
-            <Card
+            {diagnostics ?
+              <DiagnosticsPanel active={foreground} profiles={profiles} desktop={nativeDesktop} unauthorized={unauthorized}/> :
+              <Card
               title="日志查看器"
               subtitle={
                 logPaused
@@ -2185,7 +2212,7 @@ function App() {
               <p className="small muted" style={{ marginTop: 10 }}>
                 自动移除常见凭据字段，但无法识别任意自由文本中的秘密；分享前请检查域名、地址和其他隐私信息。
               </p>
-            </Card>
+              </Card>}
           </>
         )}
         {page === "settings" && (
@@ -2259,6 +2286,7 @@ function App() {
               </Card>
               <div style={{marginTop:16}}><Card title="界面性能" subtitle="默认保留完整动效。远程桌面或低性能设备可选择减少效果，不影响后台连接。"><Field label="视觉效果"><select value={effects} onChange={e=>setEffects(e.target.value)}><option value="full">完整玻璃效果</option><option value="reduced">减少效果</option></select></Field></Card></div>
               {nativeDesktop && <StartupPanel active={page==="settings" && settingsTab==="general"}
+                onDiagnostics={() => {setDiagnostics(true); go("logs");}}
                 profiles={profiles} saving={!!working} onAutoStart={(p, enabled) => {
                   const epoch = authEpoch.current;
                   void action("auto-start-" + p.id, async () => {
@@ -2541,7 +2569,7 @@ function App() {
               hidden={settingsTab !== "backup"}
             >
               <BackupPanel desktop={nativeDesktop} onImported={() => refresh()} />
-              <AppUpdatePanel desktop={nativeDesktop} />
+              <AppUpdatePanel desktop={nativeDesktop} active={settingsTab === "backup"} />
             </div>
             <div
               className="settings-tabpanel"

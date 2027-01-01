@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { desktopBridge } from "./desktop";
 import { CloudDownload, Shield, RefreshCw } from "lucide-react";
 import {
   api,
@@ -289,14 +290,24 @@ function checkedUpdate(value: AppUpdate): AppUpdate {
   return value;
 }
 
-export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
+export function AppUpdatePanel({ desktop = false, active = true }: { desktop?: boolean; active?: boolean }) {
+  const bridge = desktop ? desktopBridge() : undefined;
+  const canInstall = bridge?.platform === "windows" && bridge.installUpdate === true;
+  const inFlight = useRef<AbortController | null>(null);
+  const [stage, setStage] = useState<"idle" | "fetch" | "install" | "started">("idle");
+  const preparing = stage !== "idle";
   const [result, setResult] = useState<AppUpdate | null>(null),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
-    [preparing, setPreparing] = useState(false),
     [prepared, setPrepared] = useState<
       (PreparedUpdate & { expiresAt: number }) | null
     >(null);
+  useEffect(() => {
+    // Changing pages must not leave a pending download that later quits the
+    // application. After handoff, only the native installer controls exit.
+    if (!active) inFlight.current?.abort();
+    return () => inFlight.current?.abort();
+  }, [active]);
   useEffect(() => {
     if (!prepared) return;
     const timer = setTimeout(
@@ -321,16 +332,28 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
   const release = safeOfficialRelease(result?.release_url),
     file = safeOfficialRelease(result?.asset?.url),
     manifest = safeOfficialRelease(result?.asset?.checksums_url);
-  const prepare = async () => {
-    if (!result?.asset || !result.latest_version || !result.update_available || !manifest)
+  const prepare = async (install = false) => {
+    if (!active || preparing || inFlight.current || !result?.asset || !result.latest_version || !result.update_available || !manifest)
       return;
-    setPreparing(true);
+    const version = result.compatible_version ?? result.latest_version;
+    const controller = new AbortController();
+    inFlight.current = controller;
+    setStage("fetch");
     setPrepared(null);
     setError("");
     try {
+      if (install) {
+        const prefix = "https://github.com/Xinghe-0203/FrpPilot/releases/download/v" + version + "/";
+        if (!canInstall || !/^\d+\.\d+\.\d+$/.test(version) ||
+            !/^FRP-Pilot-windows-(x64|arm64)\.exe$/.test(result.asset.name) ||
+            file !== prefix + result.asset.name || manifest !== prefix + "SHA256SUMS") {
+          throw Error("无法确认 Windows 正式版安装包，请重新检查更新。");
+        }
+      }
       const v = await api<PreparedUpdate>("/app-update/prepare", "POST", {
-        version: result.compatible_version ?? result.latest_version,
-      });
+        version,
+      }, controller.signal);
+      controller.signal.throwIfAborted();
       if (
         typeof v?.ticket !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(v.ticket) ||
         v.name !== result.asset.name ||
@@ -340,14 +363,23 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
         v.expires_in_seconds <= 0
       )
         throw Error("下载校验回执与官方版本信息不一致，已拒绝提供链接");
+      if (install && bridge) {
+        if (desktopBridge() !== bridge) throw Error("桌面会话已更换，请重新检查更新。");
+        setStage("install");
+        const response = await bridge.request<{started: boolean}>("install-update", { ticket: v.ticket, version });
+        if (response?.started !== true) throw Error("未确认安装程序已启动，请先检查安装窗口。");
+        setStage("started");
+        return;
+      }
       setPrepared({
         ...v,
         expiresAt: Date.now() + v.expires_in_seconds * 1000,
       });
     } catch (e) {
-      setError(updateFailure(e));
+      if (!controller.signal.aborted) setError(updateFailure(e));
     } finally {
-      setPreparing(false);
+      inFlight.current = null;
+      setStage(current => current === "started" ? current : "idle");
     }
   };
   return (
@@ -361,7 +393,7 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
         </Button>
       }
     >
-      {error && <div className="banner error">{error}</div>}
+      {error && <div className="banner error" role="alert">{error}</div>}
       {result ? (
         <>
           <div className="info-list">
@@ -412,21 +444,31 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
               </>
             )}
           </div>
+          {canInstall && result.asset && manifest && (
+            <div className="banner" style={{ marginTop: 12 }} role="status">
+              下载并校验通过后将打开中文安装程序。允许 Windows 授权后，FRP Pilot 将退出并在原目录覆盖升级，保留配置。转发会短暂中断，请先保存正在编辑的内容。
+            </div>
+          )}
           <div className="actions" style={{ marginTop: 12 }}>
             {result.update_available &&
               file &&
               result.asset &&
               /^[a-f0-9]{64}$/i.test(result.asset.sha256) && (
                 <>
+                  {canInstall && (
+                    <Button kind="primary" disabled={preparing || !manifest} onClick={() => void prepare(true)}>
+                      <CloudDownload size={15} />
+                      {stage === "install" ? "正在打开安装程序…" : stage === "started" ? "安装程序已启动" : "立即下载并安装"}
+                    </Button>
+                  )}
                   <Button
-                    kind={prepared ? "" : "primary"}
+                    kind={prepared || canInstall ? "" : "primary"}
                     disabled={preparing||!manifest}
                     onClick={() => void prepare()}
                   >
                     <CloudDownload size={15} />
-                    {preparing
-                      ? "正在下载并校验…"
-                      : prepared
+                    {canInstall ? "仅下载安装包" : preparing
+                      ? "正在下载并校验…" : prepared
                         ? "重新下载并校验"
                         : "下载并校验安装包"}
                   </Button>
@@ -474,10 +516,14 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
               </a>
             )}
           </div>
-          {preparing && (
-            <p className="small muted" role="status" style={{ marginTop: 10 }}>
-              正在下载官方文件到私有临时区并校验大小与 SHA-256；可能需要几分钟。
-            </p>
+          {stage === "fetch" && (
+            <div className="actions" role="status" style={{ marginTop: 10 }}>
+              <span className="small muted">正在下载官方文件并校验大小与 SHA-256，可能需要几分钟。</span>
+              <Button onClick={() => inFlight.current?.abort()}>取消本次更新</Button>
+            </div>
+          )}
+          {(stage === "install" || stage === "started") && (
+            <p className="small muted" role="status">文件已校验，正在交给 Windows 安装。请查看系统授权提示和安装窗口。</p>
           )}
           {prepared && (
             <p
@@ -485,7 +531,7 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
               role="status"
               style={{ marginTop: 10 }}
             >
-              文件已通过完整校验，可在链接有效期内保存；一次下载后链接失效。
+              文件已通过完整校验，可在链接有效期内保存。一次下载后链接失效。
             </p>
           )}
         </>
@@ -495,7 +541,7 @@ export function AppUpdatePanel({ desktop = false }: { desktop?: boolean }) {
         </p>
       )}
       <p className="small muted" style={{ marginTop: 12 }}>
-        管理服务只下载并校验安装包，安装需手动启动。升级期间转发会短暂中断。
+        {canInstall ? "选择仅下载时，可在核验后保存文件，稍后自行安装。" : "安装包校验完成后请保存并手动安装。升级期间转发会短暂中断。"}
         {" "}<a href="https://github.com/Xinghe-0203/FrpPilot/releases" target="_blank" rel="noopener noreferrer">查看所有版本（含预发行版）</a>
       </p>
       {desktop && (

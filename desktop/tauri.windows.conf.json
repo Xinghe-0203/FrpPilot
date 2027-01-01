@@ -5,8 +5,16 @@
       "../licenses/FRP-LICENSE.txt": "FRP-LICENSE.txt"
     },
     "windows": {
+      "allowDowngrades": false,
       "nsis": {
         "installMode": "perMachine",
+        "languages": ["SimpChinese"],
+        "displayLanguageSelector": false,
+        "customLanguageFiles": {
+          "SimpChinese": "installer-zh-CN.nsh"
+        },
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
         "installerHooks": "installer-hooks.nsh"
       },
       "webviewInstallMode": {

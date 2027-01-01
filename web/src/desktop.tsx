@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowDownToLine, FolderOpen, Maximize2, Minus, Monitor, Network, RefreshCw, Server, Settings, X } from "lucide-react";
+import { ArrowDownToLine, FolderOpen, Maximize2, Minus, Monitor, Network, RefreshCw, Server, Settings, Stethoscope, X } from "lucide-react";
 import { Badge, Button, Card, Modal } from "./components";
 import { redactDiagnostic } from "./operations";
 import type { Profile } from "./api";
@@ -23,12 +23,13 @@ export type StartupState = {
 };
 type BootCheck = { ok: boolean; code?: number; message: string };
 type StartupChange = "set-login-startup" | "set-boot-startup" | "set-login-fallback";
-type DesktopAction = StartupChange | "get-startup" | "test-boot-startup" |
+type DesktopAction = StartupChange | "get-startup" | "test-boot-startup" | "install-update" |
   "remove-boot-startup" | "open-startup-settings" | "open-data-dir" | "hide-to-tray" | "minimize" | "toggle-maximize" | "close" | "start-drag" | "reconnect";
 type DesktopBridge = {
   platform: string;
   customTitlebar: boolean;
-  request<T = unknown>(action: DesktopAction, payload?: { enabled: boolean } | { confirmed: true }): Promise<T>;
+  installUpdate?: boolean;
+  request<T = unknown>(action: DesktopAction, payload?: { enabled: boolean } | { confirmed: true } | {ticket: string; version: string}): Promise<T>;
 };
 declare global {
   interface Window {
@@ -176,11 +177,12 @@ export function DesktopTitlebar() {
   </>;
 }
 
-export function StartupPanel({ active, profiles, saving, onAutoStart }: {
+export function StartupPanel({ active, profiles, saving, onAutoStart, onDiagnostics }: {
   active: boolean;
   profiles: Profile[];
   saving: boolean;
   onAutoStart: (profile: Profile, enabled: boolean) => void;
+  onDiagnostics: () => void;
 }) {
   const [state, setState] = useState<StartupState | null>(null);
   const [pending, setPending] = useState(false);
@@ -338,7 +340,10 @@ export function StartupPanel({ active, profiles, saving, onAutoStart }: {
   return <div className="startup-settings" id="desktop-startup-settings">
     <Card title="启动与后台运行"
       subtitle="系统自启决定何时启动管理器。只有已启用且勾选「随服务启动」的连接才会自动运行。"
-      action={<Button disabled={pending} onClick={() => { void read(); }}><RefreshCw size={14} />刷新状态</Button>}>
+      action={<div className="actions startup-tools">
+        <Button disabled={pending} onClick={onDiagnostics}><Stethoscope size={14} />启动与诊断</Button>
+        <Button disabled={pending} onClick={() => { void read(); }}><RefreshCw size={14} />刷新状态</Button>
+      </div>}>
       {!state && !error && <p className="small muted" role="status">正在读取系统启动状态…</p>}
       {error && <p className="banner error" role="alert">{error}</p>}
       {notice && <p className="banner success" role="status">{notice}</p>}

@@ -2957,6 +2957,34 @@ body,
 :root[data-desktop-frame="true"] .shell { min-height: calc(100vh - 36px); }
 :root[data-desktop-frame="true"] .sidebar { top: 46px; height: calc(100vh - 56px); }
 .startup-settings { margin-top: 16px; scroll-margin-top: 48px; }
+.startup-settings .card-top, .diagnostics .card-top { flex-wrap: wrap; }
+.startup-tools { margin-inline-start: auto; }
+.log-modes { flex: none; white-space: nowrap; }
+.diagnostics { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.diagnostic-tools {
+  display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto;
+  align-items: end; gap: 12px; margin-bottom: 12px;
+}
+.diagnostic-tools .field, .diagnostic-tools select { min-width: 0; text-overflow: ellipsis; }
+.diagnostic-tools > span { padding-bottom: 8px; }
+.diagnostic-empty, .diagnostic-list { margin: 12px 0 0; padding: 0; }
+.diagnostic-list.checks { max-height: 19rem; overflow-y: auto; }
+.diagnostic-row {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; align-items: start;
+  padding: 11px 0; overflow-wrap: anywhere; border-top: 1px solid var(--line);
+}
+.diagnostic-row:last-child { padding-bottom: 0; }
+.diagnostic-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 12px; }
+.diagnostic-meta time { font-variant-numeric: tabular-nums; }
+.diagnostic-meta code { font-size: 11px; color: var(--muted); }
+.diagnostic-row p { font-size: 13px; margin: 4px 0 0; line-height: 1.55; }
+.diagnostic-error p { color: var(--danger); }
+.diagnostic-warn p { color: var(--warn); }
+@media (max-width: 640px) {
+  .diagnostic-tools { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .diagnostic-tools > span { grid-column: 1 / -1; padding-bottom: 0; }
+  .startup-tools { margin-inline-start: 0; }
+}
 .startup-owner {
   display: flex; align-items: flex-start; gap: 10px; margin-top: 14px; padding: 12px 14px;
   background: var(--accent); border-radius: 12px; overflow-wrap: anywhere;
@@ -2970,6 +2998,54 @@ body,
 .startup-history time { display: inline-block; color: var(--muted); font-variant-numeric: tabular-nums; }
 .startup-history .history-error { color: var(--danger); font-weight: 600; }
 .traffic-heading { flex-wrap: wrap; align-items: center; }
+.traffic-heading > div { min-width: 0; }
+.nic-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 80px 32px;
+  gap: 7px;
+  align-items: center;
+  margin: 0 0 12px;
+}
+.nic-controls select {
+  min-width: 0;
+  width: 100%;
+  height: 32px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0 8px;
+  text-overflow: ellipsis;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+.nic-controls option { background: var(--raised); }
+.nic-preview {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: 12px;
+  margin-top: 12px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.nic-preview > span { display: inline-flex; align-items: center; gap: 5px; }
+.nic-preview .badge { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.nic-preview span:nth-of-type(2) svg { color: var(--chart-in); }
+.nic-preview span:nth-of-type(3) svg { color: var(--chart-out); }
+.nic-preview button { margin-left: auto; }
+.chart-inspector { position: relative; min-width: 0; }
+.chart-inspector .chart { display: block; height: 164px; }
+.sample-slider { position: absolute; inset: 0; cursor: crosshair; touch-action: pan-y; border-radius: 8px; }
+.sample-slider:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.chart-legend { flex-wrap: wrap; gap: 5px 14px; font-variant-numeric: tabular-nums; }
+.chart-legend > span { white-space: nowrap; }
+.sample-clock { margin-left: auto; }
+.usage-metrics { flex-wrap: wrap; row-gap: 12px; }
+.usage-metric strong { overflow-wrap: anywhere; }
 .traffic-heading .small { overflow-wrap: anywhere; }
 .monitor-switch { display: flex; gap: 2px; padding: 3px; border: 1px solid var(--border); background: var(--surface); border-radius: 18px; }
 .monitor-switch button { border: 0; padding: 6px 11px; border-radius: 15px; background: transparent; font-size: 12px; color: var(--muted); }

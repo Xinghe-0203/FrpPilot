@@ -287,6 +287,20 @@ impl VersionManager {
         })
     }
 
+    /// Startup only needs to know if a usable core already exists. Keep the
+    /// full digest and ownership checks, but don't hash older cores needlessly.
+    pub async fn has_verified_core(&self) -> Result<bool> {
+        let guard = self.mutation.clone().lock_owned().await;
+        let root = self.root.clone();
+        let platform = self.platform;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            Ok(installed_candidates(&root)?.into_iter().any(|(version, path)| {
+                validate_installed(&path, &version.to_string(), platform).is_ok()
+            }))
+        }).await?
+    }
+
     pub async fn installed(&self) -> Result<Vec<InstalledVersion>> {
         let _guard = self.mutation.lock().await;
         self.installed_unlocked().await

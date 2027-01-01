@@ -322,16 +322,22 @@ export function ProfileEditor({
                     ))}
                   </select>
                 </Field>
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    checked={config.loginFailExit !== false}
-                    onChange={(e) =>
-                      update((c) => (c.loginFailExit = e.target.checked))
-                    }
-                  />
-                  <strong>首次登录失败自动退出（取消后最多尝试 30 次）</strong>
-                </label>
+                <Field label="首次登录失败">
+                  <select
+                    value={config.loginFailExit === undefined ? "default" : String(config.loginFailExit)}
+                    onChange={e => {
+                      const choice = e.target.value;
+                      update(c => {
+                        if (choice === "default") delete c.loginFailExit;
+                        else c.loginFailExit = choice === "true";
+                      });
+                    }}
+                  >
+                    <option value="default">默认 · 随服务启动时等待网络</option>
+                    <option value="true">退出客户端</option>
+                    <option value="false">由 frpc 自动重试</option>
+                  </select>
+                </Field>
                 <label className="check">
                   <input
                     type="checkbox"
@@ -347,10 +353,12 @@ export function ProfileEditor({
                   <strong>TLS 加密连接</strong>
                 </label>
                 <p className="small muted" style={{ gridColumn: "1/-1" }}>
-                  TLS
-                  加密不自动证明服务器身份；托管模式对外部证书文件有限制。初次登录重试上限为
-                  30 次；曾登录成功后的网络恢复由 FRP
-                  管理。已知认证错误需要修正配置后手动重试。
+                  {config.loginFailExit === true
+                    ? "首次登录失败后退出，即使随服务启动也不会等待网络恢复。"
+                    : "随服务启动时，识别到临时网络故障会逐步延长间隔并持续重试。" +
+                      (config.loginFailExit === false ? "手动启动最多尝试 30 次。" : "手动启动首次登录失败后退出。")}
+                  明确的认证拒绝会停止重试，请先修正凭据。成功登录后的断线重连由 frpc 处理。
+                  TLS 加密不自动证明服务器身份，托管模式对外部证书文件有限制。
                 </p>
               </div>
               <AdvancedTransport value={config} edit={update}

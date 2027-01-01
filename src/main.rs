@@ -5,6 +5,7 @@ mod backup;
 mod bundled_pin;
 mod config;
 mod desktop_boot;
+mod diagnostics;
 mod exports;
 mod local_stats;
 mod metrics;
@@ -23,6 +24,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use clap::Parser;
+use diagnostics::{Code, Journal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -307,9 +309,31 @@ async fn desktop_control(
     }
     response(proof)
 }
-async fn list_profiles(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
+// A validator only saves serialization after the normal session check. The
+// response remains no-store and clients without validators still get full JSON.
+fn poll_revision(headers: &HeaderMap) -> Option<uuid::Uuid> {
+    let tag = headers.get(header::IF_NONE_MATCH)?.to_str().ok()?;
+    let inner = tag.strip_prefix('"')?.strip_suffix('"')?;
+    uuid::Uuid::parse_str(inner)
+        .ok()
+        .filter(|id| id.to_string() == inner)
+}
+fn poll_reply<T: Serialize>(tag: uuid::Uuid, data: Option<T>) -> Response {
+    let mut response = match data {
+        Some(rows) => Json(rows).into_response(),
+        None => StatusCode::NOT_MODIFIED.into_response(),
+    };
+    if let Ok(value) = HeaderValue::from_str(&format!("\"{tag}\"")) {
+        response.headers_mut().insert(header::ETAG, value);
+    }
+    response
+}
+async fn list_profiles(State(a): State<App>, h: HeaderMap) -> ApiResult<Response> {
     guard(&a, &h, false)?;
-    response(a.store.list_summaries().await)
+    let profiles = a.store.snapshot();
+    let rows = (poll_revision(&h) != Some(profiles.revision))
+        .then(|| profiles.summaries.values().collect::<Vec<_>>());
+    Ok(poll_reply(profiles.revision, rows))
 }
 fn profile_view(p: &Profile) -> ApiResult<Value> {
     let mut value = serde_json::to_value(p).map_err(|_| {
@@ -813,27 +837,26 @@ async fn client_status(
         )
     }
 }
-async fn runtime(State(a): State<App>, h: HeaderMap) -> ApiResult<Json<Value>> {
+async fn runtime(State(a): State<App>, h: HeaderMap) -> ApiResult<Response> {
     guard(&a, &h, false)?;
-    let current = a.supervisor.statuses().await;
-    let mut all = current;
-    for p in a.store.list_summaries().await {
-        if !all.iter().any(|s| s.profile_id == p.id) {
-            let mut status = RuntimeStatus::stopped(&p.id);
-            status.login_fail_exit = p.login_fail_exit;
-            all.push(status);
-        }
-    }
-    response(all)
+    let (tag, rows) = a
+        .supervisor
+        .runtime_view(&a.store.snapshot(), poll_revision(&h))
+        .await;
+    Ok(poll_reply(tag, rows))
 }
 async fn logs(
     State(a): State<App>,
     h: HeaderMap,
     ApiPath(id): ApiPath<String>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     guard(&a, &h, false)?;
-    let _ = a.store.get(&id).await?;
-    response(a.supervisor.logs(&id).await)
+    store::validate_id(&id)?;
+    if !a.store.snapshot().summaries.contains_key(&id) {
+        return Err(anyhow!("profile not found").into());
+    }
+    let (tag, rows) = a.supervisor.log_view(&id, poll_revision(&h)).await;
+    Ok(poll_reply(tag, rows))
 }
 async fn config_preview(
     State(a): State<App>,
@@ -1235,7 +1258,7 @@ async fn download_app_update(
         ));
     }
     let binding = update_session_binding(&a, &h)?;
-    let download = a.updates.take(&ticket, &binding).await?;
+    let (version, download) = a.updates.take(&ticket, &binding).await?;
     // Defense in depth: only canonical, fixed release asset names become an
     // attachment filename. Never use a client-supplied path or filename.
     if download.name.len() > 128
@@ -1273,6 +1296,7 @@ async fn download_app_update(
         )
         .header(header::CONTENT_LENGTH, download.size.to_string())
         .header("x-frp-pilot-sha256", &download.sha256)
+        .header("x-frp-pilot-version", version)
         .header(header::CACHE_CONTROL, "no-store")
         .body(axum::body::Body::from_stream(
             tokio_util::io::ReaderStream::new(download),
@@ -1370,6 +1394,8 @@ fn router(a: App) -> Router {
             post(desktop_control).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route("/health", get(health))
+        .route("/diagnostics", get(diagnostics::report))
+        .route("/diagnostics/clear", post(diagnostics::clear))
         .route("/session", get(session))
         .route("/login", post(login))
         .route("/logout", post(logout))
@@ -1448,32 +1474,54 @@ fn router(a: App) -> Router {
   .layer(SetResponseHeaderLayer::overriding(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'")))
 }
 async fn startup(a: App, auto_download: bool) {
+    let journal = &a.supervisor.journal;
+    let ready = if a.desktop_boot.is_some() {
+        Code::BootReady
+    } else if matches!(a.update_mode, app_updates::UpdateMode::Desktop) {
+        Code::DesktopReady
+    } else {
+        Code::WebReady
+    };
+    journal.record(ready, None);
     // An interactive install can win the startup race. Wait for that manager-
     // owned job rather than returning early and skipping every auto-start profile.
     // A stop already received during initialization wins before any install or
     // client launch. The Windows launcher can also close before readiness.
     tokio::select! {biased;_=cancelled(&a.shutdown)=>return,_=wait_for_download(&a.download)=>{}}
-    if auto_download && a.versions.installed().await.is_ok_and(|v| v.is_empty()) {
+    if auto_download
+        && match a.versions.has_verified_core().await {
+            Ok(installed) => !installed,
+            Err(_) => {
+                journal.record(Code::CoreUnavailable, None);
+                false
+            }
+        }
+    {
         if let Some(done) = begin_install(&a, a.versions.bootstrap_version()) {
-            tokio::select! {_=done=>{},_=cancelled(&a.shutdown)=>return}
+            tokio::select! {result=done=>{
+                journal.record(if matches!(result,Ok(Ok(_))) {Code::CoreInstalled} else {Code::CoreInstallFailed}, None);
+            },_=cancelled(&a.shutdown)=>return}
         } else {
             tokio::select! {_=wait_for_download(&a.download)=>{},_=cancelled(&a.shutdown)=>return}
         }
     }
-    let profiles = a.store.list().await;
-    let mut tasks = std::collections::VecDeque::new();
+    let profiles = a.store.list_summaries().await;
+    if !profiles.iter().any(|p| p.enabled && p.auto_start) {
+        journal.record(Code::StartupSkipped, None);
+    }
+    let mut tasks = tokio::task::JoinSet::new();
     for p in profiles.into_iter().filter(|p| p.enabled && p.auto_start) {
         if *a.shutdown.borrow() {
             break;
         }
         // Avoid a startup stampede; at most eight independent startups at once.
         if tasks.len() >= 8 {
-            if let Some(task) = tasks.pop_front() {
-                let _: std::result::Result<(), _> = task.await;
+            if let Some(Err(_)) = tasks.join_next().await {
+                journal.record(Code::StartupFailed, None);
             }
         }
         let app = a.clone();
-        tasks.push_back(tokio::spawn(async move {
+        tasks.spawn(async move {
             // Re-check saved auto-start intent under structural exclusion before
             // taking ownership; ordinary user commands share the per-profile lock.
             let Ok(_slot) = app.lifecycle_slots.acquire().await else {
@@ -1487,28 +1535,37 @@ async fn startup(a: App, auto_download: bool) {
             let _profile = lock.lock().await;
             // A manual start/stop/restart that won this profile's startup race
             // takes precedence over the boot-time auto-start intent.
-            if app.supervisor.statuses().await.iter().any(|s|s.profile_id==p.id){return;}
-            if !app
-                .store
-                .get(&p.id)
-                .await
-                .is_ok_and(|p| p.enabled && p.auto_start)
-            {
+            if app.supervisor.contains(&p.id).await {
                 return;
             }
-            if let Ok(p) = pinned_profile(&app, &p.id).await {
-                if ensure_running(&app).is_err(){return;}
-                if let Ok(exe) = app.versions.executable(&p.version).await {
-                    if ensure_running(&app).is_err(){return;}
-                    if let Err(e) = tokio::select!{biased;_=cancelled(&app.shutdown)=>return,v=app.supervisor.start(&p,&exe)=>v} {
-                        tracing::warn!(profile=%p.id,error=%e,"automatic connection failed");
-                    }
-                }
+            let current = app.store.snapshot();
+            if !current.summaries.get(&p.id).is_some_and(|p| p.enabled && p.auto_start) {
+                return;
             }
-        }));
+            drop(current);
+            app.supervisor.journal.record(Code::AutoStart, Some(&p.id));
+            let profile = match pinned_profile(&app, &p.id).await {
+                Ok(value) => value,
+                Err(_) => {
+                    let code = if p.version == "latest" { Code::CoreUnavailable } else { Code::ProfileUnavailable };
+                    app.supervisor.startup_failure(&p.id, code).await;
+                    return;
+                }
+            };
+            if ensure_running(&app).is_err() { return; }
+            let Ok(exe) = app.versions.executable(&profile.version).await else {
+                app.supervisor.startup_failure(&p.id, Code::CoreUnavailable).await;
+                return;
+            };
+            if let Err(e) = tokio::select!{biased;_=cancelled(&app.shutdown)=>return,v=app.supervisor.start_automatic(&profile,&exe)=>v} {
+                tracing::warn!(profile=%p.id,error=%e,"automatic connection failed");
+            }
+        });
     }
-    while let Some(task) = tasks.pop_front() {
-        let _ = task.await;
+    while let Some(result) = tasks.join_next().await {
+        if result.is_err() {
+            journal.record(Code::StartupFailed, None);
+        }
     }
 }
 fn data_path(p: Option<PathBuf>) -> Result<PathBuf> {
@@ -1860,9 +1917,11 @@ async fn run(args: Args) -> Result<()> {
     let a = App {
         auth,
         desktop_boot,
-        shutdown,
+        shutdown: shutdown.clone(),
         store: profile_store,
-        supervisor: Supervisor::new(root.join("runtime")),
+        supervisor: Supervisor::new(root.join("runtime"))
+            .with_shutdown(shutdown)
+            .with_journal(Journal::open(root.join("diagnostics"))),
         local_stats: local_stats::Monitor::default(),
         telemetry,
         versions,
@@ -1983,8 +2042,6 @@ async fn run(args: Args) -> Result<()> {
     if let Some(status) = boot_status.as_mut() {
         status.phase("shutdown");
     }
-    background.abort();
-    let _ = background.await;
     a.updates.discard_pending().await;
     // The detached installer observes shutdown even if its HTTP waiter vanished.
     if tokio::time::timeout(Duration::from_secs(5), wait_for_download(&a.download))
@@ -1994,23 +2051,35 @@ async fn run(args: Args) -> Result<()> {
         tracing::warn!("Download finalization deadline exceeded; continuing process cleanup");
     }
     let mutation = tokio::time::timeout(Duration::from_secs(25), a.mutation.write()).await;
+    // Dropping the startup JoinSet cancels all child tasks. Let any profile
+    // pinning transaction leave the mutation gate before aborting, otherwise a
+    // detached blocking write could outlive the singleton lock.
+    background.abort();
+    let _ = background.await;
     // Even if a slow durable write exceeds its budget, make a best effort to
     // stop owned processes. Keep the instance handle until OS process exit on
     // an uncertain shutdown: an outstanding blocking store write may still be
     // finishing while Tokio tears down, and a replacement must not race it.
     let cleanup = tokio::time::timeout(Duration::from_secs(30), a.supervisor.stop_all()).await;
+    if mutation.is_err() || !matches!(&cleanup, Ok(Ok(()))) {
+        a.supervisor.journal.close(false).await;
+    }
     match (mutation, cleanup) {
         (Ok(_guard), Ok(Ok(()))) => {
             // Keep endpoint publication and singleton lock together until
             // all owned clients have stopped and durable writes drained.
             if let Some(control) = &a.desktop_boot {
                 if let Err(error) = control.remove_owned(&root) {
+                    if !a.supervisor.journal.close(false).await {
+                        std::mem::forget(lock);
+                    }
                     if let Some(status) = boot_status.as_mut() {
                         status.finish_error("descriptor-cleanup-failed", &error);
                     }
                     return Err(error);
                 }
             }
+            let journal_drained = a.supervisor.journal.close(server_result.is_ok()).await;
             if let Some(status) = boot_status.as_mut() {
                 status.finish(
                     server_result.is_ok(),
@@ -2021,7 +2090,11 @@ async fn run(args: Args) -> Result<()> {
                     },
                 );
             }
-            drop(lock);
+            if journal_drained {
+                drop(lock);
+            } else {
+                std::mem::forget(lock);
+            }
             server_result
         }
         (Err(_), _) => {
@@ -2305,6 +2378,80 @@ mod app_update_route_tests {
     }
 
     #[tokio::test]
+    async fn diagnostics_need_auth_csrf_and_explain_skipped_autostart() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = fixture_app(&temp);
+        app.supervisor = app
+            .supervisor
+            .with_journal(Journal::open(app.root.join("diagnostics")));
+        let router = router(app.clone());
+        let path = "/api/v1/diagnostics";
+        let clear = "/api/v1/diagnostics/clear";
+        let anon = router
+            .clone()
+            .oneshot(request(Method::GET, path, None, None, None))
+            .await
+            .unwrap();
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+        let (cookie, token) = session(&router).await;
+        let denied = router
+            .clone()
+            .oneshot(request(Method::POST, clear, Some(&cookie), None, None))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let p = app
+            .store
+            .create(ProfileInput {
+                name: "private-display-name".into(),
+                enabled: true,
+                auto_start: true,
+                version: "0.72.1".into(),
+                config_toml: "serverAddr='127.0.0.1'\nauth.token='sensitive-fixture'\n".into(),
+            })
+            .await
+            .unwrap();
+        startup(app.clone(), false).await;
+        let result = router
+            .clone()
+            .oneshot(request(Method::GET, path, Some(&cookie), None, None))
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::OK);
+        let body = to_bytes(result.into_body(), 1024 * 1024).await.unwrap();
+        let view: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(view["healthy"], true);
+        assert!(
+            view["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["code"] == "core_unavailable" && e["profile_id"] == p.id)
+        );
+        assert!(!view.to_string().contains("sensitive-fixture"));
+        assert!(!view.to_string().contains("private-display-name"));
+        assert_eq!(app.supervisor.statuses().await[0].state, "error");
+        let cleared = router
+            .oneshot(request(
+                Method::POST,
+                clear,
+                Some(&cookie),
+                Some(&token),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cleared.status(), StatusCode::OK);
+        assert_eq!(app.supervisor.journal.snapshot().await["events"], json!([]));
+        assert!(!app.supervisor.logs(&p.id).await.is_empty());
+        assert_eq!(
+            app.store.get(&p.id).await.unwrap().config_toml,
+            p.config_toml
+        );
+        app.supervisor.journal.close(true).await;
+    }
+
+    #[tokio::test]
     async fn local_stats_requires_auth_and_works_without_dashboard() {
         let temp = tempfile::tempdir().unwrap();
         let router = router(fixture_app(&temp));
@@ -2424,6 +2571,7 @@ mod app_update_route_tests {
             format!("attachment; filename=\"{}\"", ticket.name)
         );
         assert_eq!(response.headers()["x-frp-pilot-sha256"], ticket.sha256);
+        assert_eq!(response.headers()["x-frp-pilot-version"], "999.0.0");
         let delivered = to_bytes(response.into_body(), 4096).await.unwrap();
         assert_eq!(delivered.as_ref(), bytes);
         use sha2::Digest;

@@ -1,10 +1,12 @@
 """Compiled React editor large synthetic config interaction; loopback fixtures only."""
 import os
+import sys
 import statistics
 import threading
 import tomllib
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import browser_fixture as fixture
 
 def main():

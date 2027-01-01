@@ -6,9 +6,8 @@ import vm from 'node:vm';
 const origin = 'http://127.0.0.1:12345';
 const source = readFileSync(new URL('../src/native_bridge.js', import.meta.url), 'utf8')
   .replaceAll('__OWNED_ORIGIN__', JSON.stringify(origin))
-  .replaceAll('__PLATFORM__', JSON.stringify('windows'))
   .replaceAll('__CUSTOM_TITLEBAR__', 'true');
-function fixture(currentOrigin = origin, seed = [0, 0]) {
+function fixture(currentOrigin = origin, seed = [0, 0], platform = 'windows') {
   const timers = new Map();
   const context = {
     window: {}, URL, TextEncoder, location: {origin: currentOrigin, href: origin},
@@ -16,9 +15,26 @@ function fixture(currentOrigin = origin, seed = [0, 0]) {
     setTimeout(callback) {const id = timers.size + 1; timers.set(id, callback); return id;},
     clearTimeout(id) {timers.delete(id);},
   };
-  vm.runInNewContext(source, context);
+  vm.runInNewContext(source.replaceAll('__PLATFORM__', JSON.stringify(platform)), context);
   return {...context, timers};
 }
+
+test('update handoff is Windows only and reports consent cancellation', async () => {
+  const other = fixture(origin, [0, 0], 'linux').window.__FRP_PILOT_DESKTOP__;
+  assert.equal(other.installUpdate, false);
+  await assert.rejects(other.request('install-update'), /不支持/);
+  const state = fixture();
+  const bridge = state.window.__FRP_PILOT_DESKTOP__;
+  assert.equal(bridge.installUpdate, true);
+  const payload = {ticket: 'a'.repeat(43), version: '999.0.1'};
+  const operation = bridge.request('install-update', payload);
+  const url = new URL(state.location.href);
+  assert.equal(url.pathname, '/__native/bridge/1/install-update');
+  assert.deepEqual(JSON.parse(url.searchParams.get('payload')), payload);
+  state.window.__frpPilotNativeReply('1', {ok: false, error: '已取消 Windows 安装授权'});
+  await assert.rejects(operation, /已取消/);
+  assert.equal(state.timers.size, 0);
+});
 
 test('bridge is absent in a foreign page, another loopback port and null origin', () => {
   for (const foreign of ['https://example.test', 'http://127.0.0.1:12346', 'null']) {

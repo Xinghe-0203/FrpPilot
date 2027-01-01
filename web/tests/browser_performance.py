@@ -7,10 +7,12 @@ import argparse
 import collections
 import json
 import os
+import sys
 from pathlib import Path
 import threading
 import time
 from playwright.sync_api import sync_playwright, expect
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import browser_fixture as f
 
 def report(values):

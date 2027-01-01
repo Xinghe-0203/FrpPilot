@@ -78,8 +78,8 @@ struct Asset {
 type Cache = Vec<(UpdateMode, Instant, AppUpdate)>;
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
-/// Query the official stable release using HTTPS. No downloaded executable is
-/// ever launched or installed, and no asset URL is accepted from callers.
+/// Query the official stable release using HTTPS. The service never installs
+/// files or accepts user-provided asset URLs. Desktop handoff is separate.
 pub async fn check(mode: UpdateMode) -> Result<AppUpdate> {
     tokio::time::timeout(Duration::from_secs(75), check_inner(mode))
         .await
@@ -1122,7 +1122,7 @@ impl UpdateDownloads {
 
     /// One-use ticket for the original authenticated session. HEAD requests
     /// must be rejected by the HTTP route before calling this method.
-    pub async fn take(&self, ticket: &str, session_binding: &str) -> Result<VerifiedDownload> {
+    pub async fn take(&self, ticket: &str, session_binding: &str) -> Result<(String, VerifiedDownload)> {
         ensure!(
             ticket.len() == 43
                 && ticket
@@ -1143,10 +1143,10 @@ impl UpdateDownloads {
             valid,
             "Invalid or expired application update download ticket"
         );
-        Ok(state
-            .take()
-            .context("Application update package unavailable")?
-            .download)
+        // Version is the exact compatible stable release re-checked during
+        // preparation. Never infer it from a URL, filename or client header.
+        let pending = state.take().context("Application update package unavailable")?;
+        Ok((pending.version, pending.download))
     }
 }
 
@@ -1404,7 +1404,8 @@ mod verified_download_tests {
         );
         assert!(manager.take(&ticket.ticket, "session-b").await.is_err());
         assert!(manager.take("bad-ticket", "session-a").await.is_err());
-        let mut download = manager.take(&ticket.ticket, "session-a").await.unwrap();
+        let (version, mut download) = manager.take(&ticket.ticket, "session-a").await.unwrap();
+        assert_eq!(version, "9.9.9");
         assert!(manager.take(&ticket.ticket, "session-a").await.is_err());
         assert!(manager.active.clone().try_acquire_owned().is_err());
         let mut received = Vec::new();

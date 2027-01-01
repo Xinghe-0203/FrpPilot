@@ -3,7 +3,9 @@ Uses actual compiled app on test-only loopback; no OS keyboard/GPU claims.
 Optional dist path allows comparison with baseline.
 """
 import os,sys,threading,json
+from pathlib import Path
 from playwright.sync_api import sync_playwright,expect
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import browser_fixture as f
 if len(sys.argv)>1:f.ROOT=f.Path(sys.argv[1]).resolve()
 f.desktop_mode=True

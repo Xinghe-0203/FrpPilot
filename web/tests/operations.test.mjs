@@ -1,7 +1,32 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {nextLocalHistory,pickInterface,rateBetween} from '../src/local-rates.ts';
-import {nextServerTraffic} from '../src/server-traffic.ts';
+import {nextLocalHistory,pickInterface,rateBetween,validLocalSnapshot} from '../src/local-rates.ts';
+import {latestInterval,nextServerTraffic} from '../src/server-traffic.ts';
+test('monitor rejects malformed counters, preserves zero, and labels resets and hot unplug',()=>{
+ const nic={id:'eth0',name:'LAN',up:true,received_bytes:0,sent_bytes:0};
+ const sample=(t,n=nic)=>({sampled_at:t,interfaces:[n],profiles:[]});
+ assert.ok(validLocalSnapshot(sample(1000)));
+ for(const value of [sample(1000,{...nic,sent_bytes:Infinity}),sample(1000,{...nic,received_bytes:-1}),
+     sample(9e15),{...sample(1000),profiles:[null]}]) assert.ok(!validLocalSnapshot(value));
+ const first=nextLocalHistory({samples:[]},sample(1000,{...nic,received_bytes:300}),'',5000);
+ const reset=nextLocalHistory(first,sample(2000),'',5000);
+ assert.match(reset.restart,/重置/);
+ assert.equal(reset.samples.length,0);
+ assert.deepEqual(nextLocalHistory(reset,sample(3000),'',5000).samples,[{t:3000,input:0,output:0}]);
+ const changed=sample(4000,{...nic,id:'eth1'});
+ assert.match(nextLocalHistory(first,changed,'',5000).restart,/切换/);
+ assert.equal(nextLocalHistory(first,changed,'eth0',5000).reading,undefined);
+ assert.match(nextLocalHistory(first,sample(19000,{...nic,received_bytes:400}),'',5000).restart,/中断/);
+});
+test('FRPS interval deltas tolerate row order but never count prior traffic on a new or reset proxy',()=>{
+ const m=(t,rows)=>({sampled_at:1700000000000+t,source:'frps_prometheus',
+   proxies:rows.map(([name,x])=>({name,proxy_type:'tcp',traffic_in_bytes:x,traffic_out_bytes:1}))});
+ const first=nextServerTraffic(null,m(0,[['a',100],['b',10]]),5000);
+ const next=nextServerTraffic(first,m(5000,[['b',10],['a',120]]),5000);
+ assert.deepEqual(latestInterval(next.samples),{input:20,output:0,seconds:5});
+ for (const rows of [[['a',200],['c',10]],[['a',200],['b',1]],[['a',200],['b',-1]],[['a',200],['a',210]]])
+   assert.equal(latestInterval(nextServerTraffic(next,m(10000,rows),5000).samples),null);
+});
 test('local sampling resumes from a cached reading without duplicating or losing the trend',()=>{
  const snapshot=(t,id='eth0')=>({sampled_at:t,interfaces:[{id,up:true,received_bytes:t*4,sent_bytes:t*2}]});
  let history={samples:[]};
@@ -49,6 +74,28 @@ test('network rates use actual intervals, stay on one adapter and reset on disco
  assert.equal(pickInterface(all,'missing'),undefined);
 });
 import {dailyProxyTotals,dashboardAddress,logSeverity,classifyConnection,connectionCounts,filterConnections,redactDiagnostic,safeLogText} from '../src/operations.ts';
+import {readDiagnostics,diagnosticReport} from '../src/operations.ts';
+test('diagnostic export keeps event ordering and anonymous attribution, strips credentials and extra fields',()=>{
+  const fixture={enabled:true,healthy:true,dropped:0,retention_days:7,daily_limit:512,max_bytes:917504,
+    checks:[{code:'ready',level:'info',message:'ok',profile_id:'private-id',path:'private-path'}],
+    events:[{code:'startup',level:'warn',message:'token=secret-token\nsynthetic',timestamp:1670000000000,profile_id:'private-id'},
+      {code:'offline',level:'error',message:'password=sensitive',timestamp:1670000001000,profile_id:'private-id-2'},
+      {code:'ready',level:'info',message:'就绪',timestamp:1670000002000}]};
+  const data=readDiagnostics(fixture);
+  const text=diagnosticReport(data.checks,data.events);
+  assert.doesNotMatch(text,/private-|secret-token|sensitive/);
+  assert.match(text,/\[连接 1\] \[ready\]/);
+  assert.match(text,/\[连接 1\] \[startup\] token=\[REDACTED\] synthetic/);
+  assert.match(text,/\[连接 2\] \[offline\]/);
+  assert.match(text,/\[系统\] \[ready\]/);
+  assert.ok(text.indexOf('[startup]')<text.indexOf('[offline]'));
+  assert.throws(()=>diagnosticReport([{...data.checks[0],message:'测'.repeat(200000)}],[]),/512 KiB/);
+  for (const invalid of [null,{}, {...fixture,events:[null]}, {...fixture,events:Array(501).fill(fixture.events[0])},
+    ...[{timestamp:1e20},{level:'malformed'},{profile_id:0},{message:12},{code:'bad\nheader'}]
+      .map(bad=>({...fixture,events:[{...fixture.events[0],...bad}]}))]) {
+    assert.throws(()=>readDiagnostics(invalid),/响应格式异常/);
+  }
+});
 test('Dashboard daily summary needs every proxy verified and counted, including zero',()=>{
  const row={attribution:'verified_current_owner',server_series_in_bytes:1024,server_series_out_bytes:0};
  assert.deepEqual(dailyProxyTotals([row,row],2),{input:2048,output:0,coverage:2});

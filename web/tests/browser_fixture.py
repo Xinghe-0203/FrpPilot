@@ -197,6 +197,15 @@ def main():
         expect(page.get_by_text('Local LAN',exact=True)).to_be_visible()
         expect(page.get_by_role('img',name='本机网卡速率趋势，接收实线，发送虚线')).to_be_visible(timeout=12000)
         expect(page.locator('.local-rates strong').first).to_have_text("3.9 KiB/s")
+        trend=page.get_by_role('slider',name='查看历史采样')
+        trend.press('Home')
+        expect(trend).to_have_attribute('aria-valuenow','1')
+        trend.press('End')
+        expect(trend).to_have_attribute('aria-valuenow',trend.get_attribute('aria-valuemax'))
+        with page.expect_response(lambda r:r.url.endswith('/telemetry/local')):
+            page.get_by_role('button',name='立即采样本机网络').click()
+        page.get_by_label('总览网卡').select_option('eth0')
+        expect(page.get_by_label('总览网卡')).to_have_value('eth0')
         page.wait_for_timeout(5000)
         assert sum(path=='/runtime' for method,path in calls)>=2
         assert sum(path=='/versions/installed' for method,path in calls)==2, calls
@@ -245,6 +254,7 @@ def main():
         page.get_by_role('button',name='管理监控源').click()
         expect(page.locator('.sidebar-shortcuts, #quick-profile')).to_have_count(0)
         expect(page.get_by_role('heading',name='本地监控',exact=True)).to_be_visible()
+        expect(page.locator('.nic-preview')).to_contain_text('Local LAN')
         for n in (1,2):
             page.get_by_role('button',name='新增监控源').click()
             page.get_by_label('监控源名称').fill(f'Fixture server {n}')
