@@ -49,6 +49,28 @@ test('network rates use actual intervals, stay on one adapter and reset on disco
  assert.equal(pickInterface(all,'missing'),undefined);
 });
 import {dailyProxyTotals,dashboardAddress,logSeverity,classifyConnection,connectionCounts,filterConnections,redactDiagnostic,safeLogText} from '../src/operations.ts';
+import {readDiagnostics,diagnosticReport} from '../src/operations.ts';
+test('diagnostic export keeps event ordering and anonymous attribution, strips credentials and extra fields',()=>{
+  const fixture={enabled:true,healthy:true,dropped:0,retention_days:7,daily_limit:512,max_bytes:917504,
+    checks:[{code:'ready',level:'info',message:'ok',profile_id:'private-id',path:'private-path'}],
+    events:[{code:'startup',level:'warn',message:'token=secret-token\nsynthetic',timestamp:1670000000000,profile_id:'private-id'},
+      {code:'offline',level:'error',message:'password=sensitive',timestamp:1670000001000,profile_id:'private-id-2'},
+      {code:'ready',level:'info',message:'就绪',timestamp:1670000002000}]};
+  const data=readDiagnostics(fixture);
+  const text=diagnosticReport(data.checks,data.events);
+  assert.doesNotMatch(text,/private-|secret-token|sensitive/);
+  assert.match(text,/\[连接 1\] \[ready\]/);
+  assert.match(text,/\[连接 1\] \[startup\] token=\[REDACTED\] synthetic/);
+  assert.match(text,/\[连接 2\] \[offline\]/);
+  assert.match(text,/\[系统\] \[ready\]/);
+  assert.ok(text.indexOf('[startup]')<text.indexOf('[offline]'));
+  assert.throws(()=>diagnosticReport([{...data.checks[0],message:'测'.repeat(200000)}],[]),/512 KiB/);
+  for (const invalid of [null,{}, {...fixture,events:[null]}, {...fixture,events:Array(501).fill(fixture.events[0])},
+    ...[{timestamp:1e20},{level:'malformed'},{profile_id:0},{message:12},{code:'bad\nheader'}]
+      .map(bad=>({...fixture,events:[{...fixture.events[0],...bad}]}))]) {
+    assert.throws(()=>readDiagnostics(invalid),/响应格式异常/);
+  }
+});
 test('Dashboard daily summary needs every proxy verified and counted, including zero',()=>{
  const row={attribution:'verified_current_owner',server_series_in_bytes:1024,server_series_out_bytes:0};
  assert.deepEqual(dailyProxyTotals([row,row],2),{input:2048,output:0,coverage:2});

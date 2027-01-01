@@ -220,7 +220,7 @@ export function ProfileManager({
                     {item?.ok ? (
                       <div className="line">
                         <Badge kind="good">操作完成</Badge>
-                        <ProcessStatus state={item.status.state} />
+                        <ProcessStatus state={item.status.state} reason={item.status.retry_reason} />
                         <Status runtime={item.status} />
                       </div>
                     ) : (
@@ -309,7 +309,7 @@ export function ProfileManager({
                     </td>
                     <td>
                       <div className="profile-cell-stack">
-                        <ProcessStatus state={r?.state} />
+                        <ProcessStatus state={r?.state} reason={r?.retry_reason} />
                         <Status runtime={r} />
                       </div>
                     </td>

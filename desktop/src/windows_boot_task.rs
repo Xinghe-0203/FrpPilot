@@ -21,6 +21,45 @@ pub fn mutations_uncertain() -> bool {
     MUTATION_UNCERTAIN.load(Ordering::Acquire)
 }
 
+const LOOKUP_FAILED: &str = "计划任务存在性查询失败；无法确认安全启动模式";
+const SCHEDULER_UNAVAILABLE: &str = "无法连接 Windows 任务计划程序，请检查系统服务状态";
+const TASK_UNAVAILABLE: &str = "无法读取当前账户的开机任务，请检查任务计划程序及账户权限";
+const TASK_FAILED: &str = "计划任务操作失败或存在冲突登记";
+
+// Only the initial, read-only login checks are retried. In particular a slow
+// helper, an ownership mismatch or a possibly committed mutation must never
+// be replayed. A failed query is not evidence that there is no task.
+pub fn startup_read<T>(
+    mut read: impl FnMut() -> Result<T, &'static str>,
+    mut pause: impl FnMut(Duration),
+) -> Result<T, &'static str> {
+    let started = Instant::now();
+    for delay_ms in [350, 1200] {
+        match read() {
+            Err(LOOKUP_FAILED | SCHEDULER_UNAVAILABLE | TASK_UNAVAILABLE)
+                if started.elapsed() < Duration::from_secs(4) =>
+            {
+                pause(Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    read()
+}
+
+fn phase_error(phase: &str) -> &'static str {
+    match phase {
+        "identity" => "请使用登记任务的 Windows 账户，以普通权限启动桌面程序",
+        "paths" => "无法确认开机任务的安装位置，请核对系统安装目录和用户数据目录",
+        "scheduler" => SCHEDULER_UNAVAILABLE,
+        "lookup" => TASK_UNAVAILABLE,
+        "ownership" => "开机任务的身份、权限或配置与预期不符，请检查原登记任务",
+        "snapshot" => "无法核实操作后的任务状态，请刷新确认，避免重复登记",
+        "mutation" => "计划任务操作未确认，请核对任务状态、账户凭据和系统任务历史记录",
+        _ => TASK_FAILED,
+    }
+}
+
 /// One short-lived request in the same verified directory as the interactive
 /// manager's instance lock. The task's fixed command line never changes.
 pub struct IdentityProbe {
@@ -69,6 +108,45 @@ impl Drop for IdentityProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_lookup_retries_only_transient_scheduler_queries() {
+        let mut outcomes = [Err(LOOKUP_FAILED), Err(SCHEDULER_UNAVAILABLE), Ok(true)].into_iter();
+        let mut pauses = Vec::new();
+        let result = startup_read(
+            || outcomes.next().expect("excessive retries"),
+            |duration| pauses.push(duration.as_millis()),
+        );
+        assert_eq!(result, Ok(true));
+        assert_eq!(pauses, [350, 1200]);
+        let mut attempts = 0;
+        let failed = startup_read(
+            || {
+                attempts += 1;
+                Err::<bool, _>(TASK_UNAVAILABLE)
+            },
+            |_| (),
+        );
+        assert_eq!(failed, Err(TASK_UNAVAILABLE));
+        assert_eq!(attempts, 3);
+        for phase in [
+            "identity",
+            "ownership",
+            "paths",
+            "snapshot",
+            "mutation",
+            "unknown",
+        ] {
+            assert_eq!(
+                startup_read(
+                    || Err::<bool, _>(phase_error(phase)),
+                    |_| panic!("unexpected retry")
+                ),
+                Err(phase_error(phase)),
+            );
+        }
+        assert_eq!(phase_error("user text"), TASK_FAILED);
+    }
 
     #[test]
     fn verify_command_fits_and_only_fresh_acknowledgements_count() {
@@ -215,7 +293,7 @@ pub fn normal_task_exists() -> Result<bool, &'static str> {
                             "Task Scheduler normal lookup failed: exit={:?}",
                             status.code()
                         );
-                        Err("计划任务存在性查询失败；无法确认安全启动模式")
+                        Err(LOOKUP_FAILED)
                     }
                 }
             }
@@ -283,6 +361,7 @@ fn direct_inner(encoded: &str, mutating: bool) -> Result<Snapshot, &'static str>
     if !exited.success() {
         // Only known static phase and numeric HRESULT, never raw exception,
         // command line, user path or script output.
+        let mut diagnostic = TASK_FAILED;
         for line in String::from_utf8_lossy(&bytes).lines().take(8) {
             let mut fields = line.split_whitespace();
             match fields.next() {
@@ -304,6 +383,7 @@ fn direct_inner(encoded: &str, mutating: bool) -> Result<Snapshot, &'static str>
                             eprintln!(
                                 "Task Scheduler operation failed: phase={phase}, HRESULT={code}"
                             );
+                            diagnostic = phase_error(phase);
                         }
                     }
                 }
@@ -323,7 +403,7 @@ fn direct_inner(encoded: &str, mutating: bool) -> Result<Snapshot, &'static str>
                 _ => {}
             }
         }
-        return Err("计划任务操作失败或存在冲突登记");
+        return Err(diagnostic);
     }
     let state: Snapshot = serde_json::from_slice(&bytes).map_err(|_| "计划任务响应无效")?;
     if !matches!(

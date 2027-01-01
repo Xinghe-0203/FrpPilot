@@ -1048,9 +1048,10 @@ pub struct Store {
     writer: Arc<Mutex<()>>,
     snapshot: Arc<Mutex<Arc<Snapshot>>>,
 }
-struct Snapshot {
+pub(crate) struct Snapshot {
+    pub(crate) revision: Uuid,
     profiles: BTreeMap<String, Profile>,
-    summaries: BTreeMap<String, ProfileSummary>,
+    pub(crate) summaries: BTreeMap<String, ProfileSummary>,
 }
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self> {
@@ -1090,12 +1091,13 @@ impl Store {
             path,
             writer: Arc::new(Mutex::new(())),
             snapshot: Arc::new(Mutex::new(Arc::new(Snapshot {
+                revision: Uuid::new_v4(),
                 profiles,
                 summaries,
             }))),
         })
     }
-    fn snapshot(&self) -> Arc<Snapshot> {
+    pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
         self.snapshot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1149,6 +1151,7 @@ impl Store {
             // Publish private profiles and derived metadata together, only
             // after the durable rename succeeds. Old readers keep their Arc.
             let snapshot = Arc::new(Snapshot {
+                revision: Uuid::new_v4(),
                 profiles: next,
                 summaries,
             });

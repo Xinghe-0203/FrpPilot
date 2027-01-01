@@ -38,6 +38,9 @@ export type Runtime = {
   last_connection_error?: string | null;
   connect_attempts?: number;
   login_fail_exit?: boolean;
+  network_retry_enabled?: boolean;
+  network_retries?: number;
+  retry_reason?: "network" | "crash" | null;
   admin_ready?: boolean;
   crash_restarts?: number;
   last_crash_at?: number | null;
@@ -105,10 +108,16 @@ export type MetricSettings = {
   has_password?: boolean;
 };
 let token = "";
+// Keep only three authenticated views in this page, never in browser storage.
+// Each read still reaches the API. A matching validator avoids transferring
+// and decoding the same array while the manager rechecks the session.
+type Poll = {path: string; tag: string; rows: unknown[]};
+let polls = new Map<string, Poll>();
 // A timed-out write may already have committed. Do not submit it twice from
 // the same UI session; the user must reconcile observed state first.
 const uncertainWrites = new Set<string>();
 export function setToken(t?: string) {
+  if (!t || t !== token) polls = new Map();
   token = t ?? "";
 }
 export class ApiError extends Error {
@@ -130,6 +139,13 @@ export async function api<T>(
   revision?: string,
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
+  const scope = method === "GET" && token ? (
+    path === "/profiles" || path === "/runtime" ? path :
+    /^\/profiles\/[^/]+\/logs$/.test(path) ? "logs" : ""
+  ) : "";
+  const current = polls;
+  const saved = scope ? current.get(scope) : undefined;
+  if (saved?.path === path) headers["If-None-Match"] = saved.tag;
   if (data !== undefined) headers["Content-Type"] = "application/json";
   if(revision)headers["If-Match"]='"'+revision+'"';
   if (method !== "GET" && method !== "HEAD" && token)
@@ -173,11 +189,21 @@ export async function api<T>(
       body: payload,
     });
     receivedStatus=r.status;
+    if (r.status === 304 && saved?.path === path && current === polls &&
+        r.headers.get("ETag") === saved.tag) {
+      return saved.rows as T;
+    }
     const body = r.status === 204 ? null : await r.json().catch(error => {
       if(controller.signal.aborted || r.ok)throw error;
       return null;
     });
     if (!r.ok) throw new ApiError(r.status, body?.error ?? "HTTP " + r.status);
+    if (scope && current === polls && !controller.signal.aborted) {
+      const tag = r.headers.get("ETag");
+      if (tag && /^"[0-9a-f-]{36}"$/.test(tag) && Array.isArray(body)) {
+        current.set(scope, {path, tag, rows: body});
+      } else current.delete(scope);
+    }
     return body as T;
   } catch(error) {
     // A response with a definite 4xx status rejects the operation; transport
@@ -341,8 +367,9 @@ export function attachmentUrl(kind:"exports"|"app-update", ticket:string,desktop
     ? new URL("__native/download/"+kind+"/"+enc(ticket),document.baseURI)
     : apiUrl("/"+kind+"/download/"+enc(ticket));
 }
-export async function exportText(name: string, text?: string,desktop=false): Promise<void> {
-  const result = await api<{ticket:string;name:string;expires_in_seconds:number}>("/exports/prepare","POST",{name,text});
+export async function exportText(name: string, text?: string,desktop=false,signal?: AbortSignal): Promise<void> {
+  const result = await api<{ticket:string;name:string;expires_in_seconds:number}>("/exports/prepare","POST",{name,text},signal);
+  signal?.throwIfAborted();
   if (!/^[A-Za-z0-9_-]{43}$/.test(result.ticket) || result.name !== name) {
     throw new Error("导出凭据不匹配，已停止下载");
   }

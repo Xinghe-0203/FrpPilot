@@ -16,5 +16,5 @@ export function usePageVisible(): boolean {
 /** Preserve identity for identical bounded service snapshots. Avoid repeatedly
  * rebuilding table rows and filtering on a heartbeat with no state change. */
 export function sameSnapshot<T>(before:T,after:T):T {
-  return JSON.stringify(before)===JSON.stringify(after)?before:after;
+  return before === after || JSON.stringify(before)===JSON.stringify(after)?before:after;
 }

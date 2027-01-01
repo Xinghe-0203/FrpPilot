@@ -173,13 +173,23 @@ impl Endpoint {
         .map_err(|_| "后台服务身份验证失败")
     }
     fn client() -> Result<Client, &'static str> {
-        Client::builder()
+        // A one-second liveness probe should not create a new blocking runtime
+        // every time. No cookie store, ambient proxies or redirects. Requests
+        // still require fresh proof of possession on every call.
+        static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+        if let Some(client) = CLIENT.get() {
+            return Ok(client.clone());
+        }
+        let client = Client::builder()
             .no_proxy()
             .redirect(redirect::Policy::none())
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(Duration::from_secs(5))
             .connect_timeout(Duration::from_secs(1))
             .timeout(Duration::from_secs(3))
             .build()
-            .map_err(|_| "无法连接本地后台服务")
+            .map_err(|_| "无法连接本地后台服务")?;
+        Ok(CLIENT.get_or_init(|| client).clone())
     }
     fn post<T: Serialize, R: for<'de> Deserialize<'de>>(
         &self,

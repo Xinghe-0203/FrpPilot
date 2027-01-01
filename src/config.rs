@@ -854,13 +854,12 @@ fn inspect_policy(v: &toml::Value, depth: usize) -> Result<()> {
     Ok(())
 }
 
-/// Official FRP default: exit on initial login failure. The user may opt in to
-/// FRP's own backed-off retry by explicitly setting loginFailExit=false.
-pub fn login_fail_exit(raw: &str) -> Result<bool> {
+/// Distinguish the FRP default from an explicit request to stop after a failed
+/// login. Only the former may be retried by the unattended startup supervisor.
+pub fn login_fail_exit(raw: &str) -> Result<Option<bool>> {
     Ok(validate(raw)?
         .get("loginFailExit")
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(true))
+        .and_then(toml::Value::as_bool))
 }
 
 pub fn runtime_config(raw: &str) -> Result<String> {
@@ -1157,8 +1156,15 @@ transport.useEncryption = true
     }
     #[test]
     fn login_fail_exit_default_and_explicit_opt_in() {
-        assert!(login_fail_exit("serverAddr='localhost'").unwrap());
-        assert!(!login_fail_exit("serverAddr='localhost'\nloginFailExit=false").unwrap());
+        assert_eq!(login_fail_exit("serverAddr='localhost'").unwrap(), None);
+        assert_eq!(
+            login_fail_exit("serverAddr='localhost'\nloginFailExit=false").unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            login_fail_exit("serverAddr='localhost'\nloginFailExit=true").unwrap(),
+            Some(true)
+        );
         assert!(validate("serverAddr='localhost'\nLOGINFAILEXIT=false").is_err());
         assert!(validate("serverAddr='localhost'\nloginFailExit='false'").is_err());
         let normalized = runtime_config("serverAddr='localhost'").unwrap();

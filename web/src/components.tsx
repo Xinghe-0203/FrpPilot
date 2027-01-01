@@ -299,7 +299,7 @@ export function Status({ runtime }: { runtime?: Runtime }) {
         {
           stopped: "已停止",
           starting: "启动中",
-          restarting: "等待崩溃恢复",
+          restarting: runtime.retry_reason === "network" ? "等待网络重试" : "等待崩溃恢复",
           running: "进程运行",
           stopping: "停止中",
           failed: "失败",
@@ -310,7 +310,7 @@ export function Status({ runtime }: { runtime?: Runtime }) {
     </Badge>
   );
 }
-export function ProcessStatus({ state }: { state?: string }) {
+export function ProcessStatus({ state, reason }: { state?: string; reason?: Runtime["retry_reason"] }) {
   const st = state?.toLowerCase() ?? "stopped";
   return (
     <Badge
@@ -329,7 +329,7 @@ export function ProcessStatus({ state }: { state?: string }) {
           stopped: "进程已停止",
           running: "进程运行",
           starting: "进程启动",
-          restarting: "等待崩溃恢复",
+          restarting: reason === "network" ? "等待网络重试" : "等待崩溃恢复",
           stopping: "进程停止中",
           failed: "进程失败",
           error: "进程异常",

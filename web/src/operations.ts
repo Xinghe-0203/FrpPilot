@@ -150,3 +150,64 @@ export function safeLogText(logs: Log[]): string {
     )
     .join("\n");
 }
+
+export type DiagnosticCheck = {
+  code: string;
+  message: string;
+  level: "info" | "warn" | "error";
+  profile_id?: string | null;
+};
+export type DiagnosticEvent = DiagnosticCheck & { timestamp: number };
+export type Diagnostics = {
+  enabled: boolean;
+  healthy: boolean;
+  dropped: number;
+  retention_days: number;
+  daily_limit: number;
+  max_bytes: number;
+  checks: DiagnosticCheck[];
+  events: DiagnosticEvent[];
+};
+
+/** Keep malformed responses and accidental extra server fields out of exports. */
+export function readDiagnostics(data: Diagnostics): Diagnostics {
+  const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
+  const invalid = () => new Error("诊断响应格式异常，请重新自检。");
+  if (typeof data?.enabled !== "boolean" || typeof data.healthy !== "boolean" ||
+      !count(data.dropped) || !count(data.retention_days) || !count(data.daily_limit) || !count(data.max_bytes) ||
+      !Array.isArray(data.checks) || !Array.isArray(data.events) || data.events.length > 500) throw invalid();
+  const clean = (row: DiagnosticCheck) => {
+    if (!row || !["info", "warn", "error"].includes(row.level) ||
+        typeof row.code !== "string" || !/^[a-zA-Z0-9_.-]{1,96}$/.test(row.code) ||
+        typeof row.message !== "string" || !row.message.trim() ||
+        (row.profile_id != null && (typeof row.profile_id !== "string" || !row.profile_id))) throw invalid();
+    return {level: row.level, profile_id: row.profile_id, code: row.code,
+      message: redactDiagnostic(row.message).replace(/[\r\n]+/g, " ")};
+  };
+  return {
+    enabled: data.enabled, healthy: data.healthy, dropped: data.dropped,
+    retention_days: data.retention_days, daily_limit: data.daily_limit, max_bytes: data.max_bytes,
+    checks: data.checks.map(clean),
+    events: data.events.map(event => {
+      if (!count(event?.timestamp) || Number.isNaN(new Date(event.timestamp).valueOf())) throw invalid();
+      return {...clean(event), timestamp: event.timestamp};
+    }),
+  };
+}
+
+/** One anonymous label per connection across checks and history. Display names
+ * and service identifiers are unnecessary in a support attachment. */
+export function diagnosticReport(checks: DiagnosticCheck[], events: DiagnosticEvent[]): string {
+  const names = new Map<string, number>();
+  const line = (row: DiagnosticCheck) => {
+    const id = row.profile_id;
+    if (id && !names.has(id)) names.set(id, names.size + 1);
+    return `[${row.level}] [${id ? "连接 " + names.get(id) : "系统"}] [${row.code}] ${row.message}`;
+  };
+  const text = ["FRP Pilot · 启动与诊断", "当前自检", ...checks.map(line), "", "历史事件（UTC）",
+    ...events.map(event => new Date(event.timestamp).toISOString() + " " + line(event))].join("\n");
+  if (new TextEncoder().encode(text).length > 512 * 1024) {
+    throw Error("诊断报告超过 512 KiB，请缩小连接或级别筛选范围。");
+  }
+  return text;
+}

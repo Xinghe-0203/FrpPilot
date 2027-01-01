@@ -182,6 +182,7 @@ jobs:
           python tests/first_launch_e2e.py --archive "$FRP_ARCHIVE" --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
           python tests/desktop_reconnect_e2e.py --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
           python tests/background_session_e2e.py --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
+          python tests/reliability_e2e.py --pilot "target/release/frp-pilot$([ '${{ matrix.platform }}' = windows ] && printf .exe || true)"
       - name: Explicit online core catalog and non-bundled core download (trusted main only)
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         shell: bash
@@ -216,6 +217,8 @@ jobs:
         env:
           FRP_PILOT_CI_METADATA_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.token || '' }}
         run: |
+          python tests/reliability_e2e.py --browser --pilot target/release/frp-pilot
+          python tests/recovery_chain.py --archive "$FRP_ARCHIVE" --pilot target/release/frp-pilot --peers 3 --blackhole
           python web/tests/browser_forwarding.py
           python web/tests/browser_telemetry.py
           python tests/multi_profile_stress.py --archive "$FRP_ARCHIVE" --pilot target/release/frp-pilot --count 32 --seconds 30

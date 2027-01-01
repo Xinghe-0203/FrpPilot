@@ -89,6 +89,7 @@ pub fn navigate<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     next: &Url,
     expected: &url::Origin,
+    identity: &Arc<()>,
 ) -> bool {
     let Some(path) = next.path().strip_prefix("/__native/bridge/") else {
         return false;
@@ -160,12 +161,13 @@ pub fn navigate<R: tauri::Runtime>(
     let id = id.to_owned();
     let action = action.to_owned();
     let expected = expected.clone();
+    let identity = identity.clone();
     thread::spawn(move || {
         if action == "set-boot-startup" {
             super::write_desktop_diagnostic(&app, "boot-registration-received", true);
         }
         let result = (|| -> Result<Value, &'static str> {
-            if !owned_daemon_running(&app) {
+            if !owned_daemon_running(&app) || !current_dashboard(&app, &identity) {
                 return Err("本机服务已停止，请重新连接");
             }
             let w = app.get_webview_window("main").ok_or("主窗口不可用")?;
@@ -284,6 +286,9 @@ pub fn navigate<R: tauri::Runtime>(
             .is_ok_and(|value| value.get("ok") != Some(&Value::Bool(false)));
         let code = result.as_ref().ok().and_then(|v| v.get("code")?.as_i64());
         super::write_desktop_result(&app, &action, success, code);
+        if !current_dashboard(&app, &identity) {
+            return;
+        }
         if let Some(w) = app.get_webview_window("main") {
             let reply = match result {
                 Ok(value) => json!({"ok":true,"value":value}),
