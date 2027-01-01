@@ -1,0 +1,132 @@
+name: Verify published upgrade from v1.0.6
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_sha256:
+        description: Verified SHA-256 of SHA256SUMS from the new stable release
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Xinghe-0203/FrpPilot'
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-2022, arch: x64}
+          - {os: windows-11-arm, arch: arm64}
+          - {os: ubuntu-24.04, arch: x64}
+          - {os: ubuntu-24.04-arm, arch: arm64}
+    runs-on: ${{ matrix.os }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify published installers against the original release hashes
+        shell: python
+        run: |
+          import hashlib, os, pathlib, subprocess
+          assert os.environ['RUNNER_ENVIRONMENT']=='github-hosted'
+          import json, re
+          version = json.loads(pathlib.Path('desktop/tauri.conf.json').read_text(encoding='utf8'))['version']
+          assert re.fullmatch(r'[0-9]+[.][0-9]+[.][0-9]+', version)
+          assert version != '1.0.6'
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf8') as f:
+              print('TARGET_VERSION='+version, file=f)
+          url = 'https://github.com/Xinghe-0203/FrpPilot/releases/download/v'+version+'/SHA256SUMS'
+          manifest = subprocess.check_output(['curl','--retry','3','--max-time','90','-fsSL',url])
+          assert hashlib.sha256(manifest).hexdigest()==os.environ['MANIFEST_SHA256'].lower()
+          new = {}
+          for line in manifest.decode().splitlines():
+              digest, name = line.split()
+              assert name not in new and re.fullmatch(r'[a-f0-9]{64}', digest)
+              new[name] = digest
+          old = {"FRP-Pilot-linux-arm64.deb":"0cc994433460d6e23072464236ad40a1e6dc35d1f61ba99e63cc5cf6cf32c287","FRP-Pilot-linux-x64.deb":"7a7f3b61a5069e291916a249e7b93ef11d8e23b3de8d2c8bce2cfcf85b31f30e","FRP-Pilot-web-linux-arm64.tar.gz":"0717a15715a5ac083e1bbb7d56e119c2daa845d2998ff0e59690209a06d54127","FRP-Pilot-web-linux-x64.tar.gz":"a92c30d5bfc49e4a4671b646f205e69a563e9d8594950880673edcc243ecddab","FRP-Pilot-windows-arm64.exe":"df7319f85a5b0e1eb8271e064bc81c7ae846e06481af4b1025ec908d7778ce3a","FRP-Pilot-windows-x64.exe":"0c4672237279f58010d72d637de4a7ce56f89ec1dabc7cc189ac769aa778f9ff"}
+          assert old.keys() <= new.keys()
+          hashes = {'1.0.6': old, version: {k:new[k] for k in old}}
+          for ver, assets in hashes.items():
+              out = pathlib.Path(ver)
+              out.mkdir()
+              for name, digest in assets.items():
+                  if os.environ['RUNNER_OS'].lower() not in name or os.environ['ARCH'] not in name:
+                      continue
+                  file = out/name
+                  url = 'https://github.com/Xinghe-0203/FrpPilot/releases/download/v'+ver+'/'+name
+                  subprocess.run(['curl','--retry','3','--max-time','90','-fsSL',url,'-o',str(file)],check=True)
+                  assert hashlib.sha256(file.read_bytes()).hexdigest()==digest
+                  print('Verified', file)
+      - name: Windows machine upgrade, state preservation and real GUI launch
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:RUNNER_ENVIRONMENT -ne 'github-hosted'){throw 'hosted only'}
+          $dir=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'FRP Pilot'
+          $exe=Join-Path $dir 'frp-pilot-desktop.exe'
+          $sidecar=Join-Path $dir 'frp-pilot.exe'
+          $marker=Join-Path $env:LOCALAPPDATA 'io.frppilot.desktop\upgrade-probe.txt'
+          if(Test-Path $exe){throw 'Unexpected pre-existing installation'}
+          foreach($version in '1.0.6',$env:TARGET_VERSION){
+            $installer=(Resolve-Path "$version/FRP-Pilot-windows-$env:ARCH.exe").Path
+            $p=Start-Process -FilePath $installer -ArgumentList @('/S',"/D=$dir") -Wait -PassThru
+            if($p.ExitCode -ne 0){throw "Install $version failed, exit $($p.ExitCode)"}
+            $meta=(Get-Item -LiteralPath $exe).VersionInfo
+            $actual="$($meta.FileMajorPart).$($meta.FileMinorPart).$($meta.FileBuildPart)"
+            if($actual -ne $version){throw "Unexpected installed GUI version $actual"}
+            $hash=(Get-FileHash $sidecar).Hash
+            if($version -eq $env:TARGET_VERSION -and $hash -eq $prev){throw 'Service was not replaced'}
+            $prev=$hash
+            python packaging/check_runtime.py $sidecar
+            if($LASTEXITCODE){throw 'Installed manager failed'}
+            if($version -eq '1.0.6'){
+              $target=(Resolve-Path "$env:TARGET_VERSION/FRP-Pilot-windows-$env:ARCH.exe").Path
+              python tests/desktop_reconnect_e2e.py --pilot $sidecar --check-update-against $target
+              if($LASTEXITCODE){throw 'Old Windows update check failed'}
+            }
+            $app=Start-Process $exe -ArgumentList '--smoke-test' -PassThru
+            if(-not $app.WaitForExit(180000) -or $app.ExitCode -ne 0){throw 'GUI failed'}
+            if($version -eq '1.0.6'){Set-Content -LiteralPath $marker -Value 'keep-state'}
+            if((Get-Content -LiteralPath $marker -Raw).Trim() -ne 'keep-state'){throw 'User profile marker lost'}
+            Write-Output "PASS installed $actual, manager, GUI, profile"
+          }
+      - name: Linux desktop and web service upgrade
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb dbus-x11 libwebkit2gtk-4.1-0 libayatana-appindicator3-1
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          for i in {1..30}; do systemctl --user show-environment >/dev/null && break; sleep 1; done
+          python tests/public_update_e2e.py --from-tag v1.0.6 --to-tag "v$TARGET_VERSION"
+          for version in 1.0.6 "$TARGET_VERSION"; do
+            deb="$PWD/$version/FRP-Pilot-linux-$ARCH.deb"
+            sudo apt-get install -y "$deb"
+            test "$(dpkg-query -W -f='${Version}' "$(dpkg-deb -f "$deb" Package)")" = "$version"
+            python packaging/check_runtime.py /usr/bin/frp-pilot
+            if [[ "$version" == 1.0.6 ]]; then
+              python tests/desktop_reconnect_e2e.py --pilot /usr/bin/frp-pilot --check-update-against "$PWD/$TARGET_VERSION/FRP-Pilot-linux-$ARCH.deb"
+            fi
+            timeout 180s xvfb-run -a dbus-run-session -- env LIBGL_ALWAYS_SOFTWARE=1 frp-pilot-desktop --smoke-test
+            tar -xzf "$version/FRP-Pilot-web-linux-$ARCH.tar.gz" -C "$version"
+            "$version/install-web.sh"
+            cmp "$version/frp-pilot" "$HOME/.local/bin/frp-pilot"
+            systemctl --user start frp-pilot.service
+            curl -fsS --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:8765/api/v1/health >/dev/null
+            systemctl --user stop frp-pilot.service
+            marker="$HOME/.local/state/frp-pilot/upgrade-probe.txt"
+            if [[ "$version" == 1.0.6 ]]; then
+              printf '%s' 'keep-state' > "$marker"
+            fi
+            test "$(cat "$marker")" = keep-state
+            echo "PASS $version installed desktop and web runtime, state marker"
+          done

@@ -90,6 +90,7 @@ pub fn navigate<R: tauri::Runtime>(
     next: &Url,
     expected: &url::Origin,
     identity: &Arc<()>,
+    _saving: &Arc<AtomicBool>,
 ) -> bool {
     let Some(path) = next.path().strip_prefix("/__native/bridge/") else {
         return false;
@@ -162,7 +163,13 @@ pub fn navigate<R: tauri::Runtime>(
     let action = action.to_owned();
     let expected = expected.clone();
     let identity = identity.clone();
+    #[cfg(windows)]
+    let saving = _saving.clone();
     thread::spawn(move || {
+        #[cfg(windows)]
+        let lifecycle = app.state::<ShutdownState>();
+        #[cfg(windows)]
+        let mut install_guards = None;
         if action == "set-boot-startup" {
             super::write_desktop_diagnostic(&app, "boot-registration-received", true);
         }
@@ -175,6 +182,43 @@ pub fn navigate<R: tauri::Runtime>(
                 return Err("页面地址已变化");
             }
             match action.as_str() {
+                #[cfg(windows)]
+                "install-update" => {
+                    use native_download::install::Request;
+                    let request = Request::parse(payload.ok_or("缺少更新票据")?)?;
+                    // Keep both guards through the positive launch acknowledgement
+                    // and the transition to shutdown. No concurrent task mutations
+                    // or second download can race the installer handoff.
+                    install_guards = Some((
+                        OpeningGuard::try_acquire(&saving)
+                            .ok_or("正在处理另一个附件，请稍后再试")?,
+                        OpeningGuard::try_acquire(&lifecycle.boot_transition)
+                            .ok_or("启动设置正在更新，请稍后再试")?,
+                    ));
+                    let root = app
+                        .path()
+                        .app_local_data_dir()
+                        .map_err(|_| "无法定位更新目录")?
+                        .join("service");
+                    let cookies = w
+                        .cookies_for_url(request.url(&expected)?)
+                        .map_err(|_| "无法读取更新会话")?;
+                    let cookie = native_download::session_header(
+                        cookies.iter().map(|c| (c.name(), c.value())),
+                    )
+                    .ok_or("更新会话已失效，请重新连接")?;
+                    drop(cookies);
+                    let live = || {
+                        owned_daemon_running(&app)
+                            && current_dashboard(&app, &identity)
+                            && w.url().is_ok_and(|url| url.origin() == expected)
+                    };
+                    if !live() {
+                        return Err("本机服务已停止，请重新连接");
+                    }
+                    request.start(&expected, cookie, &root, live)?;
+                    return Ok(json!({"started":true}));
+                }
                 "get-startup" => return Ok(startup_status(&app)),
                 #[cfg(windows)]
                 "test-boot-startup" if payload.is_none() => {
@@ -286,10 +330,10 @@ pub fn navigate<R: tauri::Runtime>(
             .is_ok_and(|value| value.get("ok") != Some(&Value::Bool(false)));
         let code = result.as_ref().ok().and_then(|v| v.get("code")?.as_i64());
         super::write_desktop_result(&app, &action, success, code);
-        if !current_dashboard(&app, &identity) {
-            return;
-        }
-        if let Some(w) = app.get_webview_window("main") {
+        if let Some(w) = app
+            .get_webview_window("main")
+            .filter(|_| current_dashboard(&app, &identity))
+        {
             let reply = match result {
                 Ok(value) => json!({"ok":true,"value":value}),
                 Err(error) => json!({"ok":false,"error":error}),
@@ -300,6 +344,12 @@ pub fn navigate<R: tauri::Runtime>(
                 json!(id),
                 reply
             ));
+        }
+        #[cfg(windows)]
+        if success && install_guards.is_some() {
+            // The installer has passed UAC and is waiting on our installed
+            // files. Use the normal bounded shutdown, never a kill-by-name.
+            request_shutdown_with_code(&app, 0);
         }
     });
     true

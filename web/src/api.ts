@@ -63,6 +63,7 @@ export type Metrics = {
   sampled_at: number | string | null;
   proxies: {
     name: string;
+    proxy_type?: string;
     traffic_in_bytes: number | null;
     traffic_out_bytes: number | null;
     current_connections: number | null;

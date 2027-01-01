@@ -1,7 +1,32 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {nextLocalHistory,pickInterface,rateBetween} from '../src/local-rates.ts';
-import {nextServerTraffic} from '../src/server-traffic.ts';
+import {nextLocalHistory,pickInterface,rateBetween,validLocalSnapshot} from '../src/local-rates.ts';
+import {latestInterval,nextServerTraffic} from '../src/server-traffic.ts';
+test('monitor rejects malformed counters, preserves zero, and labels resets and hot unplug',()=>{
+ const nic={id:'eth0',name:'LAN',up:true,received_bytes:0,sent_bytes:0};
+ const sample=(t,n=nic)=>({sampled_at:t,interfaces:[n],profiles:[]});
+ assert.ok(validLocalSnapshot(sample(1000)));
+ for(const value of [sample(1000,{...nic,sent_bytes:Infinity}),sample(1000,{...nic,received_bytes:-1}),
+     sample(9e15),{...sample(1000),profiles:[null]}]) assert.ok(!validLocalSnapshot(value));
+ const first=nextLocalHistory({samples:[]},sample(1000,{...nic,received_bytes:300}),'',5000);
+ const reset=nextLocalHistory(first,sample(2000),'',5000);
+ assert.match(reset.restart,/重置/);
+ assert.equal(reset.samples.length,0);
+ assert.deepEqual(nextLocalHistory(reset,sample(3000),'',5000).samples,[{t:3000,input:0,output:0}]);
+ const changed=sample(4000,{...nic,id:'eth1'});
+ assert.match(nextLocalHistory(first,changed,'',5000).restart,/切换/);
+ assert.equal(nextLocalHistory(first,changed,'eth0',5000).reading,undefined);
+ assert.match(nextLocalHistory(first,sample(19000,{...nic,received_bytes:400}),'',5000).restart,/中断/);
+});
+test('FRPS interval deltas tolerate row order but never count prior traffic on a new or reset proxy',()=>{
+ const m=(t,rows)=>({sampled_at:1700000000000+t,source:'frps_prometheus',
+   proxies:rows.map(([name,x])=>({name,proxy_type:'tcp',traffic_in_bytes:x,traffic_out_bytes:1}))});
+ const first=nextServerTraffic(null,m(0,[['a',100],['b',10]]),5000);
+ const next=nextServerTraffic(first,m(5000,[['b',10],['a',120]]),5000);
+ assert.deepEqual(latestInterval(next.samples),{input:20,output:0,seconds:5});
+ for (const rows of [[['a',200],['c',10]],[['a',200],['b',1]],[['a',200],['b',-1]],[['a',200],['a',210]]])
+   assert.equal(latestInterval(nextServerTraffic(next,m(10000,rows),5000).samples),null);
+});
 test('local sampling resumes from a cached reading without duplicating or losing the trend',()=>{
  const snapshot=(t,id='eth0')=>({sampled_at:t,interfaces:[{id,up:true,received_bytes:t*4,sent_bytes:t*2}]});
  let history={samples:[]};

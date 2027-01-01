@@ -23,12 +23,13 @@ export type StartupState = {
 };
 type BootCheck = { ok: boolean; code?: number; message: string };
 type StartupChange = "set-login-startup" | "set-boot-startup" | "set-login-fallback";
-type DesktopAction = StartupChange | "get-startup" | "test-boot-startup" |
+type DesktopAction = StartupChange | "get-startup" | "test-boot-startup" | "install-update" |
   "remove-boot-startup" | "open-startup-settings" | "open-data-dir" | "hide-to-tray" | "minimize" | "toggle-maximize" | "close" | "start-drag" | "reconnect";
 type DesktopBridge = {
   platform: string;
   customTitlebar: boolean;
-  request<T = unknown>(action: DesktopAction, payload?: { enabled: boolean } | { confirmed: true }): Promise<T>;
+  installUpdate?: boolean;
+  request<T = unknown>(action: DesktopAction, payload?: { enabled: boolean } | { confirmed: true } | {ticket: string; version: string}): Promise<T>;
 };
 declare global {
   interface Window {

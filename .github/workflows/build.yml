@@ -204,6 +204,7 @@ jobs:
           printf 'CHROMIUM=%s\nPILOT_BINARY=%s\nSCREENSHOT_DIR=%s\n' "$CHROMIUM" "$PILOT_BINARY" "$SCREENSHOT_DIR" >> "$GITHUB_ENV"
           python web/tests/browser_fixture.py
           python web/tests/browser_input_resilience.py
+          python web/tests/browser_update.py
           python web/tests/browser_desktop_session.py
           python web/tests/perf_state_bench.py
           python web/tests/browser_editor_performance.py
@@ -311,6 +312,7 @@ jobs:
           $syntheticBackup=Join-Path $env:RUNNER_TEMP 'frp-legacy-synthetic-profile.json'
           & tests/windows_legacy_migration.ps1 -Arch '${{ matrix.arch }}' -ExportBackup $syntheticBackup
           $dest=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'FRP Pilot'
+          & tests/windows_upgrade.ps1 -Arch '${{ matrix.arch }}' -Installer $setup[0].FullName -InstallDir $dest
           $p=Start-Process $setup[0].FullName -ArgumentList @('/S',"/D=$dest") -Wait -PassThru
           if($p.ExitCode -ne 0){throw "Install failed"}
           $exe=Join-Path $dest 'frp-pilot-desktop.exe'

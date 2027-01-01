@@ -1388,6 +1388,7 @@ fn write_desktop_result<R: tauri::Runtime>(
             | "remove-boot-startup"
             | "open-data-dir"
             | "save-attachment"
+            | "install-update"
             | "minimize"
             | "toggle-maximize"
             | "hide-to-tray"
@@ -2211,7 +2212,7 @@ fn main() {
                         .visible(false)
                         .on_navigation(move |next| {
                             if next.origin() != allow_origin || !current_dashboard(&navigation_app, &navigation_identity) { return false; }
-                            if native_bridge::navigate(&navigation_app,next,&allow_origin,&navigation_identity){return false;}
+                            if native_bridge::navigate(&navigation_app,next,&allow_origin,&navigation_identity,&saving){return false;}
                             if native_download::download_navigation(next) {
                                 let Some((url, kind)) = native_download::request_url(next, &allow_origin) else { return false; };
                                 if saving.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {

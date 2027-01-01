@@ -1258,7 +1258,7 @@ async fn download_app_update(
         ));
     }
     let binding = update_session_binding(&a, &h)?;
-    let download = a.updates.take(&ticket, &binding).await?;
+    let (version, download) = a.updates.take(&ticket, &binding).await?;
     // Defense in depth: only canonical, fixed release asset names become an
     // attachment filename. Never use a client-supplied path or filename.
     if download.name.len() > 128
@@ -1296,6 +1296,7 @@ async fn download_app_update(
         )
         .header(header::CONTENT_LENGTH, download.size.to_string())
         .header("x-frp-pilot-sha256", &download.sha256)
+        .header("x-frp-pilot-version", version)
         .header(header::CACHE_CONTROL, "no-store")
         .body(axum::body::Body::from_stream(
             tokio_util::io::ReaderStream::new(download),
@@ -2570,6 +2571,7 @@ mod app_update_route_tests {
             format!("attachment; filename=\"{}\"", ticket.name)
         );
         assert_eq!(response.headers()["x-frp-pilot-sha256"], ticket.sha256);
+        assert_eq!(response.headers()["x-frp-pilot-version"], "999.0.0");
         let delivered = to_bytes(response.into_body(), 4096).await.unwrap();
         assert_eq!(delivered.as_ref(), bytes);
         use sha2::Digest;

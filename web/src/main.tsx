@@ -85,7 +85,7 @@ import {
   monitorNote,
   type Notice,
 } from "./components";
-import { nextServerTraffic, type ServerTraffic } from "./server-traffic";
+import { latestInterval, nextServerTraffic, type ServerTraffic } from "./server-traffic";
 import { ProfileEditor } from "./profile-editor";
 import {
   InspectorTabs,
@@ -234,6 +234,7 @@ function App() {
   const media = useMemo(() => window.matchMedia("(prefers-color-scheme: dark)"), []);
   const [view, setView] = useState<"local" | "remote" | null>(null);
   const metrics = server?.metrics;
+  const serverChange = server && latestInterval(server.samples);
   const dashboardTotals = metrics?.source === "frps_dashboard";
   const metricAvailable = metrics?.source === "frps_prometheus" || dashboardTotals;
   const localView = view ? view === "local" : !metricAvailable;
@@ -536,7 +537,9 @@ function App() {
       try {
         const m = await api<Metrics>("/metrics", "GET", undefined, ctrl.signal);
         if (ctrl.signal.aborted) return;
-        if (!Array.isArray(m?.proxies)) throw Error();
+        if (!Array.isArray(m?.proxies) || m.proxies.some(p => typeof p?.name !== "string" ||
+          (p.status != null && typeof p.status !== "string")) ||
+          (m.warning != null && typeof m.warning !== "string")) throw Error();
         setServer(previous => nextServerTraffic(previous, m, sampling));
         setServerPending(false);
       } catch (e) {
@@ -1225,7 +1228,7 @@ function App() {
                     <button aria-pressed={!localView} onClick={() => setView("remote")}>FRPS</button>
                   </div>
                 </div>
-                {localView ? <LocalTraffic local={local}/> : !metricAvailable && serverPending ?
+                {localView ? <LocalTraffic local={local} interval={sampling} onInterval={setSampling}/> : !metricAvailable && serverPending ?
                   <p className="small muted" role="status">正在连接 FRPS Dashboard…</p> : !metricAvailable ? <Empty
                   title={metrics?.source === "unconfigured" ? "尚未配置全局监控" : "暂无服务器读数"}
                   detail={monitorNote(metrics?.warning) || "可切换至本机网卡，或在设置中检查 Dashboard。"}
@@ -1236,16 +1239,22 @@ function App() {
                       <ArrowDown size={14} /> 服务器入站累计
                     </span>
                     <strong>{size(server?.input)}</strong>
+                    <span className="small muted">{serverChange
+                      ? `近 ${serverChange.seconds.toFixed(1)} 秒 +${size(serverChange.input)}` : "本次增量 —"}</span>
                   </div>
                   <div className="usage-metric">
                     <span className="metric-label">
                       <ArrowUp size={14} /> 服务器出站累计
                     </span>
                     <strong>{size(server?.output)}</strong>
+                    <span className="small muted">{serverChange
+                      ? `近 ${serverChange.seconds.toFixed(1)} 秒 +${size(serverChange.output)}` : "本次增量 —"}</span>
                   </div>
                 </div>
                 <div className="chart-region">
-                  <TrafficChart samples={server?.samples ?? []} />
+                  {server?.input == null || server.output == null
+                    ? <p className="small muted" role="status">服务器未返回完整的双向计数。已有读数仍可查看，补齐后恢复趋势。</p>
+                    : <TrafficChart samples={server.samples} />}
                 </div>
                 <p className="chart-caption">
                   <Info
@@ -2560,7 +2569,7 @@ function App() {
               hidden={settingsTab !== "backup"}
             >
               <BackupPanel desktop={nativeDesktop} onImported={() => refresh()} />
-              <AppUpdatePanel desktop={nativeDesktop} />
+              <AppUpdatePanel desktop={nativeDesktop} active={settingsTab === "backup"} />
             </div>
             <div
               className="settings-tabpanel"
