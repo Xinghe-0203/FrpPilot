@@ -1,73 +1,70 @@
 # 开发、构建与测试
 
-FRP Pilot 是独立实现的客户端管理器。Rust 负责持久化、认证、版本校验、官方 frpc 进程生命周期及监控；React/TypeScript/Vite 提供共享 Web UI；Tauri 启动本地管理器并呈现桌面界面。官方 frpc 负责实际数据面，管理服务不代理业务流量。
+从仓库根目录运行下列命令。只改前端可以先跑第一组检查。要验证离线安装、重连和真实转发，再构建带官方核心的管理器。
 
-## 数据流与控制面
+## 代码入口
 
-桌面 WebView、浏览器或 NAS 网关 → Rust Axum 管理 API → 私有配置、官方内核版本缓存、frpc 托管进程。
+| 要调整的行为 | 从这里开始 |
+| --- | --- |
+| 页面、网卡采样、连接编辑、桌面交互 | [web/src](../web/src) 与 [浏览器测试](../web/tests/README.md) |
+| 登录、会话、更新 API 与静态资源 | [src/main.rs](../src/main.rs)、[src/app_updates.rs](../src/app_updates.rs)、[src/web.rs](../src/web.rs) |
+| frpc 启停、重连与持久化诊断 | [src/supervisor.rs](../src/supervisor.rs)、[重连策略](../src/supervisor/reconnect.rs)、[src/diagnostics.rs](../src/diagnostics.rs) |
+| 桌面窗口、托盘、开机登记和安装器 | [桌面开发说明](../desktop/README.md) |
+| 原生打包、审计和发布 | [发行手册](../packaging/RELEASING.md) 与 [依赖审计](dependency-audit.md) |
 
-业务访问端 → frps 映射端口 ↔ frpc ↔ 授权本地服务。FRP Pilot 仅从 frps 监控接口读取指标，不参与转发业务数据。
+桌面 WebView 和浏览器共用 React 界面与 Rust 管理 API。管理器负责认证、配置、进程和监控。实际业务流量由 frps 和 frpc 转发。监控测试要分别看本机网卡、进程和服务端的读数，口径见[监控说明](monitoring.md)。
 
-## 开发顺序
+## 快速检查
 
-安装 Rust 稳定版（cargo）、Node.js LTS/npm、相应系统的 Tauri 构建依赖。参阅 [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)。以当前仓库的锁文件与 CI 配置为依赖版本依据。
-
-```sh
-cd web
-npm ci
-npm run build
-cd ..
-cargo test
-cargo build --release
-```
-
-上述裸 Cargo 命令是无内置归档的开发构建。正式候选包必须使用 `bundled-frp` feature 和经校验的官方平台归档，具体命令见[内置核心说明](bundled-frp.md)。进入 `desktop/` 使用该目录的构建配置生成桌面安装包；Linux Web 与 FPK 的构建及服务管理由 `packaging/` 中的脚本和 GitHub Actions 完成。发行平台、处理器架构、产物名称以同一 commit 的 CI 结果为准。 Linux 候选包使用 `packaging/linux/debian12-qualification.sh` 在固定摘要的官方 Node/Debian 12 容器中原生构建、运行测试并检查 GLIBC 版本需求；Native qualification 使用原始 Web/DEB 字节继续 Ubuntu 24.04 原生系统测试和最终校验，避免新系统重新链接旧基线产物。容器不代表独立 Debian 12 整机。
-
-## 真实集成测试
+v1.0.7 的原生构建使用 Node.js 24、npm、Rust 1.100.1 和 Python 3.11 或更高版本。Windows 使用 MSVC 工具链和 Windows SDK。编译桌面端还要满足 [Tauri 平台依赖](https://v2.tauri.app/start/prerequisites/)。以下示例中 `python` 指 Python 3.11+，部分 Linux 环境需改用 `python3`。
 
 ```sh
-python3 tests/loopback_e2e.py --pilot target/release/frp-pilot
+npm --prefix web ci
+npm --prefix web test
+npm --prefix web run build
+node --test desktop/tests/native_bridge.test.mjs
+python -m unittest discover -s tests -p "test_*.py"
+cargo test --locked --all-targets
+cargo build --locked --release
 ```
 
-脚本在独立临时目录运行正式版本 `v0.72.1` 官方 frps（校验固定 SHA-256），通过 Pilot API 安装对应 frpc，在仅回环网络进行测试，不访问公网业务、不更改宿主网络配置。使用随机测试凭据和 TCP echo 验证实际转发，覆盖身份认证/CSRF、配置列表隐私、加密与压缩设置、启动/重启/停止、实际 frpc Admin 代理注册状态、实际 frps Prometheus 字节统计及日志脱敏，另覆盖配置备份、预览和安全恢复。下载需要访问 GitHub，也可提供已下载的官方归档 `--archive`；脚本仍验证哈希。测试结束清理服务进程和临时数据。
+先生成 `web/dist` 再编译 Rust。管理器发布构建会嵌入前端文件，改完界面后应重新运行前端和管理器构建。上面的命令生成无内置核心的开发版本，适合检查 API 和页面。测试输出中标记为 `ignored` 或 `SKIP` 的场景要单独验证。
 
-本地阶段验收：Linux x64 云端 debug 构建已实际执行 `python3 tests/loopback_e2e.py --pilot target/debug/frp-pilot --archive /tmp/frp-pilot-qa/frp_0.72.1_linux_amd64.tar.gz`（其中归档为官方 v0.72.1 下载文件），官方 v0.72.1 frps 固定归档校验、管理器真实下载官方 frpc、64 KiB TCP 二进制回显、TLS/压缩/代理加密设置、实际 frpc Admin 代理注册运行状态、真实 Prometheus 流入与流出统计、会话与 CSRF、复制/启停/重启/退出、完整和脱敏备份 API、导入预览及创建新 ID 的禁用恢复均通过。额外的独立 Rust 测试实际通过 frps 故障和同 PID 重连、错误认证停止（使用同一官方 0.72.1 版本）。备份相关 5 项单元测试包含原子事务失败、重复名称、容量、脱敏和恢复。此结果并非 Windows、Linux ARM64、fnOS 或正式安装包验收证明。
-
-### 内置核心首次离线安装与随管理器重启自动连接
-
-先按[内置核心说明](bundled-frp.md)构建带内置核心的后台；裸开发构建不满足此测试。
+在 Linux 的临时目录启动本地 Web 管理器，避免复用现有配置。运行前确认当前终端没有为正式服务设置的 `FRP_PILOT_*` 环境变量。
 
 ```sh
-python3 tests/first_launch_e2e.py --pilot target/release/frp-pilot
-# 可选：--archive /path/to/frp_0.72.1_linux_amd64.tar.gz
+state=$(mktemp -d) || exit 1
+printf '临时数据目录 %s\n' "$state"
+target/release/frp-pilot --bind 127.0.0.1:0 --data-dir "$state" --no-auto-download
 ```
 
-该测试使用全新数据目录且不传入 `--no-auto-download`，不调用手动安装 API，验证随包固定的官方核心离线校验、安装回执、可执行文件 SHA-256 和 `frpc --version`；随后保存启用自动启动的回环 TCP 代理并重启管理器，验证真实压缩/加密转发及退出后的端口释放。`--archive` 指向哈希固定的官方 frps 测试夹具；准备归档需要联网，已构建的内置核心首次启动不需要访问 GitHub。此测试不涉及公网业务流量，也不验证操作系统开机登录项或 fnOS 真机。
+打开终端中 `FRP_PILOT_READY` 给出的回环地址，从该临时目录的 `initial-admin-password.txt` 读取首次密码。测试结束后按 Ctrl+C 停服，妥善清理临时目录。启动参数 `--no-auto-download` 同时关闭首次自动安装内置核心。不要把临时密码、日志和导出文件提交到仓库。
 
-历史联网安装验收：Linux x64 云端曾运行 debug 管理器，官方稳定版为 v0.72.1；首次自动下载、回执/二进制核对及真实转发通过。内置核心新候选版须在同一提交重新验收。
+## 使用官方 FRP 做集成测试
 
-各平台额外验收：Windows 原生安装与 WebView2、登录与后台退出行为；Linux 桌面实际 WebKitGTK、包安装/卸载；Linux Web 权限、反代和中断恢复；fnOS 真机应用入口、服务管理、账号权限与备份恢复。运行单元测试不等于生产部署验收。
+按[内置核心说明](bundled-frp.md)准备本架构的官方归档，并执行带 `--features bundled-frp` 的构建。保留同一个终端中的 `FRP_PILOT_BUNDLED_ARCHIVE` 绝对路径。下面以 Linux 为例。
 
-## 其他验收和性能测试
+```sh
+pilot=target/release/frp-pilot
+archive="${FRP_PILOT_BUNDLED_ARCHIVE:?请先按内置核心说明准备归档并构建}"
+python3 tests/loopback_e2e.py --pilot "$pilot" --archive "$archive"
+python3 tests/protocol_e2e.py --pilot "$pilot" --archive "$archive"
+python3 tests/first_launch_e2e.py --pilot "$pilot" --archive "$archive"
+python3 tests/desktop_reconnect_e2e.py --pilot "$pilot"
+python3 tests/background_session_e2e.py --pilot "$pilot"
+python3 tests/reliability_e2e.py --pilot "$pilot"
+python3 tests/recovery_chain.py --pilot "$pilot" --archive "$archive" --peers 3 --cycles 3 --blackhole
+```
 
-[功能验收矩阵](verification.md) 列出每项功能的真实数据测试、模拟测试、尚未覆盖的故障场景和原生发行门。完整浏览器测试说明见 [web/tests](../web/tests/README.md)。
+- **协议与流量**　回环测试使用临时凭据、官方 frps/frpc 和回显服务，检查代理注册、真实数据收发、身份验证、备份预览与恢复。提供本地归档能复用测试服务端。其他在线功能仍可能访问 GitHub。
+- **首次启动**　`first_launch_e2e.py` 使用全新数据目录，核对内置核心安装回执、二进制和版本，再验证保存的连接随管理器重启恢复。
+- **会话与恢复**　验证私密会话、重复授权拒绝、单实例、诊断落盘及损坏文件处理。最后一个脚本模拟延迟联网、重复断线、客户端和管理器崩溃、手动停止和回环链路静默丢包。管理器崩溃后由测试程序再次启动，桌面启动器自身的恢复另见[桌面测试](../desktop/README.md)。
+- **性能**　给 `tests/reliability_e2e.py` 增加 `--baseline` 和一份可信旧版管理器的绝对路径，可比较 128 条静态配置的条件请求命中次数、响应正文大小和延时。该测试衡量静态轮询，持续转发吞吐量需要单独测量。
 
-## 发行要求
+## 原生包与验收范围
 
-1. 对同一提交运行后端、前端测试和真实回环网络 E2E。
-2. 原生目标平台分别构建并验收安装包、启停及退出，核对 SHA-256 与下载链接；不把交叉编译等同于原生运行。
-3. 发行版本号及 Git tag 对应实际源码。发布后不得覆盖同版本资产；修复通过新版本发布。
-4. 配置备份测试覆盖原子导入、重复策略、凭据模板脱敏、预览、恢复后禁用及重启持久化；仍须测试实际浏览器导入/下载体验。
-5. README 截图应来自实际运行界面，脱敏；未配置的真实监控显示为不可用，不填假数据。
+[本机构建脚本](../packaging/build.py)提供 `windows-desktop`、`linux-desktop`、`linux-server` 和 `fnos` 四种目标，先在对应系统执行 `python packaging/build.py 目标名 --check`。Linux 服务器包示例为 `python3 packaging/build.py linux-server --frp-archive "$FRP_PILOT_BUNDLED_ARCHIVE"`。本机输出默认在 `artifacts/packages/目标名-架构/`。飞牛构建只供隔离测试，参阅 [fnOS 限制](../packaging/fnos/README.md)。
 
-## 技术文档
+GitHub Actions 的 Linux 桌面和 Web 发行包在固定摘要的 Debian 12 容器内原生构建并检查 GLIBC 需求，随后使用同一组文件在 Debian 13 容器检查 WebKit 退出，并在 Ubuntu 24.04 宿主验证安装、服务和转发。容器测试无法证明独立整机冷启动。Windows 同样要区分计划任务按需执行、注销后登录、无人登录冷启动。详细证据见[功能验收矩阵](verification.md)和[冷启动验收流程](windows-cold-boot.md)。
 
-[Rust](https://doc.rust-lang.org/book/) · [Tokio](https://tokio.rs/) · [Axum](https://docs.rs/axum/) · [React](https://react.dev/) · [TypeScript](https://www.typescriptlang.org/docs/) · [Vite](https://vite.dev/guide/) · [Tauri](https://v2.tauri.app/) · [GitHub Actions](https://docs.github.com/actions) · [GitHub Releases](https://docs.github.com/repositories/releasing-projects-on-github/about-releases) · [官方 FRP](https://github.com/fatedier/frp)。
-
-### 初轮性能基线（Linux x64）
-
-优化后的首轮 Rust 后台单文件约 6.8 MiB；在隔离目录、无任何 frpc 子进程、无联网自动下载的空闲状态，启动 2 秒后测得 RSS 约 5.7 MiB（5880 KiB）。不含桌面 WebView、并发代理、操作系统或流量负载；不能代表其他平台和满负载内存。v1.0.0 的遥测索引、日志脱敏算法的本地微基准及局限性见[性能与稳定性](verification.md#性能与稳定性)。
-
-### 发布验收边界
-
-桌面登录项的注册、移除和恢复测试，不等同于操作系统实际注销后再登录；首次启动和管理器重启自动转发是另一条真实测试。没有实际登录或冷启动证据前，不宣称系统开机自启已通过。正式发行操作参见 [RELEASING](../packaging/RELEASING.md)。
+历史基线供排查旧版本时参考。早期 Linux x64 空闲后台单文件约 6.8 MiB，启动 2 秒后 RSS 约 5.7 MiB。当时未加载桌面 WebView、未启动 frpc，也没有业务负载。当前包已加入内置核心，不能直接沿用这组体积和内存数据。

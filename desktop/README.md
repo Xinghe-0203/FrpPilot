@@ -1,41 +1,60 @@
-# Native desktop launcher
+# 桌面端开发与排障
 
-Windows and Linux share the FRP management service and React views, with separate native integration. Tauri 2 uses the operating system WebView. The daemon binds a random loopback port. A one-use secret and private inherited pipe establish and recover the native session. Browser password sessions remain separate. Closing the main window or choosing Quit shuts down the desktop and its interactive daemon. Use Hide to tray to keep connections running. A Windows Task Scheduler-owned background daemon remains alive until explicitly stopped.
+[安装和升级](../docs/install.md) · [后台与连接恢复](../docs/configuration.md) · [原生测试记录](../docs/verification.md)
 
-## Platform adapters
+桌面端使用 Tauri 2 和系统 WebView。Windows 集成自定义标题栏、计划任务和中文 NSIS 安装器。Linux 使用系统窗口装饰和 XDG 登录启动。Linux Web 服务与 fnOS 分别使用自己的启动脚本，不依赖桌面程序。
 
-- Windows: current-user HKCU login registration, low-privilege pre-login Task Scheduler backend, protected enrollment helper, integrated custom titlebar.
-- Linux desktop: XDG autostart through the desktop session, native window decorations and tray integration.
-- Linux server and fnOS: separate service/package lifecycles. They do not load desktop window or startup integration.
+## 窗口与后台
 
-`tauri.conf.json` contains shared identity and resources. `tauri.windows.conf.json` and `tauri.linux.conf.json` provide platform bundle settings. Build on native x64/ARM64 hosts; Linux desktop packages require GTK3 and WebKitGTK 4.1. The Windows build requires WebView2 at runtime and Microsoft C++ Build Tools plus Windows SDK for development.
+[启动器](src/main.rs)区分自己启动的管理器和 Windows 计划任务管理的独立后台。这会影响关闭窗口、退出和故障恢复。
 
-## Integrated desktop controls
+| 操作 | 预期行为 |
+| --- | --- |
+| 正常主窗口按 × 或 Alt+F4 | 最小化，保留任务栏入口和连接 |
+| 托盘菜单「隐藏到托盘」 | 隐藏窗口，仍在后台运行。点托盘图标可恢复 |
+| 托盘菜单「退出桌面程序」 | 请求退出桌面和它管理的后台，停止相应连接 |
+| 托盘菜单「退出界面（保留后台连接）」 | 已接入独立任务，只退出界面。停止独立后台请用启动设置 |
+| 关闭启动失败页面 | 请求退出。正常主窗口的最小化规则只应用于主界面 |
 
-Startup settings are part of the main React interface. The host provides a narrow bridge for startup status/actions and native window controls; it accepts only known operations from the exact managed main WebView origin. It does not expose a general shell, arbitrary file access or commands to external pages. App links and downloads continue to use origin/path filters and authenticated local endpoints.
+正常启动时等待主界面就绪再显示，登录自启以 `--tray-only` 进入托盘。托盘「系统启动设置…」或 `--startup-settings` 定位到主界面内的设置区域。运行第二个实例时，`--quit` 会向已运行的实例请求退出，不能把它当作只读探测。
 
-Only native bootstrap sessions receive `desktop_session: true`. The desktop hides server password/lock controls and renews an expired session through the host; opening the same URL in a browser does not grant native permissions or bypass password authentication. The service still enforces sessions, same-origin policy and CSRF checks.
+- [自管后台恢复](src/owned_recovery.rs)仅在登录启动器确认自己的子进程异常退出时尝试重启。3 分钟内最多尝试 3 次。若发生正常退出、启动模式切换，或 Windows 任务状态不明确，则不抢占后台。
+- [Windows 独立后台恢复](src/windows_recovery.rs)由计划任务负责重启。已经连接该任务的桌面在符合条件时最多等待 75 秒，重新核对任务实例、管理端点和认证。等待期间不会启动竞争实例。
+- [Linux 退出处理](src/main.rs)在 GTK 事件循环仍可用时销毁 WebView，并限时等待窗口释放。回归测试见 [Debian 13 WebKit 检查](../packaging/linux/debian13-webkit.sh)。
 
-Normal startup keeps the transitional window hidden and reveals the ready main interface. `--tray-only` starts without a visible window. Startup diagnostics persist without configuration contents or secrets. Backend failure enters the trusted recovery path instead of silently starting another manager against the same data directory.
+## 会话与更新交接
 
-## Windows startup
+桌面管理器仅绑定随机回环端口。桌面启动器使用一次性凭据建立会话，自管后台可通过私密继承管道重连。只有桌面会话会收到 `desktop_session: true` 并隐藏管理员密码、锁定等入口。浏览器仍需单独认证，管理器检查会话、来源和 CSRF。
 
-Login autostart writes only the current user's Run entry and honors Windows StartupApproved state. An explicit restore can recreate a missing Run entry under the original name. Enable it in Windows Startup Apps, refresh the status, then switch away from any active boot registration. The per-profile startup policy uses a separate revision-checked update without restarting frpc. Use `--autostart-test` only in isolated acceptance environments because it changes and restores the real registration.
+[原生桥](src/native_bridge.rs)只接受来自受管主 WebView 精确来源的已知操作。外部页面不能借此运行命令或读取任意文件。[Windows 安装交接](src/native_download/install.rs)只接受当前会话的更新票据。安装前核对目标版本、架构对应的文件名、大小和摘要，锁住私有文件并再次校验。取消授权或安装器启动失败时当前桌面保持运行。
 
-Pre-login startup uses a lowest-privilege PASSWORD BootTrigger under the same account. The first registration invokes only the fixed, protected Program Files enrollment helper through UAC, and Windows verifies/stores the account credential. Standard users and UAC administrators with a non-elevated limited token are supported; elevated tokens, enabled administrator-group tokens, built-in identities and non-medium integrity remain rejected. No backend or frpc runs as SYSTEM. An account password is required; a Windows Hello PIN is insufficient.
+[安装钩子](installer-hooks.nsh)与[维护脚本](maintenance.ps1)核对同账户登记，临时停用任务，协调桌面退出，等待受管进程结束。已启用的有效任务在覆盖成功后恢复启用状态。跨账户、任务内容不符或无法确认进程已退出时会阻止操作。手动覆盖完成后从开始菜单打开应用并检查转发。应用内升级使用 `/UPDATE /P /R`，安装成功后请求重新打开。
 
-Registration status, on-demand execution and cold-boot acceptance are separate facts. Verify an actual reboot and forwarding before any interactive login on each target system. Installer guards require outstanding tasks to be removed before replacing the managed binaries. Existing dedicated standard-account deployments remain supported.
+## Windows 启动方式
 
-## Building
+[登录启动](src/windows_startup.rs)管理当前账户的 HKCU Run 项，尊重 Windows 的 StartupApproved 状态。若启动项被系统禁用，先在系统「启动应用」里启用，再返回程序刷新。若登记已丢失，可用程序提供的恢复操作重建。每条连接还需单独启用并设置「随服务启动」。
 
-From the repository root use the explicit native distribution profiles:
+[登录前启动](src/windows_boot_task.rs)使用同账户、最低权限的 PASSWORD 类型开机触发任务。首次登记经 UAC 调用受保护安装目录下的[登记脚本](boot-enrollment.ps1)，需要 Windows 账户密码，不能使用 PIN。支持标准用户和以受限令牌运行的 UAC 管理员。桌面端拒绝已提权、管理员组已启用、内置身份或完整性级别不符合要求的运行环境。管理器和 frpc 均不以 SYSTEM 身份运行。
 
-```sh
+## 构建和验证
+
+在仓库根目录执行与宿主系统匹配的一组命令。使用原生 x64 或 ARM64 工具链，归档路径需替换为[本机对应的官方版本](../docs/bundled-frp.md)。Windows 需要 MSVC 构建工具、Windows SDK 和运行时 WebView2。Linux 需要 GTK3、WebKitGTK 4.1 及相关开发包。
+
+```powershell
 python packaging/build.py windows-desktop --check
-python packaging/build.py windows-desktop --frp-archive /absolute/path/to/official-native-frp.zip
-python packaging/build.py linux-desktop --frp-archive /absolute/path/to/official-native-frp.tar.gz
+python packaging/build.py windows-desktop --frp-archive "C:\fixtures\frp_0.72.1_windows_amd64.zip"
 ```
 
-For manual development, build `web`, build the bundled daemon, run `python packaging/prepare.py -`, then `npm ci --ignore-scripts` and `npm run build:windows` or `npm run build:linux` here. Use the locked dependencies. The official FRP archive must match the native target and fixed checksum. Do not describe unsigned installers as signed or local smoke tests as cold-boot evidence.
+```sh
+python3 packaging/build.py linux-desktop --check
+python3 packaging/build.py linux-desktop --frp-archive /path/to/frp_0.72.1_linux_amd64.tar.gz
+```
 
-References: [Tauri sidecar](https://v2.tauri.app/develop/sidecar/), [window customization](https://v2.tauri.app/learn/window-customization/), [Task logon types](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type), [installation and startup](../docs/install.md).
+共享设置见 [tauri.conf.json](tauri.conf.json)，平台覆盖见 [Windows](tauri.windows.conf.json) 和 [Linux](tauri.linux.conf.json)。打包脚本会构建 Web 和带核心的管理器，再运行 [prepare.py](../packaging/prepare.py) 将匹配架构的后台复制到 `desktop/binaries`。仅 `--check` 不会生成文件。准备好后台后，可在仓库根目录单独执行以下检查。
+
+```sh
+node --test desktop/tests/native_bridge.test.mjs
+cargo test --manifest-path desktop/Cargo.toml --locked
+```
+
+安装、卸载、`--autostart-test` 和任务登记会实际操作系统状态，仅在隔离环境运行。模拟桥接无法验证系统授权弹窗。计划任务按需运行与非交互 Session 0 已有自动化覆盖，无人登录前的整机断电重启仍需[独立验收](../docs/windows-cold-boot.md)。
