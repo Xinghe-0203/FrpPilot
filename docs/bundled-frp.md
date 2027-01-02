@@ -1,10 +1,16 @@
 # 内置官方 FRP 核心
 
-候选 Windows x64/ARM64、Linux x64/ARM64 桌面、Linux Web 及未正式验收的 fnOS 构建内置随版本锁定的官方稳定 FRP v0.72.1（构建时确认的最新稳定版），而不是每次启动访问 GitHub API。官方归档经 SHA-256 验证后嵌入管理后台，通过原有内核安装事务仅安装原生 frpc 和许可证。内置归档含上游 frps，但本应用不会安装/启动该服务端。首次安装仅在不存在有效已装核心的情形处理，不自动替换现有版本或配置。遇到损坏缓存时按原版本管理流程排查，不自动覆盖未知内容。
+[v1.0.7 正式发行版](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.7) 的 Windows 桌面、Linux 桌面和 Linux Web 包均提供 x64 与 ARM64 版本，内置对应平台的官方 FRP **v0.72.1**。安装客户端无需另下这份归档。FRP Pilot 只安装 **frpc** 和许可证，**frps** 服务端需要单独部署。[在本机验证一条隧道](configuration.md#本机跑通一条-tcp-隧道)
 
-在线检查仍使用官方发行 API，不能由内置版本断言当前线上最新；HTTP 403/429 限流不影响已安装或本地内置核心的使用。后续新稳定版经维护者审查更新全部架构固定摘要和原生测试后随新候选发行，用户也可在线选择其他官方版本。WebView2、Linux 图形依赖及业务连接仍需要各自的系统条件。
+## 选择合适的版本
+
+- **第一次启动**　没有可用核心时，管理器可从内置归档离线安装。WebView2 和 Linux 图形库仍由操作系统提供。若启动参数包含 `--no-auto-download`，首次自动安装也会关闭。
+- **升级 FRP Pilot**　已有的有效核心和配置会保留。若旧连接指定其他 frpc 版本，在「FRP 版本」检查该版本能否使用。安装新版管理器不会自动把连接切换到随包版本。
+- **更新 frpc**　在「FRP 版本」从上游在线查询。内置版本固定，线上最新版本可能不同。GitHub 暂时限流时，已安装的有效核心与本地归档仍可使用。详见[切换内核](configuration.md#安装与切换内核)和[损坏恢复](configuration.md#损坏内核恢复)。
 
 ## 上游来源与校验
+
+下表是编译时[固定的上游归档摘要](../src/bundled_pin.rs)。校验下载到的 **FRP Pilot 安装包**时，请使用[同一发行版的 SHA256SUMS](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.7/SHA256SUMS) 并按[校验步骤](install.md#校验下载文件)操作。
 
 - [官方 v0.72.1 发行](https://github.com/fatedier/frp/releases/tag/v0.72.1) / [官方资产及 SHA-256](https://github.com/fatedier/frp/releases/expanded_assets/v0.72.1)
 - [官方源码](https://github.com/fatedier/frp/tree/v0.72.1) / [Apache-2.0 许可证](https://github.com/fatedier/frp/blob/v0.72.1/LICENSE)，副本 [FRP-LICENSE.txt](../licenses/FRP-LICENSE.txt) 随包分发；FRP Pilot 源码为 MIT。
@@ -19,7 +25,9 @@
 <details>
 <summary>开发与验证</summary>
 
-先准备本机架构官方归档（路径必须是尚不存在的独立目录），脚本校验原始 archive digest 及实际 frps/frpc 版本。Linux 示例，在仓库根目录：
+在仓库根目录先按[开发指南](development.md)生成 `web/dist`。以下脚本会下载本机架构对应的官方归档，校验整个归档、许可证和 frps、frpc 版本。请指定尚不存在的独立目录。再次执行时换用新目录或复用已校验的归档。
+
+**Linux**
 
 ```sh
 python3 tests/prepare_ci_fixture.py "$PWD/.verified-frp-fixture"
@@ -29,7 +37,7 @@ cargo build --locked --release --features bundled-frp
 python3 tests/first_launch_e2e.py --pilot target/release/frp-pilot --archive "$FRP_PILOT_BUNDLED_ARCHIVE"
 ```
 
-Windows 原生 PowerShell 示例：
+**Windows PowerShell**
 
 ```powershell
 python tests/prepare_ci_fixture.py "$PWD/.verified-frp-fixture"
@@ -39,8 +47,8 @@ cargo build --locked --release --features bundled-frp
 python tests/first_launch_e2e.py --pilot target/release/frp-pilot.exe --archive $env:FRP_PILOT_BUNDLED_ARCHIVE
 ```
 
-在线功能另设受信任 main 构建的独立 `tests/online_core_e2e.py` 验收：明确联网获取官方版本列表，真实下载未内置的稳定版 v0.71.1、解析署名上游校验来源并验证已安装二进制，再安装官方实际 latest、确认版本共存和删除。该步骤不替代离线测试。
+[在线核心验收](../tests/online_core_e2e.py)在受信任的 main 构建中单独执行。它查询官方版本列表，下载未内置的 v0.71.1 并验证已安装文件，再安装当时的最新稳定版，检查版本共存和移除。
 
-本地无 feature 开发构建不等于有内置核心的候选发行包。四架构原生资格 CI、离线启动/实际回环转发、官方归档校验和产品安装包一致性必须重新通过。依赖安全工作流检查 Rust/npm 锁文件；不等于对上游 Go frpc 进行完整安全审计。
+本地开发默认不嵌入归档，完整构建需启用 `bundled-frp`。更换内置版本时同步更新四组固定摘要和测试，重跑离线启动、回环转发及打包验证。[依赖审计](dependency-audit.md)检查 Rust 和 npm 锁文件，不覆盖上游 Go 客户端的全部依赖。
 
 </details>

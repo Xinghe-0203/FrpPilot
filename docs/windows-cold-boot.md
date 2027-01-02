@@ -1,5 +1,7 @@
 # Windows pre-login cold-boot acceptance (isolated test only)
 
+> **隔离测试方案**　本文供维护者在专用测试环境执行。日常配置请参阅[启动指南](install.md#windows-开机启动登录前)。[正式版验收记录](verification.md#v107-正式版)区分了计划任务按需启动与实际冷启动。
+
 This test complements the native demand-start Session 0 gate; it is not a
 replacement. A registered task, task XML, Session 0 launched manually, a
 successful probe without a known power cycle, and a sign-in-screen screenshot

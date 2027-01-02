@@ -1,6 +1,6 @@
 # 依赖安全审计
 
-GitHub Actions 的独立工作流 **Dependency security audit** 会在拉取请求、main 分支更新、发行 tag、每周定期和手动触发时检查依赖。它不安装项目的 npm 依赖脚本，也不会自行修改锁文件或自动升级依赖。
+GitHub Actions 的 [Dependency security audit](../.github/workflows/security-audit.yml) 会在拉取请求、main 分支更新、指定验收分支更新、`v*` 标签推送、每周定期和手动触发时检查依赖。它不会执行 npm 安装脚本、修改锁文件或自动升级依赖。
 
 | 检查范围 | 方式 |
 | --- | --- |
@@ -14,9 +14,11 @@ RustSec 使用最新的官方公告数据库，npm 使用官方注册表提供�
 
 ## 发布前判断
 
-维护者应在创建正式发行 tag 前检查拟发布提交的这两类工作流结果。依赖版本命中公告仅说明需要调查，并不自动证明项目的具体入口可触达漏洞；反过来，构建依赖也不是天然无风险。根据实际功能、启用特性、数据来源及运行平台判断，使用官方公告和复现证据。不得为了变绿无条件忽略漏洞、降级或自动执行强制更新。存在可触达且影响实际部署的未修漏洞时不得发布；网络造成的审计缺失应重新运行，而非视为安全通过。
+main 的 [Native qualification](../.github/workflows/build.yml) 在汇总候选包时，会等待同一提交由 `push` 触发的独立审计成功。[发布程序](../packaging/release_candidate.py) 还会在准备、上传和公开草稿前核对 main 及原生检查、审计运行的身份和结果。PR 上的成功结果不能替代合并后的检查。具体流程见[发行手册](../packaging/RELEASING.md)。
 
-现有流水线是独立的审计检查，不是自动阻止发布作业的跨工作流依赖。维护者必须完成上述发布前检查。原生安装通过也不能代替依赖审计。
+v1.0.7 将桌面锁文件中的 `zbus` 和 `zbus_macros` 更新到 5.19.3。[正式版对应的六项审计](https://github.com/Xinghe-0203/FrpPilot/actions/runs/53203688258)全部通过。扫描结果只覆盖本次 Rust 和 npm 锁文件及当时的公告数据库，不覆盖内置的上游 Go 二进制、系统组件或后续新增的公告。
+
+若出现新公告，检查受影响的依赖路径、启用特性、数据来源和运行平台。修复后重新运行审计、安装与转发测试。网络异常或报告缺失时先排查并复跑，勿通过忽略告警、降级或强制更新来跳过评估。
 
 官方资料：[RustSec 公告库](https://rustsec.org/)、[cargo-audit 0.23.0](https://github.com/rustsec/rustsec/releases/tag/cargo-audit%2Fv0.23.0)、[npm audit](https://docs.npmjs.com/cli/v11/commands/npm-audit/)。
 

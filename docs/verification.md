@@ -1,5 +1,49 @@
 # 功能验收矩阵
 
+[文档目录](README.md) · [正式版下载](https://github.com/Xinghe-0203/FrpPilot/releases/tag/v1.0.7) · [安装与升级](install.md) · [故障排查](troubleshooting.md)
+
+## v1.0.7 正式版
+
+[PR #8](https://github.com/Xinghe-0203/FrpPilot/pull/8) 合并后的提交 [88364b4](https://github.com/Xinghe-0203/FrpPilot/commit/88364b4f2d31521ea317226cb605452ed08ae250) 对应标签 `v1.0.7`。[四平台构建](https://github.com/Xinghe-0203/FrpPilot/actions/runs/53203688716)和[依赖审计](https://github.com/Xinghe-0203/FrpPilot/actions/runs/53203688258)均通过。下方先列实际发行包的结果，再列发布前使用开发构建的测试，便于对照。
+
+### 公开发行包升级
+
+[发布后验证](https://github.com/Xinghe-0203/FrpPilot/actions/runs/53206384039)在临时主机上先安装 v1.0.6，用旧版更新接口识别、下载并核对 v1.0.7，再独立运行已核验的安装包。四个平台均通过。
+
+| 系统 | 各架构运行日志 | 升级后检查 |
+| --- | --- | --- |
+| Windows 桌面 | [x64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/53206384039/job/164764948675) · [ARM64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/53206384039/job/164764948650) | 桌面文件版本、后台程序替换、实际窗口启动、用户数据标记保留 |
+| Linux 桌面与 Web | [x64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/53206384039/job/164764948333) · [ARM64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/53206384039/job/164764948670) | DEB 升级、WebKit 原生窗口、Web 归档安装、systemd 服务启动、健康检查和状态标记保留 |
+
+- **Windows 安装器**　在 main 的 [x64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/53203688716/job/164756511861) 和 [ARM64](https://github.com/Xinghe-0203/FrpPilot/actions/runs/53203688716/job/164756511795) 构建中，额外验证 v0.1.0 用户级迁移、v1.0.6 无参数直接覆盖、原目录与配置标记保留、同版本修复、降级拦截及跨账户任务保护。
+- **旧版识别范围**　另用 Windows x64 临时目录启动 v1.0.0 至 v1.0.6 的 7 个管理器，均识别 v1.0.7，下载文件均为 20,282,353 字节且 SHA-256 匹配。v1.0.2 使用留档的本地构建，其余六个样本取自对应 GitHub 附件。此项只测检测和下载。
+- **发布来源**　[发布任务](https://github.com/Xinghe-0203/FrpPilot/actions/runs/53205860736)复用同一提交的原始构建产物。转为正式版并设为 Latest 前后，六个内置核心的包、Windows x64 修复工具和三份元数据文件的 ID、大小、摘要均一致。
+
+| 发布附件 | 核对内容 |
+| --- | --- |
+| [构建清单](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.7/candidate-manifest.json) | 标签对应的源码提交、构建编号与七个二进制附件的 SHA-256 |
+| [来源记录](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.7/release-provenance.json) | 构建、审计与发布工作流编号。`prerelease` 记录初始上传阶段 |
+| [SHA256SUMS](https://github.com/Xinghe-0203/FrpPilot/releases/download/v1.0.7/SHA256SUMS) | 文件自身的 SHA-256 为 `5ee7df69c27c2715c4ba51af26d5c0f8ee95b1d9b89836a9fbf02ab92b78b596` |
+
+### 发行包回环与性能复测
+
+从正式的 Windows x64 安装包提取管理器，在临时目录安装随包 frpc v0.72.1。使用 [recovery_chain.py](../tests/recovery_chain.py) 的 `--peers 6 --cycles 5 --blackhole` 参数与隔离 frps 进行回环测试。
+
+| 测试 | 结果 |
+| --- | --- |
+| 五轮中断并恢复测试 frps | 每轮 6 条隧道全部恢复，耗时 2.01 至 2.33 秒，客户端 PID 不变。另有 100 次 64 KiB 回显逐字节一致 |
+| frpc 异常终止 | 1.49 秒后自动恢复转发 |
+| 管理器异常终止 | 由测试脚本重启管理器后，1.53 秒恢复转发。该项验证配置恢复，不衡量操作系统拉起时间 |
+| 模拟静默丢包 | 保留连接并丢弃数据，4.73 秒识别异常。放行后 12.68 秒恢复回显，客户端 PID 不变 |
+| 停止和退出 | 取消重试，测试配置字节不变，未残留运行 TOML |
+| 128 条不变配置、每组 500 对轮询请求 | 两个正式版各测两组。每组响应正文从 v1.0.6 的 44,682,000 字节降到 98,324 字节，1,000 次请求有 998 次返回 304。每对请求 P95 从 3.52 至 3.70 毫秒降至 0.49 至 0.55 毫秒 |
+
+同样用正式版管理器验证了[本机 TCP 示例](configuration.md#本机跑通一条-tcp-隧道)。通过 18080 端口读到和 8080 端口相同的示例页面，停止该连接后只有 8080 仍可访问。[浏览器监控测试](https://github.com/Xinghe-0203/FrpPilot/actions/runs/53201500309/job/164749620812)另用两台隔离 FRPS 验证同名代理的流量归属，分别观测到 128 KiB 与 48 KiB 的增量。
+
+### 尚未覆盖的场景
+
+Windows 两种架构均已验证 Session 0 计划任务按需启动和桌面接管。**未验证断电开机后无人登录时的实际转发**，详见[独立冷启动方案](windows-cold-boot.md)。新版本的「立即下载并安装」已分段验证界面、原生交接和安装器。从 v1.0.7 升到后续正式版的完整 UAC 交互仍需在下一版发布后验证。未执行 fnOS 应用中心安装、签名或 NAS 真机验收，v1.0.7 不含 FPK。
+
 ## v1.0.7 · Windows x64 隔离回归
 
 本轮从 v1.0.6（`f0bca69`）开始，在 Windows 10 x64 使用临时数据目录、回环端口和官方 frpc、frps 0.72.1。用 v1.0.6 的管理程序从内置归档安装核心、创建配置，再让本地编译的 v1.0.7 接手这一份测试数据。未向用户的正式服务发送控制指令，未修改其登录项、开机任务、配置或网卡。
@@ -208,9 +252,11 @@ Linux x86-64 云环境（9 个可用逻辑 CPU），v1.0.0 优化编译，本地
 
 更多流程见[发行操作手册](../packaging/RELEASING.md)。
 
-公开发行后可在隔离目录运行 `python tests/public_update_e2e.py --from-tag v0.1.0 --to-tag v1.0.0`（仅 Linux Web 架构），实际运行旧版、检查新版、下载并复核 SHA-256；不会安装或运行新版。
+Linux Web 在 v1.0.7 为最新正式版期间可在隔离环境运行 `python tests/public_update_e2e.py --from-tag v1.0.6 --to-tag v1.0.7`。脚本实际运行旧版、检测更新、下载并复核 SHA-256，不安装新版。后续复测需把目标改为届时可检测到的最新兼容正式版。
 
 ## Windows 登录前计划任务验收（v1.0.0）
+
+> 以下是 v1.0.0 开发阶段的历史记录。当前发行版请看[上方结果](#v107-正式版)，实际配置方式见[安装指南](install.md#windows-开机启动登录前)。
 
 **候选状态：历史双架构实际产品任务按需转发通过；最终集成与冷启动未验收、未正式发布。** 历史 Windows x64/ARM64 管理员 S4U/PASSWORD 任务获得提升令牌并被管理器拒绝（42）；独立标准账户任务曾因无有效批处理登录权限被拒绝（Win32 1385 / 0xc000015b）。后续仅对临时独立账户授予精确批处理登录权后的双架构实际调度器实验中，两种任务均运行于 Session 0，正确 SID，未提升，完整性 8192，且测试后撤销该权利并清理账户。[调度器诊断](https://github.com/Xinghe-0203/FrpPilot/actions/runs/51488862661)为此提供证据，但不是 FRP 转发与冷启动证明。
 

@@ -1,5 +1,7 @@
 # Dedicated standard account Windows boot enrollment (candidate)
 
+> **历史设计记录**　本文描述早期候选方案。v1.0.7 请使用[启动与后台运行设置](install.md#windows-开机启动登录前)，不要照搬下方开发阶段的手动登记步骤。[正式版验收范围](verification.md#v107-正式版)单独列出。
+
 **Not qualified or released.** Existing v0.1.0 does not implement this feature.
 This branch deliberately removes the per-user encoded-command elevation flow.
 The Windows package candidate is a per-machine install in `C:\Program Files\FRP Pilot`.
